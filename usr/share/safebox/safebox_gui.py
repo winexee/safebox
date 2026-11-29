@@ -71,7 +71,6 @@ def _allowed_cpu_count():
     )
     return parsed or multiprocessing.cpu_count() or 1
 
-
 def get_runtime_dir():
     """Return the per-user runtime directory shared with safebox-core."""
     xdg = os.environ.get("XDG_RUNTIME_DIR")
