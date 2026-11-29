@@ -1176,6 +1176,8 @@ fn run_engine(cfg: SandboxConfig) -> i32 {
     };
 
     let exit_code = monitor_sandbox(&mut guard, &mut systemd_child);
+    guard.cleanup();
+    drop(guard);
     drop(lock_file);
     exit_code
 }

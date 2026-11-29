@@ -49,6 +49,7 @@ impl TargetArch {
 }
 
 // Sorted unique syscall numbers matching the hardened denylist:
+// Namespace creation: clone/clone3
 // Nested namespaces/mounts: unshare, setns, mount, umount2, pivot_root, chroot,
 //   move_mount, open_tree, fsopen, fsconfig, fsmount, fspick, mount_setattr
 // Kernel/module/hw/reboot: kexec_load, kexec_file_load, init_module, finit_module,
@@ -57,7 +58,8 @@ impl TargetArch {
 // High-risk attack surface: bpf, userfaultfd, io_uring_setup/enter/register,
 //   perf_event_open, lookup_dcookie, open_by_handle_at, name_to_handle_at,
 //   add_key, request_key, keyctl, ptrace, process_vm_readv, process_vm_writev
-const X86_64_DENIED_NRS: [u32; 44] = [
+const X86_64_DENIED_NRS: [u32; 46] = [
+    56,  // clone
     101, // ptrace
     103, // syslog
     153, // vhangup
@@ -100,11 +102,12 @@ const X86_64_DENIED_NRS: [u32; 44] = [
     431, // fsconfig
     432, // fsmount
     433, // fspick
+    435, // clone3
     442, // mount_setattr
     443, // quotactl_fd
 ];
 
-const AARCH64_DENIED_NRS: [u32; 41] = [
+const AARCH64_DENIED_NRS: [u32; 43] = [
     18,  // lookup_dcookie
     39,  // umount2
     40,  // mount
@@ -123,6 +126,7 @@ const AARCH64_DENIED_NRS: [u32; 41] = [
     217, // add_key
     218, // request_key
     219, // keyctl
+    220, // clone
     224, // swapon
     225, // swapoff
     241, // perf_event_open
@@ -144,6 +148,7 @@ const AARCH64_DENIED_NRS: [u32; 41] = [
     431, // fsconfig
     432, // fsmount
     433, // fspick
+    435, // clone3
     442, // mount_setattr
     443, // quotactl_fd
 ];
@@ -277,6 +282,10 @@ mod tests {
                 assert!(win[0] < win[1], "unsorted or duplicate syscall: {win:?}");
             }
         }
+        assert!(X86_64_DENIED_NRS.contains(&56));
+        assert!(X86_64_DENIED_NRS.contains(&435));
+        assert!(AARCH64_DENIED_NRS.contains(&220));
+        assert!(AARCH64_DENIED_NRS.contains(&435));
     }
 
     #[test]
@@ -297,9 +306,11 @@ mod tests {
             ])
             .output()
         else {
+            eprintln!("SKIPPED: bubblewrap unavailable");
             return;
         };
         if !probe.status.success() {
+            eprintln!("SKIPPED: Bubblewrap/namespace probe unavailable");
             return;
         }
 
@@ -317,7 +328,7 @@ mod tests {
             "assert st['NoNewPrivs'].strip() == '1'\n",
             "assert st['Seccomp'].strip() == '2'\n",
             "libc = ctypes.CDLL(None, use_errno=True)\n",
-            "nrs = {'x86_64': [272, 321, 323, 246, 250, 425, 101], 'aarch64': [97, 280, 282, 104, 219, 425, 117]}[platform.machine().lower()]\n",
+            "nrs = {'x86_64': [56, 435, 272, 321, 323, 246, 250, 425, 101], 'aarch64': [220, 435, 97, 280, 282, 104, 219, 425, 117]}[platform.machine().lower()]\n",
             "for nr in nrs:\n",
             "    ctypes.set_errno(0)\n",
             "    r = libc.syscall(nr, 0, 0, 0, 0, 0, 0)\n",

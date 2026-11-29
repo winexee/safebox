@@ -127,8 +127,15 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
             "/bin/true",
         ])
         .output();
-    let Ok(probe_out) = probe else { return };
+    let Ok(probe_out) = probe else {
+        eprintln!("SKIPPED: bubblewrap unavailable");
+        return;
+    };
     if !probe_out.status.success() {
+        eprintln!(
+            "SKIPPED: Bubblewrap/namespace probe unavailable: {}",
+            String::from_utf8_lossy(&probe_out.stderr)
+        );
         return;
     }
 

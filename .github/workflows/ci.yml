@@ -36,7 +36,11 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Run Rust workspace tests
-        run: cargo test --workspace
+        run: |
+          echo "Security test environment:"
+          uname -a
+          echo "Bubblewrap: $(command -v bwrap || echo unavailable)"
+          cargo test --workspace -- --nocapture
 
       - name: Build release binaries offline
         run: cargo build --release --offline --locked --workspace

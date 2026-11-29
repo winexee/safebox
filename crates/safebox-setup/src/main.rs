@@ -3,10 +3,11 @@
 
 use std::env;
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -24,6 +25,8 @@ const X_OK: i32 = 1;
 const SIGINT_NUM: i32 = 2;
 const SIGTERM_NUM: i32 = 15;
 const SIG_ERR: usize = usize::MAX;
+const LOCK_EX: i32 = 2;
+const LOCK_NB: i32 = 4;
 
 static RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
@@ -40,6 +43,7 @@ extern "C" {
     ) -> i32;
     fn umount2(target: *const u8, flags: i32) -> i32;
     fn signal(signum: i32, handler: usize) -> usize;
+    fn flock(fd: i32, operation: i32) -> i32;
 }
 
 extern "C" fn on_c_signal(sig: i32) {
@@ -84,6 +88,64 @@ enum CliAction {
     Run(SetupConfig),
     Help,
     Version,
+}
+
+fn validate_distro(distro: &str) -> Result<(), String> {
+    if !distro.is_ascii()
+        || distro.chars().any(|ch| ch.is_ascii_control())
+        || !matches!(distro, "noble" | "jammy")
+    {
+        return Err(format!(
+            "Desteklenmeyen veya güvenli olmayan dağıtım kod adı: {distro}"
+        ));
+    }
+    Ok(())
+}
+
+struct SetupLock {
+    _file: File,
+}
+
+impl SetupLock {
+    fn acquire(rootfs_dir: &Path) -> Result<Self, String> {
+        let parent = rootfs_dir
+            .parent()
+            .unwrap_or_else(|| Path::new("/var/lib/safebox"));
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Kurulum kilit dizini oluşturulamadı ({}): {e}",
+                parent.display()
+            )
+        })?;
+        let lock_path = parent.join(".safebox-setup.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("Kurulum kilidi açılamadı ({}): {e}", lock_path.display()))?;
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Err(format!(
+                    "Başka bir SafeBox RootFS kurulumu devam ediyor (kilit: {})",
+                    lock_path.display()
+                ));
+            }
+            return Err(format!("Kurulum kilidi alınamadı: {err}"));
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+impl Drop for SetupLock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = flock(self._file.as_raw_fd(), 8);
+        }
+    }
 }
 
 fn parse_args<I, S>(args: I) -> Result<CliAction, String>
@@ -139,6 +201,7 @@ where
     }
 
     let normalized_rootfs = validate_safe_rootfs_target(&rootfs_dir)?;
+    validate_distro(&distro)?;
 
     Ok(CliAction::Run(SetupConfig {
         auto_yes,
@@ -523,6 +586,10 @@ fn run_setup(cfg: SetupConfig) -> i32 {
             return 1;
         }
     };
+    if let Err(e) = validate_distro(&cfg.distro) {
+        print_error(&e);
+        return 1;
+    }
 
     if !is_root() {
         print_error("Bu betik root yetkisi gerektirir!");
@@ -531,6 +598,14 @@ fn run_setup(cfg: SetupConfig) -> i32 {
     }
 
     install_signal_handlers();
+
+    let _setup_lock = match SetupLock::acquire(&rootfs_dir) {
+        Ok(lock) => lock,
+        Err(e) => {
+            print_error(&e);
+            return 1;
+        }
+    };
 
     let marker = rootfs_dir.join(COMPLETE_MARKER);
     if marker.is_file() {
@@ -881,6 +956,24 @@ mod tests {
         assert!(parse_args(["--unknown-flag"]).is_err());
         assert!(parse_args(["extra-positional"]).is_err());
         assert!(parse_args(["--rootfs", ""]).is_err());
+        assert!(parse_args(["--distro=trixie"]).is_err());
+        assert!(parse_args(["--distro=noble\ndeb evil"]).is_err());
+    }
+
+    #[test]
+    fn setup_lock_rejects_concurrent_acquisition() {
+        let tmp = std::env::temp_dir().join(format!("safebox_setup_lock_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let rootfs = tmp.join("rootfs");
+
+        let first = SetupLock::acquire(&rootfs).expect("first lock should be acquired");
+        let second = SetupLock::acquire(&rootfs);
+        assert!(second.is_err(), "second setup lock must be rejected");
+
+        drop(first);
+        SetupLock::acquire(&rootfs).expect("lock should be released");
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

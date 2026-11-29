@@ -51,6 +51,26 @@ def _cpu_list_count(spec):
     return count or None
 
 
+def _allowed_cpu_count():
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            allowed = os.sched_getaffinity(0)
+            if allowed:
+                return len(allowed)
+        except (AttributeError, OSError):
+            pass
+    parsed = _cpu_list_count(
+        next(
+            (
+                line.split(":", 1)[1].strip()
+                for line in open("/proc/self/status", "r", encoding="utf-8")
+                if line.startswith("Cpus_allowed_list:")
+            ),
+            "",
+        )
+    )
+    return parsed or multiprocessing.cpu_count() or 1
+
 def get_runtime_dir():
     """Return the per-user runtime directory shared with safebox-core."""
     xdg = os.environ.get("XDG_RUNTIME_DIR")
@@ -127,7 +147,7 @@ class SafeBoxGUI(Gtk.Window):
 
         lbl1 = Gtk.Label(label="• Çekirdek İzolasyonu: Bubblewrap User, PID, UTS, IPC & Mount Namespaces")
         lbl1.set_xalign(0)
-        lbl2 = Gtk.Label(label="• Gerçek Donanım Sınırı: Linux cgroup v2 (MemoryMax & CPUQuota)")
+        lbl2 = Gtk.Label(label="• Kaynak Sınırlandırması: Linux cgroup v2 (MemoryMax & CPUQuota)")
         lbl2.set_xalign(0)
         lbl3 = Gtk.Label(label="• Sistem Çağrısı Koruması: Seccomp BPF filtresi & yalıtılmış Xephyr (-nolisten tcp)")
         lbl3.set_xalign(0)
@@ -161,7 +181,7 @@ class SafeBoxGUI(Gtk.Window):
         cpu_lbl = Gtk.Label(label="CPU Kullanım Sınırı (Çekirdek Eşdeğeri):")
         cpu_lbl.set_xalign(0)
         self.cpu_combo = Gtk.ComboBoxText()
-        cpu_count = multiprocessing.cpu_count()
+        cpu_count = _allowed_cpu_count()
         valid_cores = [1, 2, 4, 6, 8, 12, 16, 24, 32, 64]
         if cpu_count not in valid_cores:
             valid_cores.append(cpu_count)
@@ -445,11 +465,22 @@ class SafeBoxGUI(Gtk.Window):
         try:
             # Test 1: RootFS kontrolü
             tests_total += 1
-            if (
-                os.path.exists("/var/lib/safebox/rootfs/.safebox-rootfs-complete")
-                and os.path.exists("/var/lib/safebox/rootfs/usr/bin/cinnamon")
-                and os.path.exists("/var/lib/safebox/rootfs/usr/bin/nemo")
-            ):
+            status_data = self.query_core_status()
+            rootfs_path = (
+                status_data.get("rootfs_path")
+                if isinstance(status_data, dict)
+                else None
+            ) or "/var/lib/safebox/rootfs"
+            rootfs_ok = (
+                status_data.get("rootfs_ok") is True
+                if isinstance(status_data, dict)
+                else (
+                    os.path.isfile(os.path.join(rootfs_path, ".safebox-rootfs-complete"))
+                    and os.path.isfile(os.path.join(rootfs_path, "usr/bin/cinnamon"))
+                    and os.path.isfile(os.path.join(rootfs_path, "usr/bin/nemo"))
+                )
+            )
+            if rootfs_ok:
                 log("✓ RootFS: Tam ve eksiksiz kurulu.")
                 tests_passed += 1
             else:
@@ -510,7 +541,7 @@ class SafeBoxGUI(Gtk.Window):
                                         actual_cpu = cf.read().strip().split()[0]
 
                                     expected_ram = str(expected_ram_gb * 1024**3)
-                                    host_cores = os.cpu_count() or expected_cpu_cores
+                                    host_cores = _allowed_cpu_count()
                                     capped_cores = min(expected_cpu_cores, host_cores)
                                     expected_cpu = str(capped_cores * 100000)
 
@@ -543,7 +574,7 @@ class SafeBoxGUI(Gtk.Window):
                                         if line.startswith("Cpus_allowed_list")
                                     ]
                                     if cpus_allowed:
-                                        host_cores = os.cpu_count() or expected_cpu_cores
+                                        host_cores = _allowed_cpu_count()
                                         capped_cores = min(expected_cpu_cores, host_cores)
                                         actual_cpu_count = _cpu_list_count(cpus_allowed[0])
                                         if actual_cpu_count == capped_cores:
@@ -632,7 +663,7 @@ class SafeBoxGUI(Gtk.Window):
                                 mounts = mf.readlines()
 
                             root_mounts = [m.split() for m in mounts if len(m.split()) >= 5 and m.split()[4] == "/"]
-                            if root_mounts and "/var/lib/safebox/rootfs" in root_mounts[0][3]:
+                            if root_mounts and rootfs_path in root_mounts[0][3]:
                                 log("  ✓ RootFS Mount: Root (/) mount tablosu doğrulandı.")
                                 tests_passed += 1
                             else:
