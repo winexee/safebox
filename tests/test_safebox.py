@@ -127,10 +127,26 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
             self.assertIn(f"Release-v{expected_ver}", fh.read())
 
     def test_runtime_safety_invariants(self):
+        for rel in (
+            "usr/bin/safebox",
+            "usr/bin/safebox-core",
+            "usr/bin/safebox-setup",
+            "usr/share/safebox/guest-init",
+            "usr/share/safebox/safebox-guest-blocker",
+        ):
+            with open(os.path.join(REPO_ROOT, rel), encoding="utf-8") as fh:
+                head = fh.read(512)
+            self.assertIn("set -euo pipefail", head, f"{rel} missing set -euo pipefail")
+
         with open(os.path.join(REPO_ROOT, "usr", "bin", "safebox-core"), encoding="utf-8") as fh:
             core_text = fh.read()
         self.assertIn("--unshare-cgroup-try", core_text)
         self.assertIn("-nolisten tcp", core_text)
+
+        with open(os.path.join(REPO_ROOT, "usr", "share", "safebox", "guest-init"), encoding="utf-8") as fh:
+            guest_text = fh.read()
+        self.assertIn("--print-pid", guest_text)
+        self.assertIn("trap cleanup_guest EXIT INT TERM", guest_text)
 
         with open(os.path.join(REPO_ROOT, "usr", "share", "safebox", "safebox_gui.py"), encoding="utf-8") as fh:
             gui_text = fh.read()

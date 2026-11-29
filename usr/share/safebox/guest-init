@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+set -euo pipefail
 export HOME=/home/safebox
 export USER=safebox
 export LOGNAME=safebox
@@ -56,8 +57,16 @@ EOF
 
 # Host izolasyonunu sağlamak için sahte (mock) bir System DBus başlat (Cinnamon çökmesini engeller)
 # --session yerine özel adres ile başlatılır; --fork soket dinlemeye hazır olana kadar bekler
+SYS_DBUS_PID=""
+cleanup_guest() {
+    if [ -n "$SYS_DBUS_PID" ]; then
+        kill "$SYS_DBUS_PID" 2>/dev/null || true
+    fi
+}
+trap cleanup_guest EXIT INT TERM
+
 mkdir -p /run/dbus
-dbus-daemon --session --address=unix:path=/run/dbus/system_bus_socket --fork --nopidfile --syslog-only
+SYS_DBUS_PID="$(dbus-daemon --session --address=unix:path=/run/dbus/system_bus_socket --fork --nopidfile --print-pid --syslog-only)"
 
 # GSettings/dconf yazımlarını aktif DBus oturumu içinde uygula ve Cinnamon 2D başlat
 cat > /tmp/.guest-session.sh << 'EOF'
@@ -72,4 +81,4 @@ exec cinnamon-session --session cinnamon2d
 EOF
 chmod +x /tmp/.guest-session.sh
 
-exec dbus-run-session -- /tmp/.guest-session.sh
+dbus-run-session -- /tmp/.guest-session.sh
