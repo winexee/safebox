@@ -20,7 +20,8 @@ parts:
   safebox-core-rust:
     plugin: rust
     source: .
-    rust-path: crates/safebox-core
+    rust-path:
+      - crates/safebox-core
     build-packages:
       - build-essential
     organize:
@@ -29,7 +30,8 @@ parts:
   safebox-setup-rust:
     plugin: rust
     source: .
-    rust-path: crates/safebox-setup
+    rust-path:
+      - crates/safebox-setup
     build-packages:
       - build-essential
     organize:
