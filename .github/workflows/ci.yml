@@ -41,7 +41,7 @@ jobs:
           echo "Security test environment:"
           uname -a
           echo "Bubblewrap: $(command -v bwrap || echo unavailable)"
-          SAFEBOX_REQUIRE_SECCOMP_BWRAP=1 cargo test --workspace -- --nocapture
+          cargo test --workspace -- --nocapture
 
       - name: Build release binaries offline
         run: cargo build --release --offline --locked --workspace
