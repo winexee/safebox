@@ -1,295 +1,472 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-SafeBox Control Center - v1.7.30
-Original Classic UI & Cinnamon Integration
-"""
+"""SafeBox GTK4 and Libadwaita desktop application."""
 
 import getpass
 import glob
 import json
-import multiprocessing
 import os
 import shlex
 import shutil
 import subprocess
 import threading
 import time
-import warnings
-import gi
 
-gi.require_version("Gtk", "3.0")
-with warnings.catch_warnings():
-    warnings.filterwarnings(
-        "ignore",
-        message=r".*unix_signal_add_full.*",
-        category=gi.PyGIDeprecationWarning,
-    )
-    from gi.repository import Gtk, GLib
-
-VERSION = "1.7.30"
+from safebox_gui_state import (
+    DEFAULT_PERMISSIONS,
+    allowed_cpu_count,
+    cpu_list_count,
+    get_app_version,
+    resolve_bin,
+    runtime_dir,
+    translate,
+)
 
 
-def _cpu_list_count(spec):
-    count = 0
-    try:
-        for item in spec.split(","):
-            if not item:
-                return None
-            if "-" in item:
-                start, end = (int(value) for value in item.split("-", 1))
-                if start < 0 or end < start:
-                    return None
-                count += end - start + 1
-            else:
-                cpu = int(item)
-                if cpu < 0:
-                    return None
-                count += 1
-    except ValueError:
-        return None
-    return count or None
+_cpu_list_count = cpu_list_count
+_allowed_cpu_count = allowed_cpu_count
+get_runtime_dir = runtime_dir
+_GTK = None
 
 
-def _allowed_cpu_count():
-    if hasattr(os, "sched_getaffinity"):
-        try:
-            allowed = os.sched_getaffinity(0)
-            if allowed:
-                return len(allowed)
-        except (AttributeError, OSError):
-            pass
-    parsed = _cpu_list_count(
-        next(
-            (
-                line.split(":", 1)[1].strip()
-                for line in open("/proc/self/status", "r", encoding="utf-8")
-                if line.startswith("Cpus_allowed_list:")
-            ),
-            "",
-        )
-    )
-    return parsed or multiprocessing.cpu_count() or 1
-
-def get_runtime_dir():
-    """Return the per-user runtime directory shared with safebox-core."""
-    xdg = os.environ.get("XDG_RUNTIME_DIR")
-    if xdg and os.path.isdir(xdg) and os.access(xdg, os.W_OK):
-        return os.path.join(xdg, "safebox")
-    return os.path.expanduser("~/.local/share/safebox/run")
-
-
-def resolve_bin(binary_name):
-    """Resolve an executable across Snap, local repository checkout (usr/bin or target/), or /usr/bin."""
-    snap_dir = os.environ.get("SNAP")
-    candidates = []
-    if snap_dir:
-        candidates.append(os.path.join(snap_dir, "usr", "bin", binary_name))
-        candidates.append(os.path.join(snap_dir, "bin", binary_name))
-
-    usr_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    repo_root = os.path.dirname(usr_root)
-    candidates.append(os.path.join(usr_root, "bin", binary_name))
-    candidates.append(os.path.join(repo_root, "target", "release", binary_name))
-    candidates.append(os.path.join(repo_root, "target", "debug", binary_name))
-    candidates.append(os.path.join("/usr/bin", binary_name))
-
-    for path in candidates:
-        if os.path.isfile(path) and os.access(path, os.X_OK):
-            return path
-    return os.path.join("/usr/bin", binary_name)
-
-
-class SafeBoxGUI(Gtk.Window):
-    def __init__(self):
-        super().__init__(title=f"SafeBox Kontrol Merkezi (v{VERSION})")
-        self.set_default_size(700, 480)
-        self.set_position(Gtk.WindowPosition.CENTER)
-        self.set_icon_name("security-high")
-
+class SafeBoxGUI:
+    def __init__(self, application):
+        Gtk, Adw, GLib, Gdk = _GTK
+        self.Gtk = Gtk
+        self.Adw = Adw
+        self.GLib = GLib
+        self.Gdk = Gdk
+        self.application = application
+        self.language = "tr"
+        self.version = get_app_version()
         self.dev_mode = False
+        self._busy_starting = False
+        self.translatable = []
+        self.window = Adw.ApplicationWindow(application=application)
+        self.window.set_default_size(1040, 720)
+        self.window.set_title(f"SafeBox {self.version}")
 
-        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        vbox.set_margin_top(15)
-        vbox.set_margin_bottom(15)
-        vbox.set_margin_start(15)
-        vbox.set_margin_end(15)
-        self.add(vbox)
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.PREFER_DARK)
+        self._install_styles()
+        Adw.StyleManager.get_default().connect("notify::dark", self._sync_theme_class)
+        self._sync_theme_class()
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        self.window_title = Adw.WindowTitle(
+            translate(self.language, "app_title"),
+            translate(self.language, "subtitle"),
+        )
+        header.set_title_widget(self.window_title)
+        self.navigation_button = Gtk.ToggleButton()
+        self._bind(self.navigation_button, "set_label", "navigation")
+        self.navigation_button.set_visible(False)
+        self.navigation_button.connect("toggled", self._toggle_navigation_panel)
+        header.pack_start(self.navigation_button)
+        self.language_button = Gtk.ToggleButton(label="EN")
+        self.language_button.set_tooltip_text(translate(self.language, "language"))
+        self.language_button.connect("toggled", self._toggle_language)
+        header.pack_end(self.language_button)
+        self.theme_button = Gtk.MenuButton()
+        self.theme_button.set_label(translate(self.language, "theme"))
+        self.theme_button.set_popover(self._create_theme_popover())
+        header.pack_end(self.theme_button)
+        toolbar.add_top_bar(header)
+        toolbar.set_content(self._create_navigation())
+        self.window.set_content(toolbar)
 
-        # Başlık Alanı
-        header_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        icon_img = Gtk.Image.new_from_icon_name("security-high", Gtk.IconSize.DIALOG)
-        header_box.pack_start(icon_img, False, False, 0)
+        self.append_log(translate(self.language, "sandbox_ready_log", version=self.version))
+        self.append_log("Komut listesini görmek için 'help' yazabilirsiniz.")
+        self.refresh_status()
+        GLib.timeout_add_seconds(5, self._poll_status)
 
-        title_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        title_lbl = Gtk.Label()
-        title_lbl.set_markup(f"<b><big>SafeBox Güvenli Alan</big></b> <small>v{VERSION}</small>")
-        title_lbl.set_xalign(0)
-        sub_lbl = Gtk.Label(label="Sınırlandırılmış (Sandboxed) kontrollü sanal masaüstü ortamı")
-        sub_lbl.set_xalign(0)
-        title_vbox.pack_start(title_lbl, False, False, 0)
-        title_vbox.pack_start(sub_lbl, False, False, 0)
-        header_box.pack_start(title_vbox, True, True, 0)
-        vbox.pack_start(header_box, False, False, 0)
+    def _install_styles(self):
+        css = """
+        window, .background { background-color: #1E1F22; color: #E5E7EB; }
+        .card { background-color: #27292E; border: 1px solid #32353B; border-radius: 12px; }
+        .hero { background-color: #27292E; border: 1px solid #32353B; border-radius: 14px; }
+        .status-pill { background-color: alpha(#22C55E, 0.16); color: #22C55E; border-radius: 999px; padding: 5px 10px; }
+        .warning-pill { background-color: alpha(#F59E0B, 0.16); color: #F59E0B; border-radius: 999px; padding: 4px 9px; }
+        .muted { color: #9CA3AF; }
+        .console { background-color: #222429; color: #E5E7EB; border: 1px solid #32353B; border-radius: 12px; }
+        button.suggested-action { background-color: #3B82F6; color: #F1F5F9; }
+        window.light, .light .background { background-color: #F1F3F5; color: #25272B; }
+        .light .card, .light .hero { background-color: #FAFBFC; border-color: #D9DDE3; }
+        .light .console { background-color: #F7F8FA; color: #25272B; border-color: #D9DDE3; }
+        """
+        provider = self.Gtk.CssProvider()
+        provider.load_from_data(css)
+        self.Gtk.StyleContext.add_provider_for_display(
+            self.Gdk.Display.get_default(),
+            provider,
+            self.Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
 
-        # Sekmeler
-        notebook = Gtk.Notebook()
-        vbox.pack_start(notebook, True, True, 0)
+    def _bind(self, widget, method, key):
+        self.translatable.append((widget, method, key))
+        getattr(widget, method)(translate(self.language, key))
+        return widget
 
-        # 1. Genel Bakış
-        tab_general = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        tab_general.set_margin_top(10)
-        info_frame = Gtk.Frame(label="Güvenlik Profili")
-        info_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        info_box.set_margin_start(10)
-        info_box.set_margin_top(8)
-        info_box.set_margin_bottom(8)
+    def _page_box(self):
+        box = self.Gtk.Box(orientation=self.Gtk.Orientation.VERTICAL, spacing=16)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(box, f"set_margin_{side}")(22)
+        return box
 
-        lbl1 = Gtk.Label(label="• Çekirdek İzolasyonu: Bubblewrap User, PID, UTS, IPC & Mount Namespaces")
-        lbl1.set_xalign(0)
-        lbl2 = Gtk.Label(label="• Kaynak Sınırlandırması: Linux cgroup v2 (MemoryMax & CPUQuota)")
-        lbl2.set_xalign(0)
-        lbl3 = Gtk.Label(label="• Sistem Çağrısı Koruması: Seccomp BPF filtresi & yalıtılmış Xephyr (-nolisten tcp)")
-        lbl3.set_xalign(0)
-        lbl4 = Gtk.Label(label="• Kimlik Yalıtımı: Statik passwd/group/shadow/machine-id ve sahte hostname")
-        lbl4.set_xalign(0)
+    def _preferences_group(self, page, key):
+        group = self.Adw.PreferencesGroup()
+        group.add_css_class("card")
+        self._bind(group, "set_title", key)
+        page.append(group)
+        return group
 
-        info_box.pack_start(lbl1, False, False, 0)
-        info_box.pack_start(lbl2, False, False, 0)
-        info_box.pack_start(lbl3, False, False, 0)
-        info_box.pack_start(lbl4, False, False, 0)
-        info_frame.add(info_box)
-        tab_general.pack_start(info_frame, False, False, 0)
-        notebook.append_page(tab_general, Gtk.Label(label="Genel Bakış"))
+    def _action_row(self, group, title_key, subtitle_key):
+        row = self.Adw.ActionRow()
+        self._bind(row, "set_title", title_key)
+        self._bind(row, "set_subtitle", subtitle_key)
+        group.add(row)
+        return row
 
-        # 2. Kaynak ve Ekran
-        tab_res = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        tab_res.set_margin_top(12)
+    def _create_navigation(self):
+        Gtk, Adw = self.Gtk, self.Adw
+        self.pages = Gtk.Stack()
+        self.pages.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.pages.set_transition_duration(160)
 
-        ram_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        ram_lbl = Gtk.Label(label="Maksimum RAM Sınırı (Cgroup v2):")
-        ram_lbl.set_xalign(0)
-        self.ram_combo = Gtk.ComboBoxText()
-        for r in ["1 GB", "2 GB", "3 GB", "4 GB", "6 GB", "8 GB"]:
-            self.ram_combo.append_text(r)
-        self.ram_combo.set_active(3)
-        ram_box.pack_start(ram_lbl, False, False, 0)
-        ram_box.pack_start(self.ram_combo, True, True, 0)
-        tab_res.pack_start(ram_box, False, False, 0)
+        self._build_overview()
+        self._build_resources()
+        self._build_permissions()
+        self._build_console()
 
-        cpu_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        cpu_lbl = Gtk.Label(label="CPU Kullanım Sınırı (Çekirdek Eşdeğeri):")
-        cpu_lbl.set_xalign(0)
-        self.cpu_combo = Gtk.ComboBoxText()
-        cpu_count = _allowed_cpu_count()
-        valid_cores = [1, 2, 4, 6, 8, 12, 16, 24, 32, 64]
-        if cpu_count not in valid_cores:
-            valid_cores.append(cpu_count)
-        valid_cores = sorted({c for c in valid_cores if c <= cpu_count})
-        if not valid_cores:
-            valid_cores = [1]
+        sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        sidebar_box.set_margin_top(18)
+        sidebar_box.set_margin_start(12)
+        sidebar_box.set_margin_end(12)
+        self.nav_list = Gtk.ListBox()
+        self.nav_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.nav_list.add_css_class("navigation-sidebar")
+        self.nav_rows = []
+        for index, key in enumerate(("overview", "resources", "permissions", "console")):
+            row = Gtk.ListBoxRow()
+            label = Gtk.Label(xalign=0)
+            label.set_margin_top(12)
+            label.set_margin_bottom(12)
+            label.set_margin_start(14)
+            label.set_margin_end(14)
+            self._bind(label, "set_text", key)
+            row.set_child(label)
+            row.set_name(str(index))
+            self.nav_rows.append(row)
+            self.nav_list.append(row)
+        self.nav_list.connect("row-selected", self._on_navigation_selected)
+        sidebar_box.append(self.nav_list)
 
-        for c in valid_cores:
-            self.cpu_combo.append_text(f"{c} Çekirdek")
+        split_view = Adw.NavigationSplitView()
+        split_view.set_sidebar(Adw.NavigationPage(child=sidebar_box, title="Navigation"))
+        split_view.set_content(Adw.NavigationPage(child=self.pages, title="SafeBox"))
+        self.split_view = split_view
+        split_view.connect("notify::collapsed", self._on_split_collapsed)
+        breakpoint = Adw.Breakpoint.new(
+            Adw.BreakpointCondition.parse("max-width: 700sp")
+        )
+        breakpoint.add_setter(split_view, "collapsed", True)
+        self.window.add_breakpoint(breakpoint)
+        self.nav_list.select_row(self.nav_rows[0])
+        return split_view
 
-        # Set default to roughly half cores or fallback
-        default_idx = len(valid_cores) - 1
-        for i, c in enumerate(valid_cores):
-            if c >= cpu_count // 2:
-                default_idx = i
-                break
-        self.cpu_combo.set_active(default_idx)
-        cpu_box.pack_start(cpu_lbl, False, False, 0)
-        cpu_box.pack_start(self.cpu_combo, True, True, 0)
-        tab_res.pack_start(cpu_box, False, False, 0)
+    def _build_overview(self):
+        Gtk = self.Gtk
+        page = self._page_box()
+        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        hero.add_css_class("hero")
+        hero.set_margin_top(4)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(hero, f"set_margin_{side}")(22)
+        title = Gtk.Label(label=f"SafeBox · {self.version}", xalign=0)
+        title.add_css_class("title-1")
+        hero.append(title)
+        self.hero_description = Gtk.Label(xalign=0, wrap=True)
+        self.hero_description.add_css_class("muted")
+        self._bind(self.hero_description, "set_text", "hero_description")
+        hero.append(self.hero_description)
+        status_line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.status_badge = Gtk.Label()
+        self.status_badge.add_css_class("status-pill")
+        self.rootfs_badge = Gtk.Label()
+        self.rootfs_badge.add_css_class("warning-pill")
+        status_line.append(self.status_badge)
+        status_line.append(self.rootfs_badge)
+        hero.append(status_line)
+        self.btn_start = Gtk.Button()
+        self._bind(self.btn_start, "set_label", "start")
+        self.btn_start.add_css_class("suggested-action")
+        self.btn_start.set_halign(Gtk.Align.START)
+        self.btn_start.connect("clicked", self.on_start_sandbox)
+        hero.append(self.btn_start)
+        page.append(hero)
 
-        res_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        res_lbl = Gtk.Label(label="Ekran Çözünürlüğü:")
-        res_lbl.set_xalign(0)
-        self.res_combo = Gtk.ComboBoxText()
-        for res in ["1024x768", "1280x720", "1366x768", "1600x900", "1920x1080"]:
-            self.res_combo.append_text(res)
-        self.res_combo.set_active(2)
-        res_box.pack_start(res_lbl, False, False, 0)
-        res_box.pack_start(self.res_combo, True, True, 0)
-        tab_res.pack_start(res_box, False, False, 0)
+        security = self._preferences_group(page, "security_summary")
+        for title_key, subtitle_key in (
+            ("privacy", "privacy_description"),
+            ("isolation", "isolation_description"),
+            ("ephemeral", "ephemeral_description"),
+            ("gpu", "gpu_description"),
+            ("readonly", "readonly_description"),
+        ):
+            self._action_row(security, title_key, subtitle_key)
+        self.pages.add_titled(page, "overview", translate(self.language, "overview"))
 
-        notebook.append_page(tab_res, Gtk.Label(label="Kaynak ve Ekran"))
+    def _combo_row(self, group, title_key, values, active):
+        row = self.Adw.ComboRow()
+        self._bind(row, "set_title", title_key)
+        model = self.Gtk.StringList.new(values)
+        row.set_model(model)
+        row.set_selected(active)
+        group.add(row)
+        return row
 
-        # 3. İzinler ve İzolasyon
-        tab_perms = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        tab_perms.set_margin_top(12)
+    def _build_resources(self):
+        Gtk, Adw = self.Gtk, self.Adw
+        page = self._page_box()
+        resources = self._preferences_group(page, "resource_settings")
+        cpu_count = max(1, allowed_cpu_count())
+        adjustment = Gtk.Adjustment(
+            lower=1,
+            upper=cpu_count,
+            step_increment=1,
+            page_increment=1,
+            value=max(1, cpu_count // 2),
+        )
+        self.cpu_combo = Adw.SpinRow.new(adjustment, 1, 0)
+        self._bind(self.cpu_combo, "set_title", "cpu")
+        self.cpu_combo.set_digits(0)
+        resources.add(self.cpu_combo)
+        self.ram_combo = self._combo_row(
+            resources,
+            "memory",
+            ["1 GB", "2 GB", "3 GB", "4 GB", "6 GB", "8 GB"],
+            3,
+        )
+        self.res_combo = self._combo_row(
+            resources,
+            "resolution",
+            ["1024x768", "1280x720", "1366x768", "1600x900", "1920x1080"],
+            2,
+        )
 
-        self.chk_seccomp = Gtk.CheckButton(label="Seccomp BPF Sistem Çağrısı Koruması (Önerilen)")
-        self.chk_seccomp.set_active(True)
-        seccomp_hint = Gtk.Label()
-        seccomp_hint.set_markup("<small>    ↳ Tehlikeli çekirdek/mount/namespace çağrılarını (unshare, bpf, kexec, io_uring, ptrace) engeller.</small>")
-        seccomp_hint.set_xalign(0)
+        display = self._preferences_group(page, "display_settings")
+        self.hardware_acceleration = Adw.SwitchRow()
+        self._bind(self.hardware_acceleration, "set_title", "hardware_acceleration")
+        self._bind(
+            self.hardware_acceleration,
+            "set_subtitle",
+            "hardware_acceleration_description",
+        )
+        self.hardware_acceleration.set_active(DEFAULT_PERMISSIONS.hardware_acceleration)
+        self.hardware_acceleration.set_sensitive(False)
+        display.add(self.hardware_acceleration)
+        self.pages.add_titled(page, "resources", translate(self.language, "resources"))
 
-        self.chk_net = Gtk.CheckButton(label="İnternet ve Ağ Erişimi (Ana sistem ağı paylaşılır)")
-        self.chk_net.set_active(False)
-        self.chk_audio = Gtk.CheckButton(label="Ses Desteği (PulseAudio / PipeWire Soketi)")
-        self.chk_audio.set_active(False)
-        audio_hint = Gtk.Label()
-        audio_hint.set_markup("<small>    ↳ Uyarı: Ses soketi paylaşımı host ses akışına ve mikrofona erişim yüzeyi açar.</small>")
-        audio_hint.set_xalign(0)
+    def _permission_row(self, group, attribute, title_key, subtitle_key, enabled, warning):
+        row = self.Adw.SwitchRow()
+        self._bind(row, "set_title", title_key)
+        self._bind(row, "set_subtitle", subtitle_key)
+        row.set_active(enabled)
+        group.add(row)
+        setattr(self, attribute, row)
+        if warning:
+            badge = self.Gtk.Label()
+            badge.add_css_class("warning-pill")
+            self._bind(badge, "set_text", "high_impact")
+            row.add_suffix(badge)
+        return row
 
-        self.chk_share = Gtk.CheckButton(label="Paylaşılan Klasör (~/SafeBox-Paylasim Köprüsü)")
-        self.chk_share.set_active(False)
-        share_hint = Gtk.Label()
-        share_hint.set_markup("<small>    ↳ Uyarı: Yalnızca ~/SafeBox-Paylasim dizini çift yönlü (okuma/yazma) bağlanır.</small>")
-        share_hint.set_xalign(0)
+    def _build_permissions(self):
+        page = self._page_box()
+        group = self._preferences_group(page, "permission_settings")
+        self.chk_seccomp = self._permission_row(
+            group, "chk_seccomp", "seccomp", "seccomp_description",
+            DEFAULT_PERMISSIONS.seccomp, False,
+        )
+        self.chk_net = self._permission_row(
+            group, "chk_net", "network", "network_description",
+            DEFAULT_PERMISSIONS.network, True,
+        )
+        self.chk_audio = self._permission_row(
+            group, "chk_audio", "audio", "audio_description",
+            DEFAULT_PERMISSIONS.audio, True,
+        )
+        self.chk_share = self._permission_row(
+            group, "chk_share", "shared_folder", "shared_folder_description",
+            DEFAULT_PERMISSIONS.shared_folder, True,
+        )
+        self.pages.add_titled(page, "permissions", translate(self.language, "permissions"))
 
-        tab_perms.pack_start(self.chk_seccomp, False, False, 0)
-        tab_perms.pack_start(seccomp_hint, False, False, 0)
-        tab_perms.pack_start(self.chk_net, False, False, 0)
-        tab_perms.pack_start(self.chk_audio, False, False, 0)
-        tab_perms.pack_start(audio_hint, False, False, 0)
-        tab_perms.pack_start(self.chk_share, False, False, 0)
-        tab_perms.pack_start(share_hint, False, False, 0)
-        notebook.append_page(tab_perms, Gtk.Label(label="İzinler ve İzolasyon"))
-
-        # 4. Konsol ve Günlük
-        tab_console = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        tab_console.set_margin_top(8)
-
+    def _build_console(self):
+        Gtk = self.Gtk
+        page = self._page_box()
+        heading = Gtk.Label(xalign=0)
+        self._bind(heading, "set_text", "logs")
+        heading.add_css_class("title-3")
+        page.append(heading)
+        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        frame.add_css_class("console")
+        frame.set_margin_top(8)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(frame, f"set_margin_{side}")(12)
         self.console_view = Gtk.TextView()
         self.console_view.set_editable(False)
         self.console_view.set_monospace(True)
+        self.console_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.console_view.add_css_class("console")
         scroll = Gtk.ScrolledWindow()
-        scroll.add(self.console_view)
-        tab_console.pack_start(scroll, True, True, 0)
+        scroll.set_min_content_height(260)
+        scroll.set_child(self.console_view)
+        frame.append(scroll)
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.copy_button = Gtk.Button()
+        self._bind(self.copy_button, "set_label", "copy")
+        self.copy_button.connect("clicked", self._copy_log)
+        self.clear_button = Gtk.Button()
+        self._bind(self.clear_button, "set_label", "clear")
+        self.clear_button.connect("clicked", self._clear_log)
+        self.refresh_button = Gtk.Button()
+        self._bind(self.refresh_button, "set_label", "refresh")
+        self.refresh_button.connect("clicked", self._refresh_diagnostics)
+        for button in (self.copy_button, self.clear_button, self.refresh_button):
+            actions.append(button)
+        frame.append(actions)
+        page.append(frame)
 
-        cmd_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        cmd_lbl = Gtk.Label(label="Komut:")
+        command = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        command.set_margin_top(8)
+        command_label = Gtk.Label()
+        self._bind(command_label, "set_text", "command")
+        command.append(command_label)
         self.cmd_entry = Gtk.Entry()
-        self.cmd_entry.set_placeholder_text("Komut girmek için buraya yazın (yardım için: help)")
+        self._bind(self.cmd_entry, "set_placeholder_text", "command_placeholder")
+        self.cmd_entry.set_hexpand(True)
         self.cmd_entry.connect("activate", self.on_run_command)
-        self.btn_run = Gtk.Button(label="Çalıştır")
+        command.append(self.cmd_entry)
+        self.btn_run = Gtk.Button()
+        self._bind(self.btn_run, "set_label", "run")
         self.btn_run.connect("clicked", self.on_run_command)
+        command.append(self.btn_run)
+        page.append(command)
+        self.pages.add_titled(page, "console", translate(self.language, "console"))
 
-        cmd_box.pack_start(cmd_lbl, False, False, 0)
-        cmd_box.pack_start(self.cmd_entry, True, True, 0)
-        cmd_box.pack_start(self.btn_run, False, False, 0)
-        tab_console.pack_start(cmd_box, False, False, 0)
+    def _create_theme_popover(self):
+        Gtk = self.Gtk
+        popover = Gtk.Popover()
+        choices = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        choices.set_margin_top(8)
+        choices.set_margin_bottom(8)
+        for key, scheme in (
+            ("theme_dark", self.Adw.ColorScheme.FORCE_DARK),
+            ("theme_light", self.Adw.ColorScheme.FORCE_LIGHT),
+            ("theme_system", self.Adw.ColorScheme.DEFAULT),
+        ):
+            button = Gtk.Button()
+            self._bind(button, "set_label", key)
+            button.connect("clicked", self._set_theme, scheme)
+            choices.append(button)
+        popover.set_child(choices)
+        return popover
 
-        notebook.append_page(tab_console, Gtk.Label(label="Konsol ve Günlük"))
+    def _toggle_language(self, button):
+        self.language = "en" if button.get_active() else "tr"
+        button.set_label("TR" if self.language == "en" else "EN")
+        self._update_language()
 
-        # Butonlar
-        bottom_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        btn_close = Gtk.Button(label="Kapat")
-        btn_close.connect("clicked", Gtk.main_quit)
+    def _update_language(self):
+        for widget, method, key in self.translatable:
+            getattr(widget, method)(translate(self.language, key))
+        self.window_title.set_title(translate(self.language, "app_title"))
+        self.window_title.set_subtitle(translate(self.language, "subtitle"))
+        self.theme_button.set_label(translate(self.language, "theme"))
+        self.language_button.set_tooltip_text(translate(self.language, "language"))
+        self.navigation_button.set_label(translate(self.language, "navigation"))
+        for key in ("overview", "resources", "permissions", "console"):
+            child = self.pages.get_child_by_name(key)
+            self.pages.get_page(child).set_title(translate(self.language, key))
+        self._update_status_labels()
 
-        self.btn_start = Gtk.Button(label="▶ Sanal Alanı Başlat")
-        self.btn_start.get_style_context().add_class("suggested-action")
-        self.btn_start.connect("clicked", self.on_start_sandbox)
+    def _set_theme(self, button, scheme):
+        self.Adw.StyleManager.get_default().set_color_scheme(scheme)
+        self.theme_button.popdown()
 
-        bottom_box.pack_start(btn_close, False, False, 0)
-        bottom_box.pack_end(self.btn_start, False, False, 0)
-        vbox.pack_start(bottom_box, False, False, 0)
+    def _sync_theme_class(self, *_args):
+        manager = self.Adw.StyleManager.get_default()
+        if manager.get_dark():
+            self.window.remove_css_class("light")
+        else:
+            self.window.add_css_class("light")
 
-        self.append_log(f"SafeBox Kontrol Merkezi Hazır (Sürüm: {VERSION}).")
-        self.append_log("Komut listesini görmek için 'help' yazabilirsiniz.")
+    def _on_navigation_selected(self, list_box, row):
+        if row is not None:
+            self.pages.set_visible_child_name(
+                ("overview", "resources", "permissions", "console")[int(row.get_name())]
+            )
+            if self.split_view.get_collapsed():
+                self.split_view.set_show_content(True)
+                self.navigation_button.set_active(True)
+
+    def _on_split_collapsed(self, split_view, _property):
+        collapsed = split_view.get_collapsed()
+        self.navigation_button.set_visible(collapsed)
+        if collapsed:
+            self.navigation_button.set_active(split_view.get_show_content())
+
+    def _toggle_navigation_panel(self, button):
+        if hasattr(self, "split_view") and self.split_view.get_collapsed():
+            self.split_view.set_show_content(button.get_active())
+
+    def _combo_value(self, row):
+        model = row.get_model()
+        return model.get_string(row.get_selected()) if row.get_selected() >= 0 else None
+
+    def _update_status_labels(self):
+        status = self.query_core_status() or {}
+        self.status_badge.set_text(
+            translate(self.language, "status_running" if status.get("running") else "status_ready")
+        )
+        rootfs_ready = status.get("rootfs_ok") is True
+        if rootfs_ready:
+            self.rootfs_badge.remove_css_class("warning-pill")
+            self.rootfs_badge.add_css_class("status-pill")
+        else:
+            self.rootfs_badge.remove_css_class("status-pill")
+            self.rootfs_badge.add_css_class("warning-pill")
+        self.rootfs_badge.set_text(
+            translate(self.language, "rootfs_ready" if rootfs_ready else "rootfs_missing")
+        )
+        if status.get("running"):
+            self.btn_start.set_sensitive(False)
+            self.btn_start.set_label(translate(self.language, "status_running"))
+        elif not self._busy_starting:
+            self.btn_start.set_sensitive(True)
+            self.btn_start.set_label(translate(self.language, "start"))
+
+    def refresh_status(self):
+        self._update_status_labels()
+
+    def _poll_status(self):
+        self._update_status_labels()
+        return True
+
+    def _copy_log(self, button):
+        start, end = self.console_view.get_buffer().get_bounds()
+        self.Gdk.Display.get_default().get_clipboard().set_text(
+            self.console_view.get_buffer().get_text(start, end, True)
+        )
+        self.append_log(translate(self.language, "copied"))
+
+    def _clear_log(self, button):
+        self.console_view.get_buffer().set_text("")
+        self.append_log(translate(self.language, "log_cleared"))
+
+    def _refresh_diagnostics(self, button):
+        self.refresh_status()
+        self.append_log(translate(self.language, "diagnostics_refreshed"))
 
     def append_log(self, text):
         buf = self.console_view.get_buffer()
@@ -351,7 +528,7 @@ class SafeBoxGUI(Gtk.Window):
         ALLOWED_DEV_CMDS = {"uname", "whoami", "pwd", "ls", "echo", "date"}
 
         if cmd == "help":
-            self.append_log(f"SafeBox Sürüm: {VERSION}")
+            self.append_log(f"SafeBox Sürüm: {self.version}")
             self.append_log("--- Kullanılabilir Komutlar ---")
             self.append_log("help      : Bu yardım menüsünü gösterir")
             self.append_log("status    : SafeBox durumunu gösterir")
@@ -385,7 +562,7 @@ class SafeBoxGUI(Gtk.Window):
         elif cmd == "sysinfo":
             status_data = self.query_core_status()
             rootfs_state = "Hazır" if (status_data and status_data.get("rootfs_ok")) else "Bilinmiyor/Eksik"
-            self.append_log(f"SafeBox Sürüm: {VERSION}\nÇekirdek: Rust (safebox-core)\nMasaüstü: Cinnamon 2D\nRootFS: {rootfs_state}")
+            self.append_log(f"SafeBox Sürüm: {self.version}\nÇekirdek: Rust (safebox-core)\nMasaüstü: Cinnamon 2D\nRootFS: {rootfs_state}")
         elif cmd == "purge":
             if self._find_running_sandbox_pid(retries=1):
                 self.append_log("[UYARI] SafeBox aktifken önbellek temizlenemez. Önce oturumu kapatın.")
@@ -406,8 +583,8 @@ class SafeBoxGUI(Gtk.Window):
                 return
 
             is_ultra = (cmd == "test ultra")
-            ram_text = self.ram_combo.get_active_text() or "4 GB"
-            cpu_text = self.cpu_combo.get_active_text() or "1 Çekirdek"
+            ram_text = self._combo_value(self.ram_combo) or "4 GB"
+            cpu_text = str(int(self.cpu_combo.get_value()))
             expected_ram_gb = int(ram_text.split()[0])
             expected_cpu_cores = int(cpu_text.split()[0])
             net_shared = self.chk_net.get_active()
@@ -816,9 +993,9 @@ class SafeBoxGUI(Gtk.Window):
             GLib.idle_add(reenable_console)
 
     def on_start_sandbox(self, widget):
-        ram_text = self.ram_combo.get_active_text()
-        cpu_text = self.cpu_combo.get_active_text()
-        res = self.res_combo.get_active_text()
+        ram_text = self._combo_value(self.ram_combo)
+        cpu_text = str(int(self.cpu_combo.get_value()))
+        res = self._combo_value(self.res_combo)
         if not ram_text or not cpu_text or not res:
             self.append_log("[HATA] Lütfen RAM, CPU ve çözünürlük seçin.")
             return
@@ -831,6 +1008,8 @@ class SafeBoxGUI(Gtk.Window):
         seccomp = "1" if self.chk_seccomp.get_active() else "0"
 
         self.btn_start.set_sensitive(False)
+        self._busy_starting = True
+        self.btn_start.set_label(translate(self.language, "starting"))
         self.append_log(f"[BAŞLATILIYOR] RAM={ram}GB, CPU={cpu}, Ekran={res}, Seccomp={seccomp}...")
 
         def run_thread():
@@ -840,67 +1019,49 @@ class SafeBoxGUI(Gtk.Window):
                 proc = subprocess.run(cmd)
                 rc = proc.returncode
             except Exception as e:
-                GLib.idle_add(self.append_log, f"[HATA] Engine başlatılamadı: {e}")
+                self.GLib.idle_add(self.append_log, f"[HATA] Engine başlatılamadı: {e}")
                 rc = 1
-            GLib.idle_add(self.on_sandbox_finished, rc)
+            self.GLib.idle_add(self.on_sandbox_finished, rc)
 
         threading.Thread(target=run_thread, daemon=True).start()
 
     def on_sandbox_finished(self, returncode):
         if returncode == 0:
+            self._busy_starting = False
             self.btn_start.set_sensitive(True)
+            self.btn_start.set_label(translate(self.language, "start"))
             self.append_log("[KAPANDI] Sanal alan sonlandırıldı.")
+            self.refresh_status()
             return
 
         if returncode == 106:
+            self._busy_starting = False
             self.btn_start.set_sensitive(True)
+            self.btn_start.set_label(translate(self.language, "start"))
             self.append_log("[UYARI] SafeBox zaten çalışıyor. Aynı anda birden fazla oturum açılamaz.")
+            self.refresh_status()
             return
 
         if returncode == 105:
             self.append_log("[HATA] RootFS eksik. Kurulum gerekiyor.")
-            dialog = Gtk.MessageDialog(
-                transient_for=self,
-                flags=0,
-                message_type=Gtk.MessageType.WARNING,
-                buttons=Gtk.ButtonsType.YES_NO,
-                text="SafeBox RootFS Eksik",
+            dialog = self.Adw.MessageDialog.new(
+                self.window,
+                translate(self.language, "rootfs_dialog_title"),
+                translate(self.language, "rootfs_dialog_body"),
             )
-            dialog.format_secondary_text(
-                "Sanal alanın çalışması için temel dosya sistemi (RootFS) kurulu değil.\n"
-                "Otomatik kurulumu başlatmak ister misiniz? (Root yetkisi gerektirebilir)"
-            )
-            response = dialog.run()
-            dialog.destroy()
-
-            if response == Gtk.ResponseType.YES:
-                self.append_log("[BİLGİ] RootFS kurulumu başlatılıyor...")
-
-                def setup_thread():
-                    setup_cmd = ["pkexec", resolve_bin("safebox-setup"), "--yes"]
-                    try:
-                        s_proc = subprocess.run(setup_cmd)
-                        rc = s_proc.returncode
-                    except Exception as e:
-                        GLib.idle_add(self.append_log, f"[HATA] Kurulum başlatılamadı: {e}")
-                        rc = 1
-
-                    def on_setup_done():
-                        self.btn_start.set_sensitive(True)
-                        if rc == 0:
-                            self.append_log("[BİLGİ] Kurulum başarıyla tamamlandı. Yeniden başlatabilirsiniz.")
-                        else:
-                            self.append_log(f"[HATA] Kurulum başarısız oldu (Hata kodu: {rc}).")
-
-                    GLib.idle_add(on_setup_done)
-
-                threading.Thread(target=setup_thread, daemon=True).start()
-                return
-
-            self.btn_start.set_sensitive(True)
+            dialog.add_response("cancel", translate(self.language, "cancel"))
+            dialog.add_response("setup", translate(self.language, "install"))
+            dialog.set_response_appearance("setup", self.Adw.ResponseAppearance.SUGGESTED)
+            dialog.set_default_response("setup")
+            dialog.set_close_response("cancel")
+            dialog.connect("response", self._on_rootfs_dialog_response)
+            dialog.present()
             return
 
         self.btn_start.set_sensitive(True)
+        self._busy_starting = False
+        self.btn_start.set_label(translate(self.language, "start"))
+        self.refresh_status()
         self.append_log(f"[HATA] Beklenmeyen kapanış (Hata kodu: {returncode})")
 
         # Hata detaylarını yalnızca son oturum logundan çıkar
@@ -927,12 +1088,50 @@ class SafeBoxGUI(Gtk.Window):
             except Exception:
                 pass
 
+    def _on_rootfs_dialog_response(self, dialog, response):
+        if response != "setup":
+            self._busy_starting = False
+            self.btn_start.set_sensitive(True)
+            self.btn_start.set_label(translate(self.language, "start"))
+            return
+        self.append_log("[BİLGİ] RootFS kurulumu başlatılıyor...")
+
+        def setup_thread():
+            setup_cmd = ["pkexec", resolve_bin("safebox-setup"), "--yes"]
+            try:
+                rc = subprocess.run(setup_cmd).returncode
+            except Exception as e:
+                self.GLib.idle_add(self.append_log, f"[HATA] Kurulum başlatılamadı: {e}")
+                rc = 1
+
+            def on_setup_done():
+                self._busy_starting = False
+                self.btn_start.set_sensitive(True)
+                self.btn_start.set_label(translate(self.language, "start"))
+                if rc == 0:
+                    self.append_log("[BİLGİ] Kurulum başarıyla tamamlandı. Yeniden başlatabilirsiniz.")
+                else:
+                    self.append_log(f"[HATA] Kurulum başarısız oldu (Hata kodu: {rc}).")
+                self.refresh_status()
+
+            self.GLib.idle_add(on_setup_done)
+
+        threading.Thread(target=setup_thread, daemon=True).start()
+
 
 def main():
-    app = SafeBoxGUI()
-    app.connect("destroy", Gtk.main_quit)
-    app.show_all()
-    Gtk.main()
+    global _GTK, GLib
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    gi.require_version("Gdk", "4.0")
+    from gi.repository import Adw, Gdk, GLib, Gtk
+
+    _GTK = (Gtk, Adw, GLib, Gdk)
+    app = Adw.Application(application_id="com.winexe.safebox")
+    app.connect("activate", lambda application: SafeBoxGUI(application).window.present())
+    return app.run(None)
 
 
 if __name__ == "__main__":

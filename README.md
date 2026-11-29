@@ -25,8 +25,8 @@ SafeBox, Linux üzerinde şüpheli dosyaları incelemek, güvenli ortamda gezinm
 * **Seccomp BPF Koruması:** Doğrudan Rust çekirdeği tarafından üretilen klasik BPF filtresi (`seccomp.rs`) varsayılan olarak aktiftir; `unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl` ve `ptrace` gibi tehlikeli çekirdek çağrılarını `-EPERM` ile engeller.
 * **Sınırlandırılmış Kaynaklar:** Cgroup v2 (`systemd-run --user --scope`) ile maksimum CPU ve RAM kullanım limiti fail-closed olarak uygulanır.
 
-### 🖥️ Kullanıcı Deneyimi (Python/GTK3 + Bash)
-* **GTK3 Kontrol Merkezi (`safebox_gui.py`):** Python/GTK3 arayüzünden RAM limiti, işlemci limiti, Seccomp, ağ ve paylaşım izinlerini yönetin; `safebox-core status --json` üzerinden canlı oturum durumunu izleyin.
+### 🖥️ Kullanıcı Deneyimi (Python/GTK4 + Libadwaita + Bash)
+* **SafeBox Masaüstü (`safebox_gui.py`):** GTK4 ve Libadwaita ile oluşturulmuş, Türkçe/İngilizce arayüzde RAM/CPU sınırlarını, Seccomp, ağ, ses ve paylaşım izinlerini yönetin; `safebox-core status --json` üzerinden canlı durumu izleyin.
 * **Cinnamon 2D Masaüstü (`guest-init`):** Hafif Bash başlatıcısı ile konteyner içi yalıtılmış `dbus` ve Cinnamon 2D yazılım render oturumu açılır.
 
 ### 📦 Standart İçerik (RootFS)
@@ -44,7 +44,7 @@ SafeBox, Linux üzerinde şüpheli dosyaları incelemek, güvenli ortamda gezinm
 
 ```bash
 sudo apt update
-sudo apt install build-essential cargo rustc bubblewrap xserver-xephyr dbus-x11 python3 python3-gi gir1.2-gtk-3.0 debootstrap pkexec x11-utils
+sudo apt install build-essential cargo rustc bubblewrap xserver-xephyr dbus-x11 python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 debootstrap pkexec x11-utils
 ```
 
 ### 2. Kaynaktan Derleme ve Kurulum

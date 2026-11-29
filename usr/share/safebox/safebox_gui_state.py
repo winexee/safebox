@@ -1,0 +1,267 @@
+"""Display-independent configuration and localization helpers for SafeBox."""
+
+import gzip
+import multiprocessing
+import os
+import re
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class PermissionDefaults:
+    seccomp: bool = True
+    network: bool = False
+    audio: bool = False
+    shared_folder: bool = False
+    hardware_acceleration: bool = False
+
+
+DEFAULT_PERMISSIONS = PermissionDefaults()
+
+TRANSLATIONS = {
+    "en": {
+        "app_title": "SafeBox",
+        "subtitle": "A private, isolated desktop for safer exploration",
+        "overview": "Overview",
+        "resources": "Resources & Display",
+        "permissions": "Permissions & Sharing",
+        "console": "Console & Diagnostics",
+        "status_ready": "Ready",
+        "status_running": "Running",
+        "rootfs_ready": "RootFS ready",
+        "rootfs_missing": "RootFS not ready",
+        "hero_description": "A disposable desktop isolated from your personal files.",
+        "start": "Start Sandbox",
+        "starting": "Starting sandbox…",
+        "security_summary": "Security at a glance",
+        "privacy": "Personal privacy",
+        "privacy_description": "Your home files stay outside the sandbox.",
+        "isolation": "Isolated desktop",
+        "isolation_description": "Runs in a separate user and process namespace.",
+        "ephemeral": "Ephemeral RAM",
+        "ephemeral_description": "RAM is volatile; sandbox changes are discarded when the session ends.",
+        "gpu": "GPU acceleration",
+        "gpu_description": "Hardware GPU access stays disabled for isolation.",
+        "readonly": "Read-only system",
+        "readonly_description": "The host system files are not writable from the sandbox.",
+        "resource_settings": "Resource limits",
+        "cpu": "CPU limit (cores)",
+        "memory": "Memory limit",
+        "resolution": "Screen resolution",
+        "display_settings": "Display",
+        "hardware_acceleration": "Hardware acceleration",
+        "hardware_acceleration_description": "GPU device passthrough is unavailable by design.",
+        "permission_settings": "Sandbox permissions",
+        "network": "Network access",
+        "network_description": "Shares the host network. Off keeps network access isolated.",
+        "audio": "Audio access",
+        "audio_description": "Shares the host audio socket and may expose microphone access.",
+        "shared_folder": "Writable shared folder",
+        "shared_folder_description": "Mounts ~/SafeBox-Paylasim as a read/write folder.",
+        "seccomp": "Seccomp system-call filter",
+        "seccomp_description": "Blocks high-risk kernel and namespace system calls.",
+        "security_impact": "Security impact",
+        "high_impact": "Expanded access",
+        "logs": "Session log",
+        "copy": "Copy",
+        "clear": "Clear",
+        "refresh": "Refresh diagnostics",
+        "command": "Command",
+        "command_placeholder": "Enter a command (type help for commands)",
+        "run": "Run",
+        "language": "Language",
+        "navigation": "Sections",
+        "theme": "Appearance",
+        "theme_dark": "Dark",
+        "theme_light": "Light",
+        "theme_system": "System",
+        "copied": "Log copied to clipboard.",
+        "log_cleared": "Log cleared.",
+        "diagnostics_refreshed": "Diagnostics refreshed.",
+        "rootfs_dialog_title": "SafeBox RootFS is missing",
+        "rootfs_dialog_body": "The sandbox needs its base filesystem. Start the setup now? Administrator authorization may be required.",
+        "install": "Set up",
+        "cancel": "Cancel",
+        "sandbox_ready_log": "SafeBox is ready (version: {version}).",
+    },
+    "tr": {
+        "app_title": "SafeBox",
+        "subtitle": "Güvenli keşif için özel ve yalıtılmış masaüstü",
+        "overview": "Genel Bakış",
+        "resources": "Kaynak ve Ekran",
+        "permissions": "İzinler ve Paylaşım",
+        "console": "Konsol ve Tanılama",
+        "status_ready": "Hazır",
+        "status_running": "Çalışıyor",
+        "rootfs_ready": "RootFS hazır",
+        "rootfs_missing": "RootFS hazır değil",
+        "hero_description": "Kişisel dosyalarınızdan yalıtılmış, geçici bir masaüstü.",
+        "start": "Sanal Alanı Başlat",
+        "starting": "Sanal alan başlatılıyor…",
+        "security_summary": "Güvenlik özeti",
+        "privacy": "Kişisel gizlilik",
+        "privacy_description": "Ev dizininiz sanal alanın dışında kalır.",
+        "isolation": "Yalıtılmış masaüstü",
+        "isolation_description": "Ayrı kullanıcı ve süreç ad alanında çalışır.",
+        "ephemeral": "Geçici bellek (RAM)",
+        "ephemeral_description": "RAM uçucudur; oturum sona erince sanal alan değişiklikleri silinir.",
+        "gpu": "GPU hızlandırması",
+        "gpu_description": "Yalıtım için donanım GPU erişimi kapalıdır.",
+        "readonly": "Salt okunur sistem",
+        "readonly_description": "Ana sistem dosyaları sanal alandan yazılamaz.",
+        "resource_settings": "Kaynak sınırları",
+        "cpu": "CPU sınırı (çekirdek)",
+        "memory": "Bellek sınırı",
+        "resolution": "Ekran çözünürlüğü",
+        "display_settings": "Ekran",
+        "hardware_acceleration": "Donanım hızlandırması",
+        "hardware_acceleration_description": "GPU aygıtı aktarımı tasarım gereği kullanılamaz.",
+        "permission_settings": "Sanal alan izinleri",
+        "network": "Ağ erişimi",
+        "network_description": "Ana sistem ağını paylaşır. Kapalıyken ağ yalıtılır.",
+        "audio": "Ses erişimi",
+        "audio_description": "Ana sistem ses soketini paylaşır ve mikrofon erişimi açabilir.",
+        "shared_folder": "Yazılabilir paylaşılan klasör",
+        "shared_folder_description": "~/SafeBox-Paylasim dizinini okuma/yazma ile bağlar.",
+        "seccomp": "Seccomp sistem çağrısı filtresi",
+        "seccomp_description": "Yüksek riskli çekirdek ve ad alanı çağrılarını engeller.",
+        "security_impact": "Güvenlik etkisi",
+        "high_impact": "Erişim alanı genişler",
+        "logs": "Oturum günlüğü",
+        "copy": "Kopyala",
+        "clear": "Temizle",
+        "refresh": "Tanılamayı yenile",
+        "command": "Komut",
+        "command_placeholder": "Komut girin (komutlar için help yazın)",
+        "run": "Çalıştır",
+        "language": "Dil",
+        "navigation": "Bölümler",
+        "theme": "Görünüm",
+        "theme_dark": "Koyu",
+        "theme_light": "Açık",
+        "theme_system": "Sistem",
+        "copied": "Günlük panoya kopyalandı.",
+        "log_cleared": "Günlük temizlendi.",
+        "diagnostics_refreshed": "Tanılama yenilendi.",
+        "rootfs_dialog_title": "SafeBox RootFS eksik",
+        "rootfs_dialog_body": "Sanal alan için temel dosya sistemi gerekiyor. Kurulumu şimdi başlatılsın mı? Yönetici yetkisi gerekebilir.",
+        "install": "Kur",
+        "cancel": "İptal",
+        "sandbox_ready_log": "SafeBox hazır (sürüm: {version}).",
+    },
+}
+
+
+def translate(language, key, **values):
+    """Return a localized string, falling back to English for unknown keys."""
+    template = TRANSLATIONS.get(language, TRANSLATIONS["en"]).get(
+        key, TRANSLATIONS["en"].get(key, key)
+    )
+    return template.format(**values)
+
+
+def cpu_list_count(spec):
+    count = 0
+    try:
+        for item in spec.split(","):
+            if not item:
+                return None
+            if "-" in item:
+                start, end = (int(value) for value in item.split("-", 1))
+                if start < 0 or end < start:
+                    return None
+                count += end - start + 1
+            else:
+                cpu = int(item)
+                if cpu < 0:
+                    return None
+                count += 1
+    except ValueError:
+        return None
+    return count or None
+
+
+def allowed_cpu_count():
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            allowed = os.sched_getaffinity(0)
+            if allowed:
+                return len(allowed)
+        except (AttributeError, OSError):
+            pass
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as status_file:
+            spec = next(
+                (
+                    line.split(":", 1)[1].strip()
+                    for line in status_file
+                    if line.startswith("Cpus_allowed_list:")
+                ),
+                "",
+            )
+    except OSError:
+        spec = ""
+    return cpu_list_count(spec) or multiprocessing.cpu_count() or 1
+
+
+def get_app_version(metadata_paths=None):
+    """Read the installed/project version from package metadata, never a UI constant."""
+    snap_version = os.environ.get("SNAP_VERSION")
+    if snap_version:
+        return snap_version
+    if metadata_paths is None:
+        source_root = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "..")
+        )
+        metadata_paths = [
+            os.path.join(source_root, "debian", "changelog"),
+            "/usr/share/doc/safebox/changelog.Debian.gz",
+            "/usr/share/doc/safebox/changelog.gz",
+        ]
+    pattern = re.compile(r"^safebox \(([^)]+)\)")
+    for path in metadata_paths:
+        try:
+            opener = gzip.open if path.endswith(".gz") else open
+            with opener(path, "rt", encoding="utf-8") as metadata_file:
+                match = pattern.match(metadata_file.readline())
+            if match:
+                return match.group(1).split("-", 1)[0]
+        except (OSError, UnicodeError):
+            continue
+    return "unknown"
+
+
+def resolve_bin(binary_name):
+    """Resolve an executable across Snap, a local checkout, and /usr/bin."""
+    snap_dir = os.environ.get("SNAP")
+    candidates = []
+    if snap_dir:
+        candidates.extend(
+            (
+                os.path.join(snap_dir, "usr", "bin", binary_name),
+                os.path.join(snap_dir, "bin", binary_name),
+            )
+        )
+
+    usr_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    repo_root = os.path.dirname(usr_root)
+    candidates.extend(
+        (
+            os.path.join(usr_root, "bin", binary_name),
+            os.path.join(repo_root, "target", "release", binary_name),
+            os.path.join(repo_root, "target", "debug", binary_name),
+            os.path.join("/usr/bin", binary_name),
+        )
+    )
+    for path in candidates:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return os.path.join("/usr/bin", binary_name)
+
+
+def runtime_dir():
+    """Return the per-user runtime directory shared with safebox-core."""
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg and os.path.isdir(xdg) and os.access(xdg, os.W_OK):
+        return os.path.join(xdg, "safebox")
+    return os.path.expanduser("~/.local/share/safebox/run")

@@ -22,7 +22,7 @@ SafeBox is a **Rust-powered**, **Bubblewrap**-based Linux **container (namespace
 - **Namespace Isolation:** Separates User, PID, UTS, IPC, Cgroup (`--unshare-cgroup-try`), and optional Network namespaces via Bubblewrap (`bwrap`).
 - **Seccomp BPF Filtering:** Denies high-risk syscalls (`unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl`, `ptrace`, etc.) with `-EPERM`; filters namespace flags on `clone`, and returns `ENOSYS` for `clone3` so libc can fall back to the filtered `clone` syscall.
 - **Fail-Closed Resource Limits:** Enforces Cgroup v2 `MemoryMax`, `CPUQuota`, and CPU affinity (`taskset`) through `systemd-run --user --scope`.
-- **Python/GTK3 Control Center & Bash Guest Init:** Pragmatic GTK3 desktop settings UI paired with a minimal, `shellcheck`-clean Bash guest entrypoint (`guest-init`).
+- **Python/GTK4 + Libadwaita Desktop & Bash Guest Init:** Modern bilingual desktop UI for resource limits, sandbox permissions, and live status, paired with a minimal, `shellcheck`-clean Bash guest entrypoint (`guest-init`).
 
 ---
 
@@ -32,7 +32,7 @@ SafeBox is a **Rust-powered**, **Bubblewrap**-based Linux **container (namespace
 
 ```bash
 sudo apt update
-sudo apt install build-essential cargo rustc bubblewrap xserver-xephyr dbus-x11 python3 python3-gi gir1.2-gtk-3.0 debootstrap pkexec x11-utils
+sudo apt install build-essential cargo rustc bubblewrap xserver-xephyr dbus-x11 python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 debootstrap pkexec x11-utils
 ```
 
 ### 2. Build & Install from Source
@@ -57,7 +57,7 @@ sudo safebox-setup
 
 ## 💻 Usage & Automated Tests
 
-Launch the GTK3 control center:
+Launch the GTK4 + Libadwaita desktop:
 
 ```bash
 safebox

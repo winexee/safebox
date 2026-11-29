@@ -20,6 +20,8 @@ SHARE_DIR = os.path.join(REPO_ROOT, "usr", "share", "safebox")
 if SHARE_DIR not in sys.path:
     sys.path.insert(0, SHARE_DIR)
 
+import safebox_gui_state
+
 
 def find_rust_binary(name):
     for rel in (f"target/release/{name}", f"target/debug/{name}"):
@@ -42,8 +44,11 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
             self.assertEqual(res.returncode, 0, f"bash -n failed for {rel}: {res.stderr}")
 
     def test_python_compile(self):
-        path = os.path.join(REPO_ROOT, "usr/share/safebox/safebox_gui.py")
-        py_compile.compile(path, doraise=True)
+        for rel in (
+            "usr/share/safebox/safebox_gui.py",
+            "usr/share/safebox/safebox_gui_state.py",
+        ):
+            py_compile.compile(os.path.join(REPO_ROOT, rel), doraise=True)
 
     def test_executable_permissions(self):
         exec_files = [
@@ -96,6 +101,13 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         self.assertIn("${shlibs:Depends}", control)
         self.assertIn("pkexec | policykit-1", control)
         self.assertIn("x11-utils", control)
+        self.assertIn("gir1.2-gtk-4.0", control)
+        self.assertIn("gir1.2-adw-1", control)
+        self.assertNotIn("gir1.2-gtk-3.0", control)
+
+        with open(os.path.join(REPO_ROOT, "debian", "install"), encoding="utf-8") as fh:
+            install_text = fh.read()
+        self.assertIn("usr/share/safebox/safebox_gui_state.py /usr/share/safebox/", install_text)
 
         with open(os.path.join(REPO_ROOT, "debian", "rules"), encoding="utf-8") as fh:
             rules = fh.read()
@@ -184,14 +196,19 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, "usr", "share", "safebox", "safebox_gui.py"), encoding="utf-8") as fh:
             gui_text = fh.read()
         self.assertNotIn("subprocess.run(cmd, timeout=", gui_text)
-        self.assertIn("Kaynak Sınırlandırması", gui_text)
+        self.assertIn("Adw.NavigationSplitView", gui_text)
+        self.assertIn("Adw.PreferencesGroup", gui_text)
+        self.assertIn("Adw.SpinRow", gui_text)
         self.assertIn("query_core_status", gui_text)
         self.assertIn("_allowed_cpu_count", gui_text)
         self.assertNotIn('"/var/lib/safebox/rootfs/.safebox-rootfs-complete"', gui_text)
         self.assertIn('resolve_bin("safebox-setup"), "--yes"', gui_text)
         self.assertIn("query_core_status", gui_text)
-        for option in ("chk_net", "chk_audio", "chk_share"):
-            self.assertIn(f"self.{option}.set_active(False)", gui_text)
+        self.assertFalse(safebox_gui_state.DEFAULT_PERMISSIONS.network)
+        self.assertFalse(safebox_gui_state.DEFAULT_PERMISSIONS.audio)
+        self.assertFalse(safebox_gui_state.DEFAULT_PERMISSIONS.shared_folder)
+        self.assertFalse(safebox_gui_state.DEFAULT_PERMISSIONS.hardware_acceleration)
+        self.assertTrue(safebox_gui_state.DEFAULT_PERMISSIONS.seccomp)
 
 
 class TestSafeBoxCLIAndGUI(unittest.TestCase):
@@ -278,25 +295,41 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
         self.assertEqual(res.returncode, 1)
         self.assertIn("İç içe sandbox", res.stdout)
 
-    def test_gui_module_helpers_without_deprecation_warning(self):
+    def test_gui_module_helpers_are_headless(self):
         probe_py = (
-            "import os, sys, json, tempfile, warnings\n"
+            "import os, sys, json, tempfile\n"
             f"sys.path.insert(0, {SHARE_DIR!r})\n"
-            "with warnings.catch_warnings(record=True) as caught:\n"
-            "    warnings.simplefilter('always')\n"
-            "    import safebox_gui\n"
-            "deprecations = [str(w.message) for w in caught if 'unix_signal_add_full' in str(w.message)]\n"
-            "assert not deprecations, deprecations\n"
+            "import safebox_gui\n"
+            "import safebox_gui_state\n"
+            "assert 'gi' not in sys.modules\n"
             "assert safebox_gui.resolve_bin('safebox-core').endswith(('target/release/safebox-core', 'target/debug/safebox-core', '/usr/bin/safebox-core'))\n"
             "assert safebox_gui.resolve_bin('safebox-setup').endswith(('target/release/safebox-setup', 'target/debug/safebox-setup', '/usr/bin/safebox-setup'))\n"
             "assert safebox_gui._cpu_list_count('2-3,6,8-9') == 5\n"
             "assert safebox_gui._cpu_list_count('bad') is None\n"
             "assert safebox_gui._allowed_cpu_count() >= 1\n"
+            "assert safebox_gui_state.translate('en', 'start') == 'Start Sandbox'\n"
+            "assert safebox_gui_state.translate('tr', 'start') == 'Sanal Alanı Başlat'\n"
+            "assert not safebox_gui_state.DEFAULT_PERMISSIONS.network\n"
+            "assert not safebox_gui_state.DEFAULT_PERMISSIONS.audio\n"
+            "assert not safebox_gui_state.DEFAULT_PERMISSIONS.shared_folder\n"
         )
         res = subprocess.run([sys.executable, "-c", probe_py], capture_output=True, text=True)
-        if "No module named 'gi'" in res.stderr or "Namespace Gtk not available" in res.stderr:
-            self.skipTest("GTK3 PyGObject unavailable")
         self.assertEqual(res.returncode, 0, f"stderr={res.stderr}")
+
+    def test_gui_state_version_and_localization(self):
+        self.assertEqual(safebox_gui_state.get_app_version(), self._expected_package_version())
+        self.assertEqual(
+            set(safebox_gui_state.TRANSLATIONS["en"]),
+            set(safebox_gui_state.TRANSLATIONS["tr"]),
+        )
+        self.assertEqual(safebox_gui_state.translate("en", "network"), "Network access")
+        self.assertEqual(safebox_gui_state.translate("tr", "network"), "Ağ erişimi")
+
+    def _expected_package_version(self):
+        with open(os.path.join(REPO_ROOT, "debian", "changelog"), encoding="utf-8") as fh:
+            match = re.match(r"safebox \(([^)]+)\)", fh.readline())
+        self.assertIsNotNone(match)
+        return match.group(1).split("-", 1)[0]
 
 
 if __name__ == "__main__":
