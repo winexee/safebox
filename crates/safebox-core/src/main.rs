@@ -867,6 +867,110 @@ fn build_bwrap_args(
     args
 }
 
+fn parse_cpu_list(spec: &str) -> Result<Vec<usize>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("empty CPU list".into());
+    }
+    let mut cpus = Vec::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err(format!("invalid empty token in CPU list: {spec}"));
+        }
+        if let Some((start_s, end_s)) = token.split_once('-') {
+            let start = start_s
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("invalid CPU range start: {token}"))?;
+            let end = end_s
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("invalid CPU range end: {token}"))?;
+            if end < start {
+                return Err(format!("reversed CPU range: {token}"));
+            }
+            cpus.extend(start..=end);
+        } else {
+            let cpu = token
+                .parse::<usize>()
+                .map_err(|_| format!("invalid CPU id: {token}"))?;
+            cpus.push(cpu);
+        }
+    }
+    cpus.sort_unstable();
+    cpus.dedup();
+    if cpus.is_empty() {
+        return Err("no CPUs parsed".into());
+    }
+    Ok(cpus)
+}
+
+fn format_cpu_list(cpus: &[usize]) -> String {
+    if cpus.is_empty() {
+        return String::from("0");
+    }
+    let mut parts = Vec::new();
+    let mut start = cpus[0];
+    let mut prev = cpus[0];
+
+    for &cpu in &cpus[1..] {
+        if cpu == prev + 1 {
+            prev = cpu;
+        } else {
+            parts.push(if start == prev {
+                start.to_string()
+            } else {
+                format!("{start}-{prev}")
+            });
+            start = cpu;
+            prev = cpu;
+        }
+    }
+    parts.push(if start == prev {
+        start.to_string()
+    } else {
+        format!("{start}-{prev}")
+    });
+    parts.join(",")
+}
+
+fn parse_cpus_allowed_from_status(proc_status_path: &Path) -> Option<Vec<usize>> {
+    let raw = fs::read_to_string(proc_status_path).ok()?;
+    for line in raw.lines() {
+        if let Some((key, val)) = line.split_once(':') {
+            if key.trim() == "Cpus_allowed_list" {
+                return parse_cpu_list(val).ok();
+            }
+        }
+    }
+    None
+}
+
+fn resolve_cpu_affinity(
+    proc_status_path: &Path,
+    requested_cores: u32,
+    fallback_cores: usize,
+) -> (usize, String) {
+    if let Some(allowed) = parse_cpus_allowed_from_status(proc_status_path) {
+        let host_avail = allowed.len().max(1);
+        let effective = usize::try_from(requested_cores)
+            .unwrap_or(host_avail)
+            .min(host_avail)
+            .max(1);
+        let affinity = format_cpu_list(&allowed[..effective]);
+        return (effective, affinity);
+    }
+
+    let host_fallback = fallback_cores.max(1);
+    let effective = usize::try_from(requested_cores)
+        .unwrap_or(host_fallback)
+        .min(host_fallback)
+        .max(1);
+    let fallback_list: Vec<usize> = (0..effective).collect();
+    (effective, format_cpu_list(&fallback_list))
+}
+
 fn run_engine(cfg: SandboxConfig) -> i32 {
     let paths = RuntimePaths::from_env();
     if let Err(e) = ensure_runtime_dirs(&paths) {
@@ -945,11 +1049,11 @@ fn run_engine(cfg: SandboxConfig) -> i32 {
         }
     }
 
-    let host_cores = sys::online_cpu_count().max(1);
-    let effective_cores = usize::try_from(cfg.cpu_cores)
-        .unwrap_or(host_cores)
-        .min(host_cores)
-        .max(1);
+    let (effective_cores, cpu_affinity) = resolve_cpu_affinity(
+        Path::new("/proc/self/status"),
+        cfg.cpu_cores,
+        sys::online_cpu_count(),
+    );
 
     if let Err(e) = mock::write_mock_environment(&paths, cfg.ram_gb, effective_cores) {
         guard.log_line(&format!("[HATA] Mock ortam dosyaları yazılamadı: {e}"));
@@ -997,9 +1101,11 @@ fn run_engine(cfg: SandboxConfig) -> i32 {
         }
     };
 
-    let cpu_affinity = format!("0-{}", effective_cores.saturating_sub(1));
     let cpu_quota_val = effective_cores * 100;
 
+    guard.log_line(&format!(
+        "[BİLGİ] CPU affinity: {cpu_affinity} ({effective_cores} çekirdek)"
+    ));
     guard.log_line("[BİLGİ] Sandbox başlatılıyor...");
     guard.log_line("[BİLGİ] Çalıştırma zinciri başlatılıyor...");
     guard.log_line("[BİLGİ] systemd-run ile deneniyor...");
@@ -1288,6 +1394,61 @@ mod tests {
             Some("2".into())
         );
         assert_eq!(extract_json_string(&active, "display"), Some(":10".into()));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cpu_list_parser_and_dynamic_affinity_selection() {
+        assert_eq!(parse_cpu_list("0-3"), Ok(vec![0, 1, 2, 3]));
+        assert_eq!(parse_cpu_list("2-5,8"), Ok(vec![2, 3, 4, 5, 8]));
+        assert_eq!(parse_cpu_list("1,3,5"), Ok(vec![1, 3, 5]));
+        assert_eq!(parse_cpu_list("2-3,6,8-9"), Ok(vec![2, 3, 6, 8, 9]));
+        assert!(parse_cpu_list("").is_err());
+        assert!(parse_cpu_list("5-2").is_err());
+
+        let tmp = std::env::temp_dir().join(format!("safebox_unit_cpulist_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let status_ranges = tmp.join("status_ranges");
+        fs::write(
+            &status_ranges,
+            "Name:\tbash\nCpus_allowed_list:\t2-3,6,8-9\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_cpu_affinity(&status_ranges, 3, 8),
+            (3, "2-3,6".to_string())
+        );
+        assert_eq!(
+            resolve_cpu_affinity(&status_ranges, 8, 8),
+            (5, "2-3,6,8-9".to_string())
+        );
+
+        let status_sparse = tmp.join("status_sparse");
+        fs::write(&status_sparse, "Cpus_allowed_list:\t1,3,5\n").unwrap();
+        assert_eq!(
+            resolve_cpu_affinity(&status_sparse, 2, 8),
+            (2, "1,3".to_string())
+        );
+
+        let status_contiguous = tmp.join("status_contig");
+        fs::write(&status_contiguous, "Cpus_allowed_list:\t0-3\n").unwrap();
+        assert_eq!(
+            resolve_cpu_affinity(&status_contiguous, 1, 4),
+            (1, "0".to_string())
+        );
+        assert_eq!(
+            resolve_cpu_affinity(&status_contiguous, 4, 4),
+            (4, "0-3".to_string())
+        );
+
+        let missing_status = tmp.join("does_not_exist");
+        assert_eq!(
+            resolve_cpu_affinity(&missing_status, 2, 4),
+            (2, "0-1".to_string())
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

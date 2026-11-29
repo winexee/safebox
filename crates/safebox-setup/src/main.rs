@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicI32, Ordering};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_ROOTFS_DIR: &str = "/var/lib/safebox/rootfs";
 const DEFAULT_DISTRO: &str = "noble";
+const COMPLETE_MARKER: &str = ".safebox-rootfs-complete";
+const IN_PROGRESS_MARKER: &str = ".safebox-rootfs-in-progress";
 
 const MS_BIND: u64 = 4096;
 const MNT_DETACH: i32 = 2;
@@ -104,45 +106,193 @@ where
             "--rootfs" => {
                 i += 1;
                 if i >= raw.len() || raw[i].is_empty() {
-                    return Err(
-                        "[HATA] --rootfs parametresi için bir dizin yolu gereklidir.".into(),
-                    );
+                    return Err("--rootfs parametresi için bir dizin yolu gereklidir.".into());
                 }
                 rootfs_dir = PathBuf::from(&raw[i]);
             }
             _ if arg.starts_with("--rootfs=") => {
                 let val = &arg["--rootfs=".len()..];
                 if val.is_empty() {
-                    return Err("[HATA] --rootfs parametresi boş olamaz.".into());
+                    return Err("--rootfs parametresi boş olamaz.".into());
                 }
                 rootfs_dir = PathBuf::from(val);
             }
             "--distro" => {
                 i += 1;
                 if i >= raw.len() || raw[i].is_empty() {
-                    return Err("[HATA] --distro parametresi için sürüm adı gereklidir.".into());
+                    return Err("--distro parametresi için sürüm adı gereklidir.".into());
                 }
                 distro = raw[i].clone();
             }
             _ if arg.starts_with("--distro=") => {
                 let val = &arg["--distro=".len()..];
                 if val.is_empty() {
-                    return Err("[HATA] --distro parametresi boş olamaz.".into());
+                    return Err("--distro parametresi boş olamaz.".into());
                 }
                 distro = val.to_string();
             }
             _ => {
-                return Err(format!("[HATA] Bilinmeyen veya geçersiz parametre: {arg}"));
+                return Err(format!("Bilinmeyen veya geçersiz parametre: {arg}"));
             }
         }
         i += 1;
     }
 
+    let normalized_rootfs = validate_safe_rootfs_target(&rootfs_dir)?;
+
     Ok(CliAction::Run(SetupConfig {
         auto_yes,
-        rootfs_dir,
+        rootfs_dir: normalized_rootfs,
         distro,
     }))
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::Normal(s) => parts.push(s.to_os_string()),
+            Component::Prefix(p) => parts.push(p.as_os_str().to_os_string()),
+        }
+    }
+    let mut out = PathBuf::from("/");
+    for part in parts {
+        out.push(part);
+    }
+    out
+}
+
+fn normalize_target_path(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("--rootfs yolu boş olamaz.".into());
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map_err(|e| format!("Geçerli çalışma dizini alınamadı: {e}"))?
+            .join(path)
+    };
+    let lexical = lexical_normalize(&abs);
+
+    // Also resolve symlinks on the longest existing ancestor so symlinked system dirs are caught.
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = lexical.as_path();
+    while !cur.exists() && fs::symlink_metadata(cur).is_err() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+
+    if cur.exists() {
+        if let Ok(mut resolved) = fs::canonicalize(cur) {
+            for seg in suffix.iter().rev() {
+                resolved.push(seg);
+            }
+            return Ok(lexical_normalize(&resolved));
+        }
+    }
+
+    Ok(lexical)
+}
+
+fn is_forbidden_system_path(normalized: &Path) -> bool {
+    const EXACT_FORBIDDEN: &[&str] = &[
+        "/",
+        "/home",
+        "/mnt",
+        "/media",
+        "/opt",
+        "/root",
+        "/run",
+        "/snap",
+        "/srv",
+        "/tmp",
+        "/var",
+        "/var/cache",
+        "/var/lib",
+        "/var/log",
+        "/var/tmp",
+    ];
+    const TREE_FORBIDDEN: &[&str] = &[
+        "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/proc", "/sbin", "/sys",
+        "/usr",
+    ];
+
+    if EXACT_FORBIDDEN.iter().any(|p| normalized == Path::new(p)) {
+        return true;
+    }
+    TREE_FORBIDDEN
+        .iter()
+        .any(|p| normalized.starts_with(Path::new(p)))
+}
+
+fn validate_safe_rootfs_target(path: &Path) -> Result<PathBuf, String> {
+    let normalized = normalize_target_path(path)?;
+    if is_forbidden_system_path(&normalized) {
+        return Err(format!(
+            "Güvenlik gereği kritik sistem dizini hedef olarak kullanılamaz: {}",
+            normalized.display()
+        ));
+    }
+    Ok(normalized)
+}
+
+fn dir_is_safe_to_remove_as_incomplete(dir: &Path) -> Result<bool, String> {
+    let markers = [COMPLETE_MARKER, IN_PROGRESS_MARKER];
+    if markers.iter().any(|m| dir.join(m).is_file()) {
+        return Ok(true);
+    }
+    let mut entries =
+        fs::read_dir(dir).map_err(|e| format!("Hedef dizin okunamadı ({}): {e}", dir.display()))?;
+    Ok(entries.next().is_none())
+}
+
+fn remove_incomplete_target_dir(dir: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("Hedef dizin bilgisi alınamadı ({}): {e}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "Hedef yol bir dizin değil ({}); veri kaybını önlemek için işlem durduruldu.",
+            dir.display()
+        ));
+    }
+    if !dir_is_safe_to_remove_as_incomplete(dir)? {
+        return Err(format!(
+            "Hedef dizin ({}) boş değil ve SafeBox kurulumuna ait bir işaret dosyası içermiyor. Veri kaybını önlemek için silme işlemi iptal edildi.",
+            dir.display()
+        ));
+    }
+    fs::remove_dir_all(dir).map_err(|e| {
+        format!(
+            "Tamamlanmamış rootfs temizlenemedi ({}): {e}",
+            dir.display()
+        )
+    })
+}
+
+fn format_distro_label(distro: &str) -> String {
+    match distro {
+        "noble" => "Ubuntu 24.04 LTS (noble)".to_string(),
+        "jammy" => "Ubuntu 22.04 LTS (jammy)".to_string(),
+        "focal" => "Ubuntu 20.04 LTS (focal)".to_string(),
+        "oracular" => "Ubuntu 24.10 (oracular)".to_string(),
+        "plucky" => "Ubuntu 25.04 (plucky)".to_string(),
+        "questing" => "Ubuntu 25.10 (questing)".to_string(),
+        "resolute" => "Ubuntu 26.04 LTS (resolute)".to_string(),
+        other => format!("Ubuntu ({other})"),
+    }
 }
 
 fn companion_path(rootfs_dir: &Path, suffix: &str) -> PathBuf {
@@ -366,6 +516,14 @@ fn print_help() {
 }
 
 fn run_setup(cfg: SetupConfig) -> i32 {
+    let rootfs_dir = match validate_safe_rootfs_target(&cfg.rootfs_dir) {
+        Ok(p) => p,
+        Err(e) => {
+            print_error(&e);
+            return 1;
+        }
+    };
+
     if !is_root() {
         print_error("Bu betik root yetkisi gerektirir!");
         println!("Kullanım: sudo safebox-setup");
@@ -374,11 +532,11 @@ fn run_setup(cfg: SetupConfig) -> i32 {
 
     install_signal_handlers();
 
-    let marker = cfg.rootfs_dir.join(".safebox-rootfs-complete");
+    let marker = rootfs_dir.join(COMPLETE_MARKER);
     if marker.is_file() {
         print_warn(&format!(
             "RootFS zaten mevcut ve tam: {}",
-            cfg.rootfs_dir.display()
+            rootfs_dir.display()
         ));
         if !cfg.auto_yes {
             if stdin_is_tty() {
@@ -401,7 +559,7 @@ fn run_setup(cfg: SetupConfig) -> i32 {
         }
     }
 
-    let mut guard = SetupGuard::new(cfg.rootfs_dir.clone());
+    let mut guard = SetupGuard::new(rootfs_dir.clone());
     guard.rollback_armed = true;
 
     if let Err(e) = guard.safe_remove_tmp() {
@@ -417,14 +575,14 @@ fn run_setup(cfg: SetupConfig) -> i32 {
                 return 1;
             }
         }
-        if let Err(e) = fs::rename(&cfg.rootfs_dir, &guard.rootfs_old) {
+        if let Err(e) = fs::rename(&rootfs_dir, &guard.rootfs_old) {
             print_error(&format!("Mevcut rootfs yedeklenemedi: {e}"));
             return 1;
         }
-    } else if cfg.rootfs_dir.is_dir() {
-        print_info("Tamamlanmamış rootfs bulundu, temizleniyor...");
-        if let Err(e) = fs::remove_dir_all(&cfg.rootfs_dir) {
-            print_error(&format!("Tamamlanmamış rootfs temizlenemedi: {e}"));
+    } else if rootfs_dir.exists() || fs::symlink_metadata(&rootfs_dir).is_ok() {
+        print_info("Mevcut hedef dizin kontrol ediliyor...");
+        if let Err(e) = remove_incomplete_target_dir(&rootfs_dir) {
+            print_error(&e);
             return 1;
         }
     }
@@ -472,6 +630,7 @@ fn run_setup(cfg: SetupConfig) -> i32 {
         print_error(&format!("Geçici RootFS dizini oluşturulamadı: {e}"));
         return 1;
     }
+    let _ = fs::write(guard.rootfs_tmp.join(IN_PROGRESS_MARKER), b"");
 
     let tmp_str = guard.rootfs_tmp.to_string_lossy().into_owned();
     if let Err(e) = run_checked_cmd(
@@ -640,18 +799,19 @@ fn run_setup(cfg: SetupConfig) -> i32 {
     }
     print_ok("Temizlik tamamlandı.");
 
-    if let Err(e) = fs::write(guard.rootfs_tmp.join(".safebox-rootfs-complete"), b"") {
+    let _ = fs::remove_file(guard.rootfs_tmp.join(IN_PROGRESS_MARKER));
+    if let Err(e) = fs::write(guard.rootfs_tmp.join(COMPLETE_MARKER), b"") {
         print_error(&format!("Tamamlama bayrağı yazılamadı: {e}"));
         return 1;
     }
 
-    if cfg.rootfs_dir.exists() {
-        if let Err(e) = fs::remove_dir_all(&cfg.rootfs_dir) {
-            print_error(&format!("Hedef RootFS dizini temizlenemedi: {e}"));
+    if rootfs_dir.exists() {
+        if let Err(e) = remove_incomplete_target_dir(&rootfs_dir) {
+            print_error(&e);
             return 1;
         }
     }
-    if let Err(e) = fs::rename(&guard.rootfs_tmp, &cfg.rootfs_dir) {
+    if let Err(e) = fs::rename(&guard.rootfs_tmp, &rootfs_dir) {
         print_error(&format!("RootFS atomik taşınamadı: {e}"));
         return 1;
     }
@@ -661,15 +821,16 @@ fn run_setup(cfg: SetupConfig) -> i32 {
         let _ = fs::remove_dir_all(&guard.rootfs_old);
     }
 
-    let rootfs_size = dir_human_size(&cfg.rootfs_dir);
+    let rootfs_size = dir_human_size(&rootfs_dir);
+    let distro_label = format_distro_label(&cfg.distro);
     print_ok("RootFS hazır!");
     println!();
     println!("════════════════════════════════════════════════");
     println!("  \x1b[0;32m✅ SafeBox RootFS kurulumu tamamlandı!\x1b[0m");
     println!();
-    println!("  Konum : {}", cfg.rootfs_dir.display());
+    println!("  Konum : {}", rootfs_dir.display());
     println!("  Boyut : {rootfs_size}");
-    println!("  Distro: Ubuntu {} (24.04 LTS)", cfg.distro);
+    println!("  Distro: {distro_label}");
     println!("  DE    : Cinnamon");
     println!();
     println!("  Artık SafeBox'ı başlatabilirsiniz:");
@@ -816,5 +977,82 @@ mod tests {
         });
         assert_eq!(rc, 1);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_critical_system_paths_as_rootfs() {
+        for forbidden in [
+            "/",
+            "/etc",
+            "/etc/safebox",
+            "/home",
+            "/root",
+            "/usr",
+            "/usr/local/share",
+            "/var",
+            "/var/lib",
+            "/var/lib/",
+            "/tmp",
+            "/var/lib/..",
+            "/var/../etc",
+            "/var/lib/../../etc",
+        ] {
+            assert!(
+                validate_safe_rootfs_target(Path::new(forbidden)).is_err(),
+                "expected forbidden system path rejection for {forbidden}"
+            );
+            assert!(
+                parse_args(["--rootfs", forbidden]).is_err(),
+                "expected CLI rejection for --rootfs {forbidden}"
+            );
+        }
+
+        assert!(validate_safe_rootfs_target(Path::new("/var/lib/safebox/rootfs")).is_ok());
+        assert!(validate_safe_rootfs_target(Path::new("/tmp/safebox-test-rootfs")).is_ok());
+    }
+
+    #[test]
+    fn refuses_removing_nonempty_unmarked_target_dir() {
+        let tmp = std::env::temp_dir().join(format!("safebox_setup_unmarked_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let target = tmp.join("user_data");
+        fs::create_dir_all(&target).unwrap();
+        let keep_file = target.join("important.txt");
+        fs::write(&keep_file, b"do not delete").unwrap();
+
+        let err = remove_incomplete_target_dir(&target).unwrap_err();
+        assert!(err.contains("işaret dosyası içermiyor"));
+        assert!(
+            keep_file.is_file(),
+            "non-empty unmarked file must remain untouched"
+        );
+
+        // Empty directory is safe to remove
+        let empty_dir = tmp.join("empty_dir");
+        fs::create_dir_all(&empty_dir).unwrap();
+        assert!(remove_incomplete_target_dir(&empty_dir).is_ok());
+        assert!(!empty_dir.exists());
+
+        // Directory with SafeBox in-progress marker is safe to remove
+        let marked_dir = tmp.join("marked_dir");
+        fs::create_dir_all(&marked_dir).unwrap();
+        fs::write(marked_dir.join(IN_PROGRESS_MARKER), b"").unwrap();
+        fs::write(marked_dir.join("partial"), b"1").unwrap();
+        assert!(remove_incomplete_target_dir(&marked_dir).is_ok());
+        assert!(!marked_dir.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn formats_distro_labels_dynamically() {
+        assert_eq!(format_distro_label("noble"), "Ubuntu 24.04 LTS (noble)");
+        assert_eq!(format_distro_label("jammy"), "Ubuntu 22.04 LTS (jammy)");
+        assert_eq!(
+            format_distro_label("custom-codename"),
+            "Ubuntu (custom-codename)"
+        );
     }
 }
