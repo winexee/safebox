@@ -36,6 +36,9 @@ jobs:
       - name: Run Rust clippy lints
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Enable unprivileged user namespaces for Bubblewrap
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Run Rust workspace tests
         run: |
           echo "Security test environment:"
