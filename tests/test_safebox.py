@@ -180,6 +180,10 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, "usr", "share", "safebox", "safebox_gui.py"), encoding="utf-8") as fh:
             gui_text = fh.read()
         self.assertNotIn("subprocess.run(cmd, timeout=", gui_text)
+        self.assertIn("Kaynak Sınırlandırması", gui_text)
+        self.assertIn("query_core_status", gui_text)
+        self.assertIn("_allowed_cpu_count", gui_text)
+        self.assertNotIn('"/var/lib/safebox/rootfs/.safebox-rootfs-complete"', gui_text)
         self.assertIn('resolve_bin("safebox-setup"), "--yes"', gui_text)
         self.assertIn("query_core_status", gui_text)
         for option in ("chk_net", "chk_audio", "chk_share"):
@@ -252,6 +256,14 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
         bad_flag = subprocess.run([setup, "--unknown-flag"], capture_output=True, text=True)
         self.assertEqual(bad_flag.returncode, 2)
 
+        for distro in ("trixie", "noble\ndeb evil"):
+            bad_distro = subprocess.run(
+                [setup, "--distro", distro],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(bad_distro.returncode, 2)
+
         if os.geteuid() != 0:
             nonroot_res = subprocess.run([setup], capture_output=True, text=True)
             self.assertEqual(nonroot_res.returncode, 1)
@@ -275,6 +287,7 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
             "assert safebox_gui.resolve_bin('safebox-setup').endswith(('target/release/safebox-setup', 'target/debug/safebox-setup', '/usr/bin/safebox-setup'))\n"
             "assert safebox_gui._cpu_list_count('2-3,6,8-9') == 5\n"
             "assert safebox_gui._cpu_list_count('bad') is None\n"
+            "assert safebox_gui._allowed_cpu_count() >= 1\n"
         )
         res = subprocess.run([sys.executable, "-c", probe_py], capture_output=True, text=True)
         if "No module named 'gi'" in res.stderr or "Namespace Gtk not available" in res.stderr:

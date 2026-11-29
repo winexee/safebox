@@ -14,6 +14,15 @@ pub fn write_mock_environment(
     ram_gb: u32,
     effective_cores: usize,
 ) -> io::Result<()> {
+    if !matches!(std::env::consts::ARCH, "x86_64" | "aarch64") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "Desteklenmeyen mimari için sahte donanım bilgisi oluşturulmadı: {}",
+                std::env::consts::ARCH
+            ),
+        ));
+    }
     let machine_id = generate_machine_id()?;
     fs::write(
         paths.etc_mock_dir.join("machine-id"),
@@ -91,26 +100,52 @@ pub fn build_meminfo(ram_gb: u32) -> String {
 }
 
 pub fn build_cpu_and_stat(cpu_cores: usize, btime_epoch: u64) -> (String, String) {
+    let arch = std::env::consts::ARCH;
+    build_cpu_and_stat_for_arch(cpu_cores, btime_epoch, arch)
+}
+
+fn build_cpu_and_stat_for_arch(cpu_cores: usize, btime_epoch: u64, arch: &str) -> (String, String) {
     let cores = cpu_cores.max(1);
     let mut cpuinfo = String::new();
     let mut stat = String::from("cpu  2000 0 2000 20000 0 0 0 0 0 0\n");
 
     for i in 0..cores {
-        let _ = write!(
-            cpuinfo,
-            "processor\t: {i}\n\
-             vendor_id\t: GenuineIntel\n\
-             cpu family\t: 6\n\
-             model_name\t: SafeBox Isolated Virtual Core\n\
-             stepping\t: 1\n\
-             cpu MHz\t\t: 2500.000\n\
-             cache size\t: 18432 KB\n\
-             physical id\t: 0\n\
-             siblings\t: {cores}\n\
-             core id\t\t: {i}\n\
-             cpu cores\t: {cores}\n\
-             flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx lm constant_tsc rep_good nopl xtopology cpuid pni pclmulqdq ssse3 fma cx16 sse4_1 sse4_2 movbe popcnt aes xsave avx f16c rdrand hypervisor\n\n"
-        );
+        match arch {
+            "x86_64" => {
+                let _ = write!(
+                    cpuinfo,
+                    "processor\t: {i}\n\
+                     vendor_id\t: GenuineIntel\n\
+                     cpu family\t: 6\n\
+                     model_name\t: SafeBox Isolated x86_64 Virtual Core\n\
+                     stepping\t: 1\n\
+                     cpu MHz\t\t: 2500.000\n\
+                     cache size\t: 18432 KB\n\
+                     physical id\t: 0\n\
+                     siblings\t: {cores}\n\
+                     core id\t\t: {i}\n\
+                     cpu cores\t: {cores}\n\
+                     flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx lm constant_tsc rep_good nopl xtopology cpuid pni pclmulqdq ssse3 fma cx16 sse4_1 sse4_2 movbe popcnt aes xsave avx f16c rdrand hypervisor\n\n"
+                );
+            }
+            "aarch64" => {
+                let _ = write!(
+                    cpuinfo,
+                    "processor\t: {i}\n\
+                     BogoMIPS\t: 100.00\n\
+                     Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop sha3 sm3 sm4\n\
+                     CPU implementer\t: 0x41\n\
+                     CPU architecture\t: 8\n\
+                     CPU variant\t: 0x0\n\
+                     CPU part\t: 0xd0c\n\
+                     CPU revision\t: 1\n\
+                     model name\t: SafeBox Isolated ARM64 Virtual Core\n\n"
+                );
+            }
+            unsupported => {
+                let _ = writeln!(cpuinfo, "unsupported architecture\t: {unsupported}");
+            }
+        }
         let _ = writeln!(stat, "cpu{i} 1000 0 1000 10000 0 0 0 0 0 0");
     }
 
@@ -164,5 +199,30 @@ mod tests {
         assert_eq!(parse_cpu_list_count("0"), Some(1));
         assert_eq!(parse_cpu_list_count("0-7"), Some(8));
         assert_eq!(parse_cpu_list_count("0-1,4-5"), Some(4));
+    }
+
+    #[test]
+    fn cpu_mock_is_architecture_specific() {
+        let (x86_info, x86_stat) = build_cpu_and_stat_for_arch(2, 1700000000, "x86_64");
+        assert!(x86_info.contains("GenuineIntel"));
+        assert!(!x86_info.contains("CPU implementer"));
+        assert_eq!(
+            x86_stat
+                .lines()
+                .filter(|line| line.starts_with("cpu"))
+                .count(),
+            3
+        );
+
+        let (arm_info, arm_stat) = build_cpu_and_stat_for_arch(2, 1700000000, "aarch64");
+        assert!(arm_info.contains("CPU implementer"));
+        assert!(!arm_info.contains("GenuineIntel"));
+        assert_eq!(
+            arm_stat
+                .lines()
+                .filter(|line| line.starts_with("cpu"))
+                .count(),
+            3
+        );
     }
 }

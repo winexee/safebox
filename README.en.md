@@ -20,7 +20,7 @@ SafeBox is a **Rust-powered**, **Bubblewrap**-based Linux **container (namespace
 - **Rust Core Engine (`crates/safebox-core`):** Compiled native binary with zero external crate dependencies (`cargo build --offline --locked`), handling CLI validation, `flock`, signal/cleanup RAII guards, `Xephyr`, classic BPF seccomp generation (`x86_64` / `aarch64`), `--exec-bwrap` FD bridging, and the `status --json` telemetry contract.
 - **Rust RootFS Installer (`crates/safebox-setup`):** Root-only `debootstrap` / `chroot` Cinnamon RootFS builder with RAII `Drop` mount cleanup and automatic `.old` backup rollback on failure.
 - **Namespace Isolation:** Separates User, PID, UTS, IPC, Cgroup (`--unshare-cgroup-try`), and optional Network namespaces via Bubblewrap (`bwrap`).
-- **Seccomp BPF Filtering:** Denies high-risk syscalls (`unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl`, `ptrace`, etc.) with `-EPERM`, and kills mismatched ABI/architectures.
+- **Seccomp BPF Filtering:** Denies high-risk syscalls (`clone`, `clone3`, `unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl`, `ptrace`, etc.) with `-EPERM`, and kills mismatched ABI/architectures.
 - **Fail-Closed Resource Limits:** Enforces Cgroup v2 `MemoryMax`, `CPUQuota`, and CPU affinity (`taskset`) through `systemd-run --user --scope`.
 - **Python/GTK3 Control Center & Bash Guest Init:** Pragmatic GTK3 desktop settings UI paired with a minimal, `shellcheck`-clean Bash guest entrypoint (`guest-init`).
 
