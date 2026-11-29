@@ -182,6 +182,8 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         self.assertNotIn("subprocess.run(cmd, timeout=", gui_text)
         self.assertIn('resolve_bin("safebox-setup"), "--yes"', gui_text)
         self.assertIn("query_core_status", gui_text)
+        for option in ("chk_net", "chk_audio", "chk_share"):
+            self.assertIn(f"self.{option}.set_active(False)", gui_text)
 
 
 class TestSafeBoxCLIAndGUI(unittest.TestCase):
@@ -271,6 +273,8 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
             "assert not deprecations, deprecations\n"
             "assert safebox_gui.resolve_bin('safebox-core').endswith(('target/release/safebox-core', 'target/debug/safebox-core', '/usr/bin/safebox-core'))\n"
             "assert safebox_gui.resolve_bin('safebox-setup').endswith(('target/release/safebox-setup', 'target/debug/safebox-setup', '/usr/bin/safebox-setup'))\n"
+            "assert safebox_gui._cpu_list_count('2-3,6,8-9') == 5\n"
+            "assert safebox_gui._cpu_list_count('bad') is None\n"
         )
         res = subprocess.run([sys.executable, "-c", probe_py], capture_output=True, text=True)
         if "No module named 'gi'" in res.stderr or "Namespace Gtk not available" in res.stderr:

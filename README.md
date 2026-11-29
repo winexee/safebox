@@ -85,8 +85,9 @@ safebox
 | **RAM Sınırı** | Cgroup v2 (`MemoryMax`) kullanılarak SafeBox süreçlerinin tüketebileceği maksimum RAM miktarı belirlenir. |
 | **CPU Sınırı** | Cgroup v2 (`CPUQuota`) ve `taskset` ile işlemci kullanım kotası belirlenir. |
 | **Seccomp BPF** | Varsayılan açıktır; yüksek riskli çekirdek, mount ve iç içe namespace sistem çağrılarını engeller. |
-| **İnternet ve Ağ** | Açık: Host ağını kullanır. Kapalı: Ağ namespace'ini izole eder (İnternet kesilir). |
-| **Paylaşım** | `~/SafeBox-Paylasim` klasörü sandbox içerisine çift yönlü bağlanır. |
+| **İnternet ve Ağ** | Varsayılan kapalıdır. Açıldığında host ağını kullanır; kapalıyken ağ namespace'i izole edilir. |
+| **Ses** | Varsayılan kapalıdır. Açıldığında host PulseAudio/PipeWire soketine erişim verir. |
+| **Paylaşım** | Varsayılan kapalıdır. Açıldığında `~/SafeBox-Paylasim` sandbox içerisine çift yönlü bağlanır. |
 
 ### Sistem Testi (`test` / `test ultra` & Otomatik Testler)
 
