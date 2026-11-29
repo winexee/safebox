@@ -146,6 +146,8 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, "snap", "snapcraft.yaml"), encoding="utf-8") as fh:
             snap_text = fh.read()
         self.assertIn(f"version: '{expected_ver}'", snap_text)
+        self.assertIn("license: MIT", snap_text)
+        self.assertIn("Cinnamon 2D", snap_text)
         self.assertIn("confinement: classic", snap_text)
         self.assertIn("crates/safebox-core", snap_text)
         self.assertIn("crates/safebox-setup", snap_text)
@@ -156,6 +158,8 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
 
         with open(os.path.join(REPO_ROOT, "README.md"), encoding="utf-8") as fh:
             self.assertIn(f"Release-v{expected_ver}", fh.read())
+        with open(os.path.join(REPO_ROOT, "debian", "copyright"), encoding="utf-8") as fh:
+            self.assertIn("License: MIT", fh.read())
 
     def test_runtime_safety_invariants(self):
         for rel in (

@@ -1,11 +1,13 @@
 name: safebox
 version: '1.7.30'
-summary: Namespace-based, RAM-backed lightweight sandbox environment
+summary: Cinnamon 2D sandbox desktop with GTK3 controls
 description: |
-  SafeBox creates a volatile, namespace-based desktop sandbox environment with Bubblewrap.
-  All filesystem modifications in the guest environment are held in RAM
-  and wiped completely upon session exit.
+  SafeBox is a Rust-powered Bubblewrap sandbox with an isolated Cinnamon 2D
+  desktop running inside Xephyr. It provides namespace isolation, Seccomp BPF,
+  Cgroup v2 resource limits, and a GTK3 control center. Guest filesystem
+  changes are ephemeral and discarded when the session exits.
 
+license: MIT
 grade: stable
 confinement: classic
 base: core24
@@ -58,4 +60,3 @@ parts:
       - -snap
       - -README.md
       - -README.en.md
-      - -LICENSE

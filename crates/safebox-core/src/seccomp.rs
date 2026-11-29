@@ -7,11 +7,22 @@ use std::path::Path;
 const SCMP_ACT_ALLOW: u32 = 0x7FFF_0000;
 const SCMP_ACT_KILL: u32 = 0x0000_0000;
 const SCMP_ACT_ERRNO_EPERM: u32 = 0x0005_0001; // EPERM = 1
+const SCMP_ACT_ERRNO_ENOSYS: u32 = 0x0005_0026; // ENOSYS = 38
 
 const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JMP_JEQ_K: u16 = 0x15;
 const BPF_JMP_JGE_K: u16 = 0x35;
+const BPF_JMP_JSET_K: u16 = 0x45;
 const BPF_RET_K: u16 = 0x06;
+const SECCOMP_DATA_ARGS_OFFSET: u32 = 16;
+const CLONE_NAMESPACE_FLAGS: u32 = 0x0000_0080 // CLONE_NEWTIME
+    | 0x0002_0000 // CLONE_NEWNS
+    | 0x0200_0000 // CLONE_NEWCGROUP
+    | 0x0400_0000 // CLONE_NEWUTS
+    | 0x0800_0000 // CLONE_NEWIPC
+    | 0x1000_0000 // CLONE_NEWUSER
+    | 0x2000_0000 // CLONE_NEWPID
+    | 0x4000_0000; // CLONE_NEWNET
 
 const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
 const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
@@ -46,10 +57,18 @@ impl TargetArch {
             Self::Aarch64 => &AARCH64_DENIED_NRS,
         }
     }
+
+    fn clone_syscall(self) -> u32 {
+        match self {
+            Self::X86_64 => 56,
+            Self::Aarch64 => 220,
+        }
+    }
 }
 
 // Sorted unique syscall numbers matching the hardened denylist:
-// Namespace creation: clone/clone3
+// Namespace creation through clone flags is denied; clone3 returns ENOSYS so
+// libc can fall back to clone, where the namespace flags are inspectable.
 // Nested namespaces/mounts: unshare, setns, mount, umount2, pivot_root, chroot,
 //   move_mount, open_tree, fsopen, fsconfig, fsmount, fspick, mount_setattr
 // Kernel/module/hw/reboot: kexec_load, kexec_file_load, init_module, finit_module,
@@ -58,8 +77,7 @@ impl TargetArch {
 // High-risk attack surface: bpf, userfaultfd, io_uring_setup/enter/register,
 //   perf_event_open, lookup_dcookie, open_by_handle_at, name_to_handle_at,
 //   add_key, request_key, keyctl, ptrace, process_vm_readv, process_vm_writev
-const X86_64_DENIED_NRS: [u32; 46] = [
-    56,  // clone
+const X86_64_DENIED_NRS: [u32; 44] = [
     101, // ptrace
     103, // syslog
     153, // vhangup
@@ -102,12 +120,11 @@ const X86_64_DENIED_NRS: [u32; 46] = [
     431, // fsconfig
     432, // fsmount
     433, // fspick
-    435, // clone3
     442, // mount_setattr
     443, // quotactl_fd
 ];
 
-const AARCH64_DENIED_NRS: [u32; 43] = [
+const AARCH64_DENIED_NRS: [u32; 41] = [
     18,  // lookup_dcookie
     39,  // umount2
     40,  // mount
@@ -126,7 +143,6 @@ const AARCH64_DENIED_NRS: [u32; 43] = [
     217, // add_key
     218, // request_key
     219, // keyctl
-    220, // clone
     224, // swapon
     225, // swapoff
     241, // perf_event_open
@@ -148,7 +164,6 @@ const AARCH64_DENIED_NRS: [u32; 43] = [
     431, // fsconfig
     432, // fsmount
     433, // fspick
-    435, // clone3
     442, // mount_setattr
     443, // quotactl_fd
 ];
@@ -189,10 +204,11 @@ pub fn build_bpf_for_arch(arch: TargetArch) -> Result<Vec<u8>, String> {
         SockFilter::new(BPF_LD_W_ABS, 0, 0, 0), // A = seccomp_data.nr
     ];
 
-    let mut checks: Vec<(u16, u32)> = Vec::with_capacity(denied.len() + 2);
+    let mut checks: Vec<(u16, u32)> = Vec::with_capacity(denied.len() + 1);
+    let special_policy_len = 6;
     if arch == TargetArch::X86_64 {
-        // Allow tracer/debugger syscall-skip sentinel (-1) while blocking x32 ABI (>= 0x40000000).
-        let skip_to_allow = u8::try_from(denied.len() + 1)
+        // Allow the syscall-skip sentinel and block the x32 ABI.
+        let skip_to_allow = u8::try_from(special_policy_len + denied.len() + 1)
             .map_err(|_| "Jump offset overflow in Seccomp BPF".to_string())?;
         insns.push(SockFilter::new(
             BPF_JMP_JEQ_K,
@@ -202,6 +218,18 @@ pub fn build_bpf_for_arch(arch: TargetArch) -> Result<Vec<u8>, String> {
         ));
         checks.push((BPF_JMP_JGE_K, X32_SYSCALL_BIT));
     }
+
+    // Inspect clone's flags so ordinary fork/thread creation remains available.
+    // clone3's flags are behind a userspace pointer, so ENOSYS deliberately
+    // asks libc to use the inspectable clone fallback.
+    insns.extend_from_slice(&[
+        SockFilter::new(BPF_JMP_JEQ_K, 0, 3, arch.clone_syscall()),
+        SockFilter::new(BPF_LD_W_ABS, 0, 0, SECCOMP_DATA_ARGS_OFFSET),
+        SockFilter::new(BPF_JMP_JSET_K, 0, 1, CLONE_NAMESPACE_FLAGS),
+        SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ERRNO_EPERM),
+        SockFilter::new(BPF_JMP_JEQ_K, 0, 1, 435), // clone3 on x86_64 and aarch64
+        SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ERRNO_ENOSYS),
+    ]);
 
     for &nr in denied {
         checks.push((BPF_JMP_JEQ_K, nr));
@@ -217,6 +245,7 @@ pub fn build_bpf_for_arch(arch: TargetArch) -> Result<Vec<u8>, String> {
 
     insns.push(SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ALLOW));
     insns.push(SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ERRNO_EPERM));
+    insns.push(SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ERRNO_ENOSYS));
 
     let mut bytes = Vec::with_capacity(insns.len() * 8);
     for insn in insns {
@@ -263,13 +292,16 @@ mod tests {
             let insns = decode_insns(&bytes);
             assert!(insns.len() > 40);
             assert_eq!(insns[2].k, SCMP_ACT_KILL);
-            assert_eq!(insns[insns.len() - 2].k, SCMP_ACT_ALLOW);
-            assert_eq!(insns[insns.len() - 1].k, SCMP_ACT_ERRNO_EPERM);
+            assert_eq!(insns[insns.len() - 3].k, SCMP_ACT_ALLOW);
+            assert_eq!(insns[insns.len() - 2].k, SCMP_ACT_ERRNO_EPERM);
+            assert_eq!(insns[insns.len() - 1].k, SCMP_ACT_ERRNO_ENOSYS);
 
             for (pc, insn) in insns.iter().enumerate() {
-                if insn.code == BPF_JMP_JEQ_K || insn.code == BPF_JMP_JGE_K {
+                if matches!(insn.code, BPF_JMP_JEQ_K | BPF_JMP_JGE_K | BPF_JMP_JSET_K) {
                     let t = pc + 1 + usize::from(insn.jt);
                     assert!(t < insns.len(), "pc={pc} jump out of bounds ({t})");
+                    let f = pc + 1 + usize::from(insn.jf);
+                    assert!(f < insns.len(), "pc={pc} jump out of bounds ({f})");
                 }
             }
         }
@@ -282,16 +314,17 @@ mod tests {
                 assert!(win[0] < win[1], "unsorted or duplicate syscall: {win:?}");
             }
         }
-        assert!(X86_64_DENIED_NRS.contains(&56));
-        assert!(X86_64_DENIED_NRS.contains(&435));
-        assert!(AARCH64_DENIED_NRS.contains(&220));
-        assert!(AARCH64_DENIED_NRS.contains(&435));
+        assert!(!X86_64_DENIED_NRS.contains(&56));
+        assert!(!X86_64_DENIED_NRS.contains(&435));
+        assert!(!AARCH64_DENIED_NRS.contains(&220));
+        assert!(!AARCH64_DENIED_NRS.contains(&435));
     }
 
     #[test]
     fn bwrap_enforces_rust_seccomp_bpf() {
         use std::os::unix::process::CommandExt;
 
+        let require_bwrap = std::env::var_os("SAFEBOX_REQUIRE_SECCOMP_BWRAP").is_some();
         let Ok(probe) = Command::new("bwrap")
             .args([
                 "--unshare-user",
@@ -300,6 +333,8 @@ mod tests {
                 "/",
                 "--dev",
                 "/dev",
+                "--tmpfs",
+                "/tmp",
                 "--proc",
                 "/proc",
                 "/bin/true",
@@ -307,12 +342,21 @@ mod tests {
             .output()
         else {
             eprintln!("SKIPPED: bubblewrap unavailable");
+            assert!(!require_bwrap, "CI requires a real Bubblewrap seccomp test");
             return;
         };
         if !probe.status.success() {
             eprintln!("SKIPPED: Bubblewrap/namespace probe unavailable");
+            assert!(
+                !require_bwrap,
+                "CI requires working user namespaces and Bubblewrap"
+            );
             return;
         }
+        eprintln!(
+            "SECURITY_TEST_EXECUTION: real Bubblewrap seccomp on {}",
+            std::env::consts::ARCH
+        );
 
         let dir = std::env::temp_dir().join(format!("safebox_rust_seccomp_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -323,17 +367,35 @@ mod tests {
         let bpf_raw_fd = std::os::unix::io::AsRawFd::as_raw_fd(&bpf_file);
 
         let guest_py = concat!(
-            "import ctypes, errno, platform\n",
+            "import ctypes, errno, os, platform, shutil, subprocess, threading\n",
             "st = dict(line.split(':', 1) for line in open('/proc/self/status') if ':' in line)\n",
             "assert st['NoNewPrivs'].strip() == '1'\n",
             "assert st['Seccomp'].strip() == '2'\n",
+            "pid = os.fork()\n",
+            "if pid == 0: os._exit(0)\n",
+            "assert os.waitpid(pid, 0)[1] == 0\n",
+            "thread_done = []\n",
+            "thread = threading.Thread(target=lambda: thread_done.append(True))\n",
+            "thread.start(); thread.join(); assert thread_done == [True]\n",
+            "subprocess.run(['/bin/true'], check=True)\n",
+            "dbus_runner = shutil.which('dbus-run-session')\n",
+            "assert dbus_runner, 'dbus-run-session is required for the seccomp integration test'\n",
+            "subprocess.run([dbus_runner, '--', '/bin/sh', '-c', 'test -n \"$DBUS_SESSION_BUS_ADDRESS\"'], check=True)\n",
             "libc = ctypes.CDLL(None, use_errno=True)\n",
-            "nrs = {'x86_64': [56, 435, 272, 321, 323, 246, 250, 425, 101], 'aarch64': [220, 435, 97, 280, 282, 104, 219, 425, 117]}[platform.machine().lower()]\n",
+            "clone_nr = {'x86_64': 56, 'aarch64': 220}[platform.machine().lower()]\n",
+            "for flag in (0x80, 0x20000, 0x02000000, 0x04000000, 0x08000000, 0x10000000, 0x20000000, 0x40000000):\n",
+            "    ctypes.set_errno(0)\n",
+            "    r = libc.syscall(clone_nr, flag, 0, 0, 0, 0, 0)\n",
+            "    assert r == -1 and ctypes.get_errno() == errno.EPERM, ('clone namespace', hex(flag), r, ctypes.get_errno())\n",
+            "ctypes.set_errno(0)\n",
+            "r = libc.syscall(435, 0, 0)\n",
+            "assert r == -1 and ctypes.get_errno() == errno.ENOSYS, ('clone3 fallback', r, ctypes.get_errno())\n",
+            "nrs = {'x86_64': [272, 321, 323, 246, 250, 425, 101], 'aarch64': [97, 280, 282, 104, 219, 425, 117]}[platform.machine().lower()]\n",
             "for nr in nrs:\n",
             "    ctypes.set_errno(0)\n",
             "    r = libc.syscall(nr, 0, 0, 0, 0, 0, 0)\n",
             "    assert r == -1 and ctypes.get_errno() == errno.EPERM, (nr, r, ctypes.get_errno())\n",
-            "print('RUST_SECCOMP_OK')\n"
+            "print('RUST_SECCOMP_OK: fork, thread, subprocess, clone flags, clone3 fallback')\n"
         );
 
         let mut cmd = Command::new("bwrap");
@@ -348,6 +410,8 @@ mod tests {
             "/",
             "--dev",
             "/dev",
+            "--tmpfs",
+            "/tmp",
             "--proc",
             "/proc",
             "--seccomp",

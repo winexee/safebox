@@ -84,7 +84,7 @@ fn generate_machine_id() -> io::Result<String> {
 pub fn build_meminfo(ram_gb: u32) -> String {
     let total_kb = u64::from(ram_gb) * 1024 * 1024;
     let free_kb = total_kb * 80 / 100;
-    let avail_kb = total_kb * 75 / 100;
+    let avail_kb = total_kb * 82 / 100;
     format!(
         "MemTotal:       {total_kb} kB\n\
          MemFree:        {free_kb} kB\n\
@@ -115,9 +115,9 @@ fn build_cpu_and_stat_for_arch(cpu_cores: usize, btime_epoch: u64, arch: &str) -
                 let _ = write!(
                     cpuinfo,
                     "processor\t: {i}\n\
-                     vendor_id\t: GenuineIntel\n\
+                     vendor_id\t: SafeBox\n\
                      cpu family\t: 6\n\
-                     model_name\t: SafeBox Isolated x86_64 Virtual Core\n\
+                     model_name\t: SafeBox Synthetic x86_64 Virtual Core\n\
                      stepping\t: 1\n\
                      cpu MHz\t\t: 2500.000\n\
                      cache size\t: 18432 KB\n\
@@ -186,6 +186,7 @@ mod tests {
         let mem = build_meminfo(4);
         assert!(mem.contains("MemTotal:       4194304 kB\n"));
         assert!(mem.contains("SwapTotal:             0 kB\n"));
+        assert!(mem.contains("MemAvailable:   3439329 kB\n"));
 
         let (cpuinfo, stat) = build_cpu_and_stat(2, 1700000000);
         assert_eq!(cpuinfo.matches("processor\t:").count(), 2);
@@ -204,7 +205,9 @@ mod tests {
     #[test]
     fn cpu_mock_is_architecture_specific() {
         let (x86_info, x86_stat) = build_cpu_and_stat_for_arch(2, 1700000000, "x86_64");
-        assert!(x86_info.contains("GenuineIntel"));
+        assert!(x86_info.contains("SafeBox Synthetic x86_64"));
+        assert!(x86_info.contains("vendor_id\t: SafeBox"));
+        assert!(!x86_info.contains("GenuineIntel"));
         assert!(!x86_info.contains("CPU implementer"));
         assert_eq!(
             x86_stat

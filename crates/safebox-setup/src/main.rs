@@ -6,7 +6,7 @@ use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
@@ -27,6 +27,7 @@ const SIGTERM_NUM: i32 = 15;
 const SIG_ERR: usize = usize::MAX;
 const LOCK_EX: i32 = 2;
 const LOCK_NB: i32 = 4;
+const O_NOFOLLOW: i32 = 0x20000;
 
 static RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
@@ -111,20 +112,28 @@ impl SetupLock {
         let parent = rootfs_dir
             .parent()
             .unwrap_or_else(|| Path::new("/var/lib/safebox"));
-        fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "Kurulum kilit dizini oluşturulamadı ({}): {e}",
-                parent.display()
-            )
-        })?;
+        ensure_secure_rootfs_parent(parent)?;
         let lock_path = parent.join(".safebox-setup.lock");
         let file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
+            .custom_flags(O_NOFOLLOW)
             .open(&lock_path)
             .map_err(|e| format!("Kurulum kilidi açılamadı ({}): {e}", lock_path.display()))?;
+        let metadata = file
+            .metadata()
+            .map_err(|e| format!("Kurulum kilidi denetlenemedi: {e}"))?;
+        if !metadata.is_file()
+            || metadata.uid() != unsafe { geteuid() }
+            || metadata.mode() & 0o022 != 0
+        {
+            return Err(format!(
+                "Kurulum kilidi sahibi veya izinleri güvenli değil: {}",
+                lock_path.display()
+            ));
+        }
         let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
         if rc != 0 {
             let err = io::Error::last_os_error();
@@ -270,6 +279,141 @@ fn normalize_target_path(path: &Path) -> Result<PathBuf, String> {
     Ok(lexical)
 }
 
+fn reject_symlink_components(path: &Path) -> Result<(), String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map_err(|e| format!("Geçerli çalışma dizini alınamadı: {e}"))?
+            .join(path)
+    };
+    let mut current = PathBuf::from("/");
+    for component in abs.components() {
+        match component {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                current.pop();
+            }
+            std::path::Component::Normal(name) => {
+                current.push(name);
+                if let Ok(metadata) = fs::symlink_metadata(&current) {
+                    if metadata.file_type().is_symlink() {
+                        return Err(format!(
+                            "RootFS yolundaki sembolik bağlantı reddedildi: {}",
+                            current.display()
+                        ));
+                    }
+                }
+            }
+            std::path::Component::Prefix(_) => {
+                return Err("RootFS yolu geçersiz bir platform öneki içeriyor.".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_secure_parent_dir(path: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|e| format!("RootFS üst dizini denetlenemedi ({}): {e}", path.display()))?;
+    let owner = metadata.uid();
+    let mode = metadata.mode();
+    let allowed_owner = owner == 0 || owner == unsafe { geteuid() };
+    let writable_by_others = mode & 0o022 != 0;
+    let safe_sticky_dir = owner == 0 && mode & 0o1000 != 0;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || !allowed_owner
+        || (writable_by_others && !safe_sticky_dir)
+    {
+        return Err(format!(
+            "RootFS üst dizinin sahibi veya izinleri güvenli değil: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_secure_rootfs_parent(parent: &Path) -> Result<(), String> {
+    reject_symlink_components(parent)?;
+    let normalized = normalize_target_path(parent)?;
+    let mut current = PathBuf::from("/");
+    for component in normalized.components() {
+        if let std::path::Component::Normal(name) = component {
+            current.push(name);
+            match fs::symlink_metadata(&current) {
+                Ok(_) => verify_secure_parent_dir(&current)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&current).map_err(|e| {
+                        format!(
+                            "RootFS üst dizini oluşturulamadı ({}): {e}",
+                            current.display()
+                        )
+                    })?;
+                    fs::set_permissions(&current, fs::Permissions::from_mode(0o755)).map_err(
+                        |e| {
+                            format!(
+                                "RootFS üst dizini izinleri ayarlanamadı ({}): {e}",
+                                current.display()
+                            )
+                        },
+                    )?;
+                    verify_secure_parent_dir(&current)?;
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "RootFS üst dizini denetlenemedi ({}): {error}",
+                        current.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_managed_directory(path: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|e| format!("SafeBox dizini denetlenemedi ({}): {e}", path.display()))?;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != unsafe { geteuid() }
+        || metadata.mode() & 0o022 != 0
+    {
+        return Err(format!(
+            "SafeBox dizininin türü, sahibi veya izinleri güvenli değil: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn has_owned_regular_marker(dir: &Path, marker: &str) -> bool {
+    fs::symlink_metadata(dir.join(marker))
+        .map(|metadata| {
+            metadata.is_file()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == unsafe { geteuid() }
+        })
+        .unwrap_or(false)
+}
+
+fn create_private_tmp_dir(path: &Path) -> Result<(), String> {
+    fs::create_dir(path).map_err(|e| {
+        format!(
+            "Geçici RootFS dizini oluşturulamadı ({}): {e}",
+            path.display()
+        )
+    })?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|e| {
+        format!(
+            "Geçici RootFS izinleri ayarlanamadı ({}): {e}",
+            path.display()
+        )
+    })?;
+    verify_managed_directory(path)
+}
+
 fn is_forbidden_system_path(normalized: &Path) -> bool {
     const EXACT_FORBIDDEN: &[&str] = &[
         "/",
@@ -302,6 +446,7 @@ fn is_forbidden_system_path(normalized: &Path) -> bool {
 }
 
 fn validate_safe_rootfs_target(path: &Path) -> Result<PathBuf, String> {
+    reject_symlink_components(path)?;
     let normalized = normalize_target_path(path)?;
     if is_forbidden_system_path(&normalized) {
         return Err(format!(
@@ -314,7 +459,7 @@ fn validate_safe_rootfs_target(path: &Path) -> Result<PathBuf, String> {
 
 fn dir_is_safe_to_remove_as_incomplete(dir: &Path) -> Result<bool, String> {
     let markers = [COMPLETE_MARKER, IN_PROGRESS_MARKER];
-    if markers.iter().any(|m| dir.join(m).is_file()) {
+    if markers.iter().any(|m| has_owned_regular_marker(dir, m)) {
         return Ok(true);
     }
     let mut entries =
@@ -323,14 +468,7 @@ fn dir_is_safe_to_remove_as_incomplete(dir: &Path) -> Result<bool, String> {
 }
 
 fn remove_incomplete_target_dir(dir: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(dir)
-        .map_err(|e| format!("Hedef dizin bilgisi alınamadı ({}): {e}", dir.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(format!(
-            "Hedef yol bir dizin değil ({}); veri kaybını önlemek için işlem durduruldu.",
-            dir.display()
-        ));
-    }
+    verify_managed_directory(dir)?;
     if !dir_is_safe_to_remove_as_incomplete(dir)? {
         return Err(format!(
             "Hedef dizin ({}) boş değil ve SafeBox kurulumuna ait bir işaret dosyası içermiyor. Veri kaybını önlemek için silme işlemi iptal edildi.",
@@ -392,8 +530,15 @@ impl SetupGuard {
     }
 
     fn safe_remove_tmp(&self) -> Result<(), String> {
-        if !self.rootfs_tmp.exists() && fs::symlink_metadata(&self.rootfs_tmp).is_err() {
-            return Ok(());
+        match fs::symlink_metadata(&self.rootfs_tmp) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(format!(
+                    "{} denetlenemedi: {error}",
+                    self.rootfs_tmp.display()
+                ));
+            }
+            Ok(_) => verify_managed_directory(&self.rootfs_tmp)?,
         }
         if let Err(e) = self.unmount_rootfs_tmp() {
             return Err(format!(
@@ -401,8 +546,7 @@ impl SetupGuard {
                 self.rootfs_tmp.display()
             ));
         }
-        fs::remove_dir_all(&self.rootfs_tmp)
-            .map_err(|e| format!("{} silinemedi: {e}", self.rootfs_tmp.display()))
+        remove_incomplete_target_dir(&self.rootfs_tmp)
     }
 
     fn cleanup(&mut self) {
@@ -415,13 +559,14 @@ impl SetupGuard {
             return;
         }
 
-        let _ = self.unmount_rootfs_tmp();
-
         if !self.setup_complete {
             if let Err(e) = self.safe_remove_tmp() {
                 print_error(&e);
             }
-            if self.rootfs_old.is_dir() && !self.rootfs_dir.exists() {
+            if verify_managed_directory(&self.rootfs_old).is_ok()
+                && has_owned_regular_marker(&self.rootfs_old, COMPLETE_MARKER)
+                && fs::symlink_metadata(&self.rootfs_dir).is_err()
+            {
                 print_warn("Kurulum başarısız oldu, eski rootfs geri yükleniyor...");
                 if let Err(e) = fs::rename(&self.rootfs_old, &self.rootfs_dir) {
                     print_error(&format!("Eski rootfs geri yüklenemedi: {e}"));
@@ -607,8 +752,8 @@ fn run_setup(cfg: SetupConfig) -> i32 {
         }
     };
 
-    let marker = rootfs_dir.join(COMPLETE_MARKER);
-    if marker.is_file() {
+    let rootfs_complete = has_owned_regular_marker(&rootfs_dir, COMPLETE_MARKER);
+    if rootfs_complete {
         print_warn(&format!(
             "RootFS zaten mevcut ve tam: {}",
             rootfs_dir.display()
@@ -642,13 +787,27 @@ fn run_setup(cfg: SetupConfig) -> i32 {
         return 1;
     }
 
-    if marker.is_file() {
+    if rootfs_complete {
         print_info("Mevcut rootfs yedekleniyor (.old)...");
-        if guard.rootfs_old.exists() {
+        if fs::symlink_metadata(&guard.rootfs_old).is_ok() {
+            if let Err(e) = verify_managed_directory(&guard.rootfs_old) {
+                print_error(&e);
+                return 1;
+            }
+            if !has_owned_regular_marker(&guard.rootfs_old, COMPLETE_MARKER) {
+                print_error(
+                    "Mevcut .old dizini doğrulanmış RootFS değil; güvenli silme iptal edildi.",
+                );
+                return 1;
+            }
             if let Err(e) = fs::remove_dir_all(&guard.rootfs_old) {
                 print_error(&format!("Eski yedek silinemedi: {e}"));
                 return 1;
             }
+        }
+        if let Err(e) = verify_managed_directory(&rootfs_dir) {
+            print_error(&e);
+            return 1;
         }
         if let Err(e) = fs::rename(&rootfs_dir, &guard.rootfs_old) {
             print_error(&format!("Mevcut rootfs yedeklenemedi: {e}"));
@@ -701,8 +860,8 @@ fn run_setup(cfg: SetupConfig) -> i32 {
     print_info(
         "RootFS oluşturuluyor — Aşama 1: Temel sistem (bu işlem birkaç dakika sürebilir)...",
     );
-    if let Err(e) = fs::create_dir_all(&guard.rootfs_tmp) {
-        print_error(&format!("Geçici RootFS dizini oluşturulamadı: {e}"));
+    if let Err(e) = create_private_tmp_dir(&guard.rootfs_tmp) {
+        print_error(&e);
         return 1;
     }
     let _ = fs::write(guard.rootfs_tmp.join(IN_PROGRESS_MARKER), b"");
@@ -880,7 +1039,7 @@ fn run_setup(cfg: SetupConfig) -> i32 {
         return 1;
     }
 
-    if rootfs_dir.exists() {
+    if fs::symlink_metadata(&rootfs_dir).is_ok() {
         if let Err(e) = remove_incomplete_target_dir(&rootfs_dir) {
             print_error(&e);
             return 1;
@@ -892,8 +1051,18 @@ fn run_setup(cfg: SetupConfig) -> i32 {
     }
 
     guard.setup_complete = true;
-    if guard.rootfs_old.exists() {
-        let _ = fs::remove_dir_all(&guard.rootfs_old);
+    if fs::symlink_metadata(&guard.rootfs_old).is_ok() {
+        if verify_managed_directory(&guard.rootfs_old).is_ok()
+            && has_owned_regular_marker(&guard.rootfs_old, COMPLETE_MARKER)
+        {
+            if let Err(e) = fs::remove_dir_all(&guard.rootfs_old) {
+                print_warn(&format!(
+                    "Yeni RootFS hazır, ancak eski yedek silinemedi ve korunuyor: {e}"
+                ));
+            }
+        } else {
+            print_warn("Yeni RootFS hazır; .old yedeği doğrulanamadı ve dokunulmadan bırakıldı.");
+        }
     }
 
     let rootfs_size = dir_human_size(&rootfs_dir);
@@ -938,6 +1107,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn parses_valid_and_rejects_unknown_flags() {
@@ -973,6 +1143,99 @@ mod tests {
 
         drop(first);
         SetupLock::acquire(&rootfs).expect("lock should be released");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn setup_lock_rejects_symlink_lock_file() {
+        let tmp =
+            std::env::temp_dir().join(format!("safebox_setup_symlink_lock_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let rootfs = tmp.join("rootfs");
+        let target = tmp.join("target");
+        fs::write(&target, b"preserve").unwrap();
+        symlink(&target, tmp.join(".safebox-setup.lock")).unwrap();
+
+        assert!(SetupLock::acquire(&rootfs).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"preserve");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn setup_parent_rejects_nonsticky_writable_directory() {
+        let tmp =
+            std::env::temp_dir().join(format!("safebox_setup_unsafe_parent_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o777)).unwrap();
+
+        assert!(ensure_secure_rootfs_parent(&tmp).is_err());
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rootfs_path_rejects_symlink_components() {
+        let tmp =
+            std::env::temp_dir().join(format!("safebox_setup_symlink_path_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let outside = tmp.join("outside");
+        let alias = tmp.join("alias");
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, &alias).unwrap();
+
+        assert!(validate_safe_rootfs_target(&alias.join("rootfs")).is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn temporary_rootfs_is_created_private_and_symlink_cleanup_is_refused() {
+        let tmp = std::env::temp_dir().join(format!("safebox_setup_tmp_safe_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let rootfs = tmp.join("rootfs");
+        let rootfs_tmp = companion_path(&rootfs, ".tmp");
+        let outside = tmp.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), b"keep").unwrap();
+
+        create_private_tmp_dir(&rootfs_tmp).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&rootfs_tmp).unwrap().mode() & 0o777,
+            0o755
+        );
+        fs::remove_dir(&rootfs_tmp).unwrap();
+        symlink(&outside, &rootfs_tmp).unwrap();
+        let guard = SetupGuard::new(rootfs);
+        assert!(guard.safe_remove_tmp().is_err());
+        assert_eq!(fs::read(outside.join("keep")).unwrap(), b"keep");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rollback_does_not_follow_symlinked_old_backup() {
+        let tmp = std::env::temp_dir().join(format!("safebox_setup_old_symlink_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let rootfs = tmp.join("rootfs");
+        let rootfs_old = companion_path(&rootfs, ".old");
+        let outside = tmp.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join(COMPLETE_MARKER), b"keep").unwrap();
+        symlink(&outside, &rootfs_old).unwrap();
+
+        {
+            let mut guard = SetupGuard::new(rootfs);
+            guard.rollback_armed = true;
+        }
+
+        assert_eq!(fs::read(outside.join(COMPLETE_MARKER)).unwrap(), b"keep");
+        assert!(fs::symlink_metadata(&rootfs_old)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1019,6 +1282,7 @@ mod tests {
         fs::write(rootfs_old.join(".safebox-rootfs-complete"), b"old-backup").unwrap();
         fs::create_dir_all(&rootfs_tmp).unwrap();
         fs::write(rootfs_tmp.join("partial"), b"incomplete").unwrap();
+        fs::write(rootfs_tmp.join(IN_PROGRESS_MARKER), b"").unwrap();
 
         {
             let mut guard = SetupGuard::new(rootfs.clone());

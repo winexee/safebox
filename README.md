@@ -110,7 +110,7 @@ python3 -m unittest discover -s tests -v
 ## 🛡️ Güvenlik Mimarisi ve İzolasyon Sınırları (Tavizler)
 
 - **Çekirdek (Kernel) Paylaşımı:** Sistem ayrı bir çekirdek (VM) kullanmaz. `uname -r` host bilgisini gösterir. Host çekirdeğindeki zafiyetlere karşı VM düzeyinde koruma sağlamaz.
-- **Seccomp Filtrelemesi:** Rust motoru tarafından üretilen cBPF denylist filtresi `x86_64` için 46 ve `aarch64` için 43 yüksek riskli sistem çağrısını (`clone`, `clone3`, `unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl`, `ptrace` vb.) `-EPERM` ile engeller.
+- **Seccomp Filtrelemesi:** cBPF filtresi yüksek riskli çağrıları `-EPERM` ile engeller; `clone` çağrısında yalnızca namespace bayraklarını reddeder, böylece fork/thread çalışır. `clone3` için `ENOSYS` döndürerek libc'nin denetlenen `clone` yoluna geri dönmesini sağlar.
 - **Grafik / X11 Sınırı:** GPU aygıt düğümleri (`/dev/dri`, NVIDIA) ve host `:0` X11 soketi aktarılmaz; `-nolisten tcp` ile başlatılan izole Xephyr sunucusu içinde yazılım tabanlı rendering kullanılır.
 - **Ses Soketleri:** Ses açıkken (`Audio=1`) PulseAudio veya PipeWire soketi doğrudan bağlanır; host mikrofona erişim/dinleme riski içerir.
 - **Loglama:** Dosya değişiklikleri RAM'de tutulup çıkışta silinir; ancak motor günlükleri `~/.local/share/safebox/safebox-engine.log` altında kalır.

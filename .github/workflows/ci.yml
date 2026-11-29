@@ -19,6 +19,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential \
             bubblewrap \
+            dbus-x11 \
             python3-gi \
             gir1.2-gtk-3.0 \
             appstream \
@@ -40,7 +41,7 @@ jobs:
           echo "Security test environment:"
           uname -a
           echo "Bubblewrap: $(command -v bwrap || echo unavailable)"
-          cargo test --workspace -- --nocapture
+          SAFEBOX_REQUIRE_SECCOMP_BWRAP=1 cargo test --workspace -- --nocapture
 
       - name: Build release binaries offline
         run: cargo build --release --offline --locked --workspace

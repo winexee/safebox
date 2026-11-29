@@ -1,2 +1,9 @@
 *.rs linguist-detectable=true
+*.py text eol=lf
+*.rs text eol=lf
+*.sh text eol=lf
+debian/rules text eol=lf
+usr/bin/safebox text eol=lf
+usr/share/safebox/guest-init text eol=lf
+usr/share/safebox/safebox-guest-blocker text eol=lf
 crates/** linguist-vendored=false
