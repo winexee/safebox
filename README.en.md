@@ -63,6 +63,8 @@ Launch the GTK3 control center:
 safebox
 ```
 
+Network access, audio sockets, and the shared host folder are disabled by default. Enable only the access needed for a session.
+
 Run Rust, ShellCheck, and Python verification suites locally:
 
 ```bash

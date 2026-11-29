@@ -57,6 +57,7 @@ impl EngineLog {
 struct RuntimeGuard {
     paths: RuntimePaths,
     xephyr: Option<Child>,
+    xephyr_pid: Option<u32>,
     target_disp: Option<String>,
     session_started: bool,
     cleaned_up: bool,
@@ -68,6 +69,7 @@ impl RuntimeGuard {
         Self {
             paths,
             xephyr: None,
+            xephyr_pid: None,
             target_disp: None,
             session_started: false,
             cleaned_up: false,
@@ -94,6 +96,7 @@ impl RuntimeGuard {
             stop_user_scope();
         }
 
+        let xephyr_pid = self.xephyr_pid;
         if let Some(mut child) = self.xephyr.take() {
             let pid = child.id();
             sys::send_sigterm(pid);
@@ -112,11 +115,13 @@ impl RuntimeGuard {
             }
         }
 
-        if let Some(disp) = &self.target_disp {
+        if let (Some(disp), Some(pid)) = (&self.target_disp, xephyr_pid) {
             let num = disp.strip_prefix(':').unwrap_or(disp);
-            let _ = fs::remove_file(format!("/tmp/.X{num}-lock"));
-            let _ = fs::remove_dir_all(format!("/tmp/.X11-unix/X{num}"));
-            let _ = fs::remove_file(format!("/tmp/.X11-unix/X{num}"));
+            remove_display_files_if_owned(
+                &PathBuf::from(format!("/tmp/.X{num}-lock")),
+                &PathBuf::from(format!("/tmp/.X11-unix/X{num}")),
+                pid,
+            );
         }
 
         if self.session_started {
@@ -495,6 +500,18 @@ fn find_free_display() -> Option<String> {
     None
 }
 
+fn remove_display_files_if_owned(lock_path: &Path, socket_path: &Path, pid: u32) {
+    let lock_pid = fs::read_to_string(lock_path)
+        .ok()
+        .and_then(|contents| contents.lines().next()?.trim().parse::<u32>().ok());
+    if lock_pid != Some(pid) {
+        return;
+    }
+
+    let _ = fs::remove_file(lock_path);
+    let _ = fs::remove_file(socket_path);
+}
+
 fn launch_and_wait_xephyr(guard: &mut RuntimeGuard, disp: &str, resolution: &str) -> bool {
     guard.log_line(&format!("[BİLGİ] Xephyr başlatılıyor: {disp}"));
 
@@ -525,6 +542,7 @@ fn launch_and_wait_xephyr(guard: &mut RuntimeGuard, disp: &str, resolution: &str
             return false;
         }
     };
+    guard.xephyr_pid = Some(child.id());
 
     let has_xlsclients = find_in_path("xlsclients").is_some();
     let num = disp.strip_prefix(':').unwrap_or(disp);
@@ -1449,6 +1467,26 @@ mod tests {
             (2, "0-1".to_string())
         );
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn display_cleanup_only_removes_files_owned_by_its_xephyr() {
+        let tmp = std::env::temp_dir().join(format!("safebox_xdisplay_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let lock = tmp.join("X10-lock");
+        let socket = tmp.join("X10");
+
+        fs::write(&lock, "1234\n").unwrap();
+        fs::write(&socket, b"socket").unwrap();
+        remove_display_files_if_owned(&lock, &socket, 5678);
+        assert!(lock.exists());
+        assert!(socket.exists());
+
+        remove_display_files_if_owned(&lock, &socket, 1234);
+        assert!(!lock.exists());
+        assert!(!socket.exists());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

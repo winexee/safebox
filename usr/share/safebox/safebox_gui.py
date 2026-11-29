@@ -30,6 +30,27 @@ with warnings.catch_warnings():
 VERSION = "1.7.30"
 
 
+def _cpu_list_count(spec):
+    count = 0
+    try:
+        for item in spec.split(","):
+            if not item:
+                return None
+            if "-" in item:
+                start, end = (int(value) for value in item.split("-", 1))
+                if start < 0 or end < start:
+                    return None
+                count += end - start + 1
+            else:
+                cpu = int(item)
+                if cpu < 0:
+                    return None
+                count += 1
+    except ValueError:
+        return None
+    return count or None
+
+
 def get_runtime_dir():
     """Return the per-user runtime directory shared with safebox-core."""
     xdg = os.environ.get("XDG_RUNTIME_DIR")
@@ -186,15 +207,15 @@ class SafeBoxGUI(Gtk.Window):
         seccomp_hint.set_xalign(0)
 
         self.chk_net = Gtk.CheckButton(label="İnternet ve Ağ Erişimi (Ana sistem ağı paylaşılır)")
-        self.chk_net.set_active(True)
+        self.chk_net.set_active(False)
         self.chk_audio = Gtk.CheckButton(label="Ses Desteği (PulseAudio / PipeWire Soketi)")
-        self.chk_audio.set_active(True)
+        self.chk_audio.set_active(False)
         audio_hint = Gtk.Label()
         audio_hint.set_markup("<small>    ↳ Uyarı: Ses soketi paylaşımı host ses akışına ve mikrofona erişim yüzeyi açar.</small>")
         audio_hint.set_xalign(0)
 
         self.chk_share = Gtk.CheckButton(label="Paylaşılan Klasör (~/SafeBox-Paylasim Köprüsü)")
-        self.chk_share.set_active(True)
+        self.chk_share.set_active(False)
         share_hint = Gtk.Label()
         share_hint.set_markup("<small>    ↳ Uyarı: Yalnızca ~/SafeBox-Paylasim dizini çift yönlü (okuma/yazma) bağlanır.</small>")
         share_hint.set_xalign(0)
@@ -524,13 +545,13 @@ class SafeBoxGUI(Gtk.Window):
                                     if cpus_allowed:
                                         host_cores = os.cpu_count() or expected_cpu_cores
                                         capped_cores = min(expected_cpu_cores, host_cores)
-                                        expected_affinity = f"0-{capped_cores - 1}" if capped_cores > 1 else "0"
-                                        if cpus_allowed[0] == expected_affinity:
-                                            log(f"  ✓ CPU Affinity: Çalışabilir CPU'lar tam doğrulandı ({cpus_allowed[0]})")
+                                        actual_cpu_count = _cpu_list_count(cpus_allowed[0])
+                                        if actual_cpu_count == capped_cores:
+                                            log(f"  ✓ CPU Affinity: {actual_cpu_count} çekirdek sınırı doğrulandı ({cpus_allowed[0]})")
                                             tests_passed += 1
                                         else:
-                                            log(f"  ✗ CPU Affinity Sızıntısı: Beklenen: {expected_affinity}, Bulunan: {cpus_allowed[0]}")
-                                            errors.append(f"CPU Affinity Yanlış: Beklenen {expected_affinity}, Bulunan {cpus_allowed[0]}")
+                                            log(f"  ✗ CPU Affinity: Beklenen {capped_cores} çekirdek, bulunan {actual_cpu_count} ({cpus_allowed[0]})")
+                                            errors.append(f"CPU Affinity yanlış: Beklenen {capped_cores} çekirdek, bulunan {actual_cpu_count}")
                                     else:
                                         log("  ⚠ CPU Affinity: Cpus_allowed_list bulunamadı.")
                                         tests_unknown += 1

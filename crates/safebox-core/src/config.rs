@@ -205,9 +205,9 @@ where
     let ram_raw = positionals.first().map(String::as_str).unwrap_or("4");
     let cpu_raw = positionals.get(1).map(String::as_str).unwrap_or("4");
     let res_raw = positionals.get(2).map(String::as_str).unwrap_or("1366x768");
-    let share_raw = positionals.get(3).map(String::as_str).unwrap_or("1");
-    let audio_raw = positionals.get(4).map(String::as_str).unwrap_or("1");
-    let net_raw = positionals.get(5).map(String::as_str).unwrap_or("1");
+    let share_raw = positionals.get(3).map(String::as_str).unwrap_or("0");
+    let audio_raw = positionals.get(4).map(String::as_str).unwrap_or("0");
+    let net_raw = positionals.get(5).map(String::as_str).unwrap_or("0");
     let seccomp_raw = positionals.get(6).map(String::as_str).unwrap_or("1");
 
     let ram_gb = parse_positive_int(ram_raw)
@@ -369,9 +369,9 @@ mod tests {
         assert_eq!(cfg.ram_gb, 4);
         assert_eq!(cfg.cpu_cores, 4);
         assert_eq!(cfg.resolution, "1366x768");
-        assert!(cfg.share_folder);
-        assert!(cfg.audio);
-        assert!(cfg.net);
+        assert!(!cfg.share_folder);
+        assert!(!cfg.audio);
+        assert!(!cfg.net);
         assert!(cfg.seccomp);
         assert_eq!(cfg.rootfs, PathBuf::from("/tmp/custom-rootfs"));
         assert_eq!(cfg.share_dir, PathBuf::from("/tmp/share"));
