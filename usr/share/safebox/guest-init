@@ -15,7 +15,9 @@ export CINNAMON_SOFTWARE_RENDERING=1
 export GIO_USE_VFS=local
 export GVFS_DISABLE_FUSE=1
 
-mkdir -p /var/tmp && chmod 1777 /var/tmp 2>/dev/null || true
+if mkdir -p /var/tmp 2>/dev/null; then
+    chmod 1777 /var/tmp 2>/dev/null || true
+fi
 mkdir -p /home/safebox/Desktop /home/safebox/Downloads /home/safebox/Documents
 if [ "${SAFEBOX_SHARE:-1}" = "1" ]; then
     mkdir -p /home/safebox/Paylasim
@@ -30,7 +32,9 @@ fi
 for app in "${GUEST_APPS[@]}"; do
     app_file="/tmp/guest-apps/${app}.desktop"
     if [ -f "$app_file" ]; then
-        cp "$app_file" /home/safebox/Desktop/ 2>/dev/null && chmod +x "/home/safebox/Desktop/${app}.desktop" 2>/dev/null || true
+        if cp "$app_file" /home/safebox/Desktop/ 2>/dev/null; then
+            chmod +x "/home/safebox/Desktop/${app}.desktop" 2>/dev/null || true
+        fi
     fi
 done
 
