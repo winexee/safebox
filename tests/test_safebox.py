@@ -302,8 +302,8 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
             "import safebox_gui\n"
             "import safebox_gui_state\n"
             "assert 'gi' not in sys.modules\n"
-            "assert safebox_gui.resolve_bin('safebox-core').endswith(('target/release/safebox-core', 'target/debug/safebox-core', '/usr/bin/safebox-core'))\n"
-            "assert safebox_gui.resolve_bin('safebox-setup').endswith(('target/release/safebox-setup', 'target/debug/safebox-setup', '/usr/bin/safebox-setup'))\n"
+            "assert os.path.normpath(safebox_gui.resolve_bin('safebox-core')).endswith(tuple(os.path.normpath(path) for path in ('target/release/safebox-core', 'target/debug/safebox-core', '/usr/bin/safebox-core')))\n"
+            "assert os.path.normpath(safebox_gui.resolve_bin('safebox-setup')).endswith(tuple(os.path.normpath(path) for path in ('target/release/safebox-setup', 'target/debug/safebox-setup', '/usr/bin/safebox-setup')))\n"
             "assert safebox_gui._cpu_list_count('2-3,6,8-9') == 5\n"
             "assert safebox_gui._cpu_list_count('bad') is None\n"
             "assert safebox_gui._allowed_cpu_count() >= 1\n"
@@ -324,6 +324,15 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
         )
         self.assertEqual(safebox_gui_state.translate("en", "network"), "Network access")
         self.assertEqual(safebox_gui_state.translate("tr", "network"), "Ağ erişimi")
+        self.assertEqual(safebox_gui_state.translate("en", "settings"), "Settings")
+        self.assertEqual(safebox_gui_state.translate("tr", "settings"), "Ayarlar")
+        self.assertEqual(safebox_gui_state.translate("en", "about"), "About")
+        self.assertEqual(safebox_gui_state.translate("tr", "about"), "Hakkında")
+        self.assertEqual(safebox_gui_state.translate("en", "high_impact"), "Expands access")
+        self.assertEqual(
+            safebox_gui_state.translate("tr", "high_impact"),
+            "Erişim alanı genişler",
+        )
 
     def _expected_package_version(self):
         with open(os.path.join(REPO_ROOT, "debian", "changelog"), encoding="utf-8") as fh:

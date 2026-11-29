@@ -46,13 +46,13 @@ class SafeBoxGUI:
         self.window.set_default_size(1040, 720)
         self.window.set_title(f"SafeBox {self.version}")
 
-        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.PREFER_DARK)
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.DEFAULT)
         self._install_styles()
         Adw.StyleManager.get_default().connect("notify::dark", self._sync_theme_class)
         self._sync_theme_class()
         toolbar = Adw.ToolbarView()
         header = Adw.HeaderBar()
-        self.window_title = Adw.WindowTitle(
+        self.window_title = Adw.WindowTitle.new(
             translate(self.language, "app_title"),
             translate(self.language, "subtitle"),
         )
@@ -62,14 +62,6 @@ class SafeBoxGUI:
         self.navigation_button.set_visible(False)
         self.navigation_button.connect("toggled", self._toggle_navigation_panel)
         header.pack_start(self.navigation_button)
-        self.language_button = Gtk.ToggleButton(label="EN")
-        self.language_button.set_tooltip_text(translate(self.language, "language"))
-        self.language_button.connect("toggled", self._toggle_language)
-        header.pack_end(self.language_button)
-        self.theme_button = Gtk.MenuButton()
-        self.theme_button.set_label(translate(self.language, "theme"))
-        self.theme_button.set_popover(self._create_theme_popover())
-        header.pack_end(self.theme_button)
         toolbar.add_top_bar(header)
         toolbar.set_content(self._create_navigation())
         self.window.set_content(toolbar)
@@ -82,16 +74,18 @@ class SafeBoxGUI:
     def _install_styles(self):
         css = """
         window, .background { background-color: #1E1F22; color: #E5E7EB; }
-        .card { background-color: #27292E; border: 1px solid #32353B; border-radius: 12px; }
-        .hero { background-color: #27292E; border: 1px solid #32353B; border-radius: 14px; }
+        .hero { background-color: #27292E; border: 1px solid #32353B; border-radius: 14px; padding: 22px; }
         .status-pill { background-color: alpha(#22C55E, 0.16); color: #22C55E; border-radius: 999px; padding: 5px 10px; }
         .warning-pill { background-color: alpha(#F59E0B, 0.16); color: #F59E0B; border-radius: 999px; padding: 4px 9px; }
+        .permission-warning-pill { background-color: alpha(#F59E0B, 0.16); color: #F59E0B; border-radius: 999px; font-size: 11px; padding: 2px 8px; min-height: 0; }
         .muted { color: #9CA3AF; }
-        .console { background-color: #222429; color: #E5E7EB; border: 1px solid #32353B; border-radius: 12px; }
+        .console-frame { background-color: #222429; border: 1px solid #32353B; border-radius: 12px; }
+        .console { background-color: #222429; color: #E5E7EB; }
         button.suggested-action { background-color: #3B82F6; color: #F1F5F9; }
         window.light, .light .background { background-color: #F1F3F5; color: #25272B; }
-        .light .card, .light .hero { background-color: #FAFBFC; border-color: #D9DDE3; }
-        .light .console { background-color: #F7F8FA; color: #25272B; border-color: #D9DDE3; }
+        .light .hero { background-color: #FAFBFC; border-color: #D9DDE3; }
+        .light .console-frame { background-color: #F7F8FA; border-color: #D9DDE3; }
+        .light .console { background-color: #F7F8FA; color: #25272B; }
         """
         provider = self.Gtk.CssProvider()
         provider.load_from_data(css)
@@ -114,8 +108,9 @@ class SafeBoxGUI:
 
     def _preferences_group(self, page, key):
         group = self.Adw.PreferencesGroup()
-        group.add_css_class("card")
         self._bind(group, "set_title", key)
+        group.set_margin_top(12)
+        group.set_margin_bottom(12)
         page.append(group)
         return group
 
@@ -136,6 +131,8 @@ class SafeBoxGUI:
         self._build_resources()
         self._build_permissions()
         self._build_console()
+        self._build_settings()
+        self._build_about()
 
         sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         sidebar_box.set_margin_top(18)
@@ -145,7 +142,9 @@ class SafeBoxGUI:
         self.nav_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
         self.nav_list.add_css_class("navigation-sidebar")
         self.nav_rows = []
-        for index, key in enumerate(("overview", "resources", "permissions", "console")):
+        for index, key in enumerate(
+            ("overview", "resources", "permissions", "console", "settings", "about")
+        ):
             row = Gtk.ListBoxRow()
             label = Gtk.Label(xalign=0)
             label.set_margin_top(12)
@@ -161,8 +160,14 @@ class SafeBoxGUI:
         sidebar_box.append(self.nav_list)
 
         split_view = Adw.NavigationSplitView()
-        split_view.set_sidebar(Adw.NavigationPage(child=sidebar_box, title="Navigation"))
-        split_view.set_content(Adw.NavigationPage(child=self.pages, title="SafeBox"))
+        self.sidebar_page = Adw.NavigationPage(
+            child=sidebar_box, title=translate(self.language, "navigation")
+        )
+        self.content_page = Adw.NavigationPage(
+            child=self.pages, title=translate(self.language, "app_title")
+        )
+        split_view.set_sidebar(self.sidebar_page)
+        split_view.set_content(self.content_page)
         self.split_view = split_view
         split_view.connect("notify::collapsed", self._on_split_collapsed)
         breakpoint = Adw.Breakpoint.new(
@@ -179,8 +184,6 @@ class SafeBoxGUI:
         hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         hero.add_css_class("hero")
         hero.set_margin_top(4)
-        for side in ("top", "bottom", "start", "end"):
-            getattr(hero, f"set_margin_{side}")(22)
         title = Gtk.Label(label=f"SafeBox · {self.version}", xalign=0)
         title.add_css_class("title-1")
         hero.append(title)
@@ -275,7 +278,8 @@ class SafeBoxGUI:
         setattr(self, attribute, row)
         if warning:
             badge = self.Gtk.Label()
-            badge.add_css_class("warning-pill")
+            badge.add_css_class("permission-warning-pill")
+            badge.set_valign(self.Gtk.Align.CENTER)
             self._bind(badge, "set_text", "high_impact")
             row.add_suffix(badge)
         return row
@@ -309,15 +313,15 @@ class SafeBoxGUI:
         heading.add_css_class("title-3")
         page.append(heading)
         frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        frame.add_css_class("console")
+        frame.add_css_class("console-frame")
         frame.set_margin_top(8)
-        for side in ("top", "bottom", "start", "end"):
-            getattr(frame, f"set_margin_{side}")(12)
         self.console_view = Gtk.TextView()
         self.console_view.set_editable(False)
         self.console_view.set_monospace(True)
         self.console_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
         self.console_view.add_css_class("console")
+        for side in ("top", "bottom", "start", "end"):
+            getattr(self.console_view, f"set_margin_{side}")(12)
         scroll = Gtk.ScrolledWindow()
         scroll.set_min_content_height(260)
         scroll.set_child(self.console_view)
@@ -334,8 +338,9 @@ class SafeBoxGUI:
         self.refresh_button.connect("clicked", self._refresh_diagnostics)
         for button in (self.copy_button, self.clear_button, self.refresh_button):
             actions.append(button)
-        frame.append(actions)
         page.append(frame)
+        actions.set_margin_top(8)
+        page.append(actions)
 
         command = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         command.set_margin_top(8)
@@ -354,45 +359,145 @@ class SafeBoxGUI:
         page.append(command)
         self.pages.add_titled(page, "console", translate(self.language, "console"))
 
-    def _create_theme_popover(self):
-        Gtk = self.Gtk
-        popover = Gtk.Popover()
-        choices = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        choices.set_margin_top(8)
-        choices.set_margin_bottom(8)
-        for key, scheme in (
-            ("theme_dark", self.Adw.ColorScheme.FORCE_DARK),
-            ("theme_light", self.Adw.ColorScheme.FORCE_LIGHT),
-            ("theme_system", self.Adw.ColorScheme.DEFAULT),
-        ):
-            button = Gtk.Button()
-            self._bind(button, "set_label", key)
-            button.connect("clicked", self._set_theme, scheme)
-            choices.append(button)
-        popover.set_child(choices)
-        return popover
+    def _build_settings(self):
+        page = self._page_box()
+        preferences = self._preferences_group(page, "launcher_preferences")
+        self.language_combo = self._combo_row(
+            preferences,
+            "language_setting",
+            [
+                translate(self.language, "language_turkish"),
+                translate(self.language, "language_english"),
+            ],
+            0,
+        )
+        self._bind(
+            self.language_combo,
+            "set_subtitle",
+            "language_setting_description",
+        )
+        self.language_combo.connect("notify::selected", self._on_language_selected)
 
-    def _toggle_language(self, button):
-        self.language = "en" if button.get_active() else "tr"
-        button.set_label("TR" if self.language == "en" else "EN")
+        self.appearance_combo = self._combo_row(
+            preferences,
+            "appearance_setting",
+            [
+                translate(self.language, "appearance_system"),
+                translate(self.language, "appearance_dark"),
+                translate(self.language, "appearance_light"),
+            ],
+            0,
+        )
+        self._bind(
+            self.appearance_combo,
+            "set_subtitle",
+            "appearance_setting_description",
+        )
+        self._appearance_index = 0
+        self.appearance_combo.connect(
+            "notify::selected", self._on_appearance_selected
+        )
+        self._updating_settings = False
+        self.pages.add_titled(page, "settings", translate(self.language, "settings"))
+
+    def _build_about(self):
+        Gtk = self.Gtk
+        page = self._page_box()
+        heading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        heading.set_halign(Gtk.Align.CENTER)
+        icon = Gtk.Image.new_from_icon_name("safebox")
+        icon.set_pixel_size(64)
+        heading.append(icon)
+        title = Gtk.Label(label=f"SafeBox {self.version}")
+        title.add_css_class("title-1")
+        heading.append(title)
+        description = Gtk.Label(xalign=0.5, wrap=True)
+        self._bind(description, "set_text", "about_description")
+        description.add_css_class("muted")
+        heading.append(description)
+        page.append(heading)
+
+        details = self._preferences_group(page, "about")
+        for title_key, value in (
+            ("version", self.version),
+            ("about_architecture", "Rust + Bubblewrap + GTK4/Libadwaita"),
+            ("about_license", "MIT"),
+            ("about_developer", "Mehmet Akif Şahin / winexee"),
+        ):
+            row = self.Adw.ActionRow()
+            self._bind(row, "set_title", title_key)
+            row.set_subtitle(value)
+            details.add(row)
+
+        repo_row = self.Adw.ActionRow()
+        self._bind(repo_row, "set_title", "github_repository")
+        repo_row.set_subtitle("https://github.com/winexee/safebox")
+        link = Gtk.LinkButton.new_with_label(
+            "https://github.com/winexee/safebox",
+            translate(self.language, "open_github"),
+        )
+        self._bind(link, "set_label", "open_github")
+        repo_row.add_suffix(link)
+        details.add(repo_row)
+        self.pages.add_titled(page, "about", translate(self.language, "about"))
+
+    def _refresh_settings_choices(self):
+        self._updating_settings = True
+        try:
+            language_selected = 0 if self.language == "tr" else 1
+            language_model = self.Gtk.StringList.new(
+                [
+                    translate(self.language, "language_turkish"),
+                    translate(self.language, "language_english"),
+                ]
+            )
+            self.language_combo.set_model(language_model)
+            self.language_combo.set_selected(language_selected)
+            appearance_model = self.Gtk.StringList.new(
+                [
+                    translate(self.language, "appearance_system"),
+                    translate(self.language, "appearance_dark"),
+                    translate(self.language, "appearance_light"),
+                ]
+            )
+            self.appearance_combo.set_model(appearance_model)
+            self.appearance_combo.set_selected(self._appearance_index)
+        finally:
+            self._updating_settings = False
+
+    def _on_language_selected(self, row, _property):
+        if self._updating_settings:
+            return
+        self.language = "tr" if row.get_selected() == 0 else "en"
         self._update_language()
+
+    def _on_appearance_selected(self, row, _property):
+        if self._updating_settings:
+            return
+        self._appearance_index = row.get_selected()
+        self._set_theme(self._appearance_index)
+
+    def _set_theme(self, selected):
+        scheme = (
+            self.Adw.ColorScheme.DEFAULT,
+            self.Adw.ColorScheme.FORCE_DARK,
+            self.Adw.ColorScheme.FORCE_LIGHT,
+        )[selected]
+        self.Adw.StyleManager.get_default().set_color_scheme(scheme)
 
     def _update_language(self):
         for widget, method, key in self.translatable:
             getattr(widget, method)(translate(self.language, key))
         self.window_title.set_title(translate(self.language, "app_title"))
         self.window_title.set_subtitle(translate(self.language, "subtitle"))
-        self.theme_button.set_label(translate(self.language, "theme"))
-        self.language_button.set_tooltip_text(translate(self.language, "language"))
         self.navigation_button.set_label(translate(self.language, "navigation"))
-        for key in ("overview", "resources", "permissions", "console"):
+        self.sidebar_page.set_title(translate(self.language, "navigation"))
+        self.content_page.set_title(translate(self.language, "app_title"))
+        for key in ("overview", "resources", "permissions", "console", "settings", "about"):
             child = self.pages.get_child_by_name(key)
             self.pages.get_page(child).set_title(translate(self.language, key))
+        self._refresh_settings_choices()
         self._update_status_labels()
-
-    def _set_theme(self, button, scheme):
-        self.Adw.StyleManager.get_default().set_color_scheme(scheme)
-        self.theme_button.popdown()
 
     def _sync_theme_class(self, *_args):
         manager = self.Adw.StyleManager.get_default()
@@ -404,7 +509,14 @@ class SafeBoxGUI:
     def _on_navigation_selected(self, list_box, row):
         if row is not None:
             self.pages.set_visible_child_name(
-                ("overview", "resources", "permissions", "console")[int(row.get_name())]
+                (
+                    "overview",
+                    "resources",
+                    "permissions",
+                    "console",
+                    "settings",
+                    "about",
+                )[int(row.get_name())]
             )
             if self.split_view.get_collapsed():
                 self.split_view.set_show_content(True)
