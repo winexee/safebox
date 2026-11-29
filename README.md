@@ -3,31 +3,31 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
 [![Release](https://img.shields.io/badge/Release-v1.7.30-brightgreen.svg)](https://github.com/winexee/safebox/releases)
+[![Rust](https://img.shields.io/badge/Rust-1.75+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
 [![safebox](https://snapcraft.io/safebox/badge.svg)](https://snapcraft.io/safebox)
 
 🌐 **[English Documentation (README.en.md)](README.en.md)** | 🏗️ **[Mimari ve Geliştirici Rehberi (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)**
 
-SafeBox, Linux üzerinde şüpheli dosyaları incelemek, güvenli ortamda gezinmek ve ana sistem dosya yapısını korumak için geliştirilmiş, **Bubblewrap** tabanlı bir **konteyner (namespace)** sanal alanıdır.
+SafeBox, Linux üzerinde şüpheli dosyaları incelemek, güvenli ortamda gezinmek ve ana sistem dosya yapısını korumak için geliştirilmiş, **Rust** çekirdekli ve **Bubblewrap** tabanlı bir **konteyner (namespace)** sanal alanıdır.
 
 > ⚠️ **UYARI - İzolasyon Sınırları:** SafeBox bir "Sanal Makine (VM)" DEĞİLDİR. Tam donanım izolasyonu sağlamaz. Çekirdeği (Kernel) ana sistemle paylaşır. Grafik işleme kararlılığı ve izolasyon için donanım GPU düğümleri (`/dev/dri`, NVIDIA) aktarılmaz; Xephyr (`-nolisten tcp`) içinde yazılım tabanlı render (`CINNAMON_SOFTWARE_RENDERING=1`) kullanılır.
 
 ---
 
-## ✨ Temel Özellikler
+## ✨ Temel Özellikler & Çok Dilli Mimari
 
-### 🔒 Güvenlik & Konteyner İzolasyonu
-* **Namespace İzolasyonu:** Bubblewrap ile User, PID, UTS, IPC ve Mount namespace'leri ayrılır.
-* **Seccomp BPF Koruması:** `seccomp_filter.py` tarafından üretilen cBPF filtresi varsayılan olarak aktiftir; `unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl` ve `ptrace` gibi tehlikeli çekirdek çağrılarını `-EPERM` ile engeller.
+### 🔒 Güvenlik & Yerel İkililer (Rust)
+* **Rust Çekirdek Motoru (`crates/safebox-core`):** Sıfır harici crate bağımlılığı ile derlenen yerel ikili; `flock` kilit yönetimi, sinyal tuzakları, `Xephyr` yaşam döngüsü, `--exec-bwrap` FD 7/8 köprüsü, `bwrap` yürütmesi ve `status --json` durum sözleşmesini tek süreçte güvenli şekilde yönetir.
+* **Rust RootFS Kurulumu (`crates/safebox-setup`):** RAII (`Drop`) geri alma korumalı kurulum ikilisi; hata veya kesintide bind-mount edilen `/proc`, `/dev`, `/sys` noktalarını güvenle ayırır ve `.old` yedeğini geri yükler.
+* **Namespace İzolasyonu:** Bubblewrap ile User, PID, UTS, IPC, Cgroup (`--unshare-cgroup-try`) ve isteğe bağlı Network namespace'leri ayrılır.
+* **Seccomp BPF Koruması:** Doğrudan Rust çekirdeği tarafından üretilen klasik BPF filtresi (`seccomp.rs`) varsayılan olarak aktiftir; `unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl` ve `ptrace` gibi tehlikeli çekirdek çağrılarını `-EPERM` ile engeller.
 * **Sınırlandırılmış Kaynaklar:** Cgroup v2 (`systemd-run --user --scope`) ile maksimum CPU ve RAM kullanım limiti fail-closed olarak uygulanır.
-* **Ağ İzolasyonu:** İstendiğinde ağ namespace'i tamamen koparılır (Air-gapped) veya host interneti paylaşılır.
-* **Sistem Dosyası Koruma:** Host sistem dosyaları sandbox'a bağlanmaz. Kendi izole `debootstrap` rootfs'i salt-okunur bağlanır; yazılabilir alanlar RAM (`tmpfs`) üzerindedir.
 
-### 🖥️ Kullanıcı Deneyimi
-* **Cinnamon Masaüstü:** Sade, anlaşılır ve bilindik masaüstü arayüzü (Cinnamon 2D yazılım render modu).
-* **Pratik Otomatik Kurulum:** Tek tuşla `safebox-setup` tetiklenerek gerekli RootFS atomik olarak hazırlanır.
-* **GTK3 Kontrol Merkezi:** RAM limiti, işlemci limiti, Seccomp, ağ ve paylaşım izinlerini yönetin.
+### 🖥️ Kullanıcı Deneyimi (Python/GTK3 + Bash)
+* **GTK3 Kontrol Merkezi (`safebox_gui.py`):** Python/GTK3 arayüzünden RAM limiti, işlemci limiti, Seccomp, ağ ve paylaşım izinlerini yönetin; `safebox-core status --json` üzerinden canlı oturum durumunu izleyin.
+* **Cinnamon 2D Masaüstü (`guest-init`):** Hafif Bash başlatıcısı ile konteyner içi yalıtılmış `dbus` ve Cinnamon 2D yazılım render oturumu açılır.
 
 ### 📦 Standart İçerik (RootFS)
 * **Epiphany:** Web tarayıcısı
@@ -38,24 +38,25 @@ SafeBox, Linux üzerinde şüpheli dosyaları incelemek, güvenli ortamda gezinm
 
 ---
 
-## 🚀 Kurulum
+## 🚀 Derleme ve Kurulum
 
-### 1. Bağımlılıkların Kurulması
+### 1. Sistem Bağımlılıkları ve Rust Araç Zinciri
 
 ```bash
 sudo apt update
-sudo apt install bubblewrap libseccomp2 xserver-xephyr dbus-x11 python3 python3-gi gir1.2-gtk-3.0 debootstrap pkexec x11-utils
+sudo apt install build-essential cargo rustc bubblewrap xserver-xephyr dbus-x11 python3 python3-gi gir1.2-gtk-3.0 debootstrap pkexec x11-utils
 ```
 
-### 2. Projenin Kurulması
+### 2. Kaynaktan Derleme ve Kurulum
 
 ```bash
 git clone https://github.com/winexee/safebox.git
 cd safebox
-sudo cp usr/bin/safebox-core /usr/bin/
-sudo cp usr/bin/safebox-setup /usr/bin/
+cargo build --release --offline --locked --workspace
+sudo install -D -m 0755 target/release/safebox-core /usr/bin/safebox-core
+sudo install -D -m 0755 target/release/safebox-setup /usr/bin/safebox-setup
+sudo install -D -m 0755 usr/bin/safebox /usr/bin/safebox
 sudo cp -r usr/share/safebox /usr/share/
-sudo cp usr/bin/safebox /usr/bin/
 ```
 
 ### 3. RootFS Hazırlanması (Önemli!)
@@ -65,11 +66,11 @@ SafeBox'ın çalışabilmesi için izole dosya sisteminin oluşturulması gereki
 ```bash
 sudo safebox-setup
 ```
-*(Bu işlem internet hızınıza bağlı olarak birkaç dakika sürebilir. Cinnamon tabanlı minimal bir Ubuntu sistemi `/var/lib/safebox/rootfs` dizinine kurulur.)*
+*(Etkileşimsiz çalıştırma için `sudo safebox-setup --yes`. Bu işlem internet hızınıza bağlı olarak birkaç dakika sürebilir ve Cinnamon tabanlı minimal bir Ubuntu sistemini `/var/lib/safebox/rootfs` dizinine kurar.)*
 
 ---
 
-## 💻 Kullanım
+## 💻 Kullanım ve Test
 
 Uygulamayı başlatmak için terminale yazın:
 
@@ -87,16 +88,18 @@ safebox
 | **İnternet ve Ağ** | Açık: Host ağını kullanır. Kapalı: Ağ namespace'ini izole eder (İnternet kesilir). |
 | **Paylaşım** | `~/SafeBox-Paylasim` klasörü sandbox içerisine çift yönlü bağlanır. |
 
-### Sistem Testi (Test & Otomatik Testler)
+### Sistem Testi (`test` / `test ultra` & Otomatik Testler)
 
-GUI içindeki Konsol sekmesinden önce `developer` komutunu girerek Geliştirici Modunu açıp ardından `test` veya `test ultra` komutunu çalıştırdığınızda şu gerçek zamanlı kontroller yapılır:
-1. RootFS bütünlüğü ve çalışan SafeBox süreci.
-2. Cgroup v2 (`MemoryMax`, `CPUQuota`) ve CPU affinity sınırları.
-3. `test ultra` ile ek olarak namespace izolasyonu, `mountinfo`, `/dev` yalıtımı, UTS hostname, `NoNewPrivs=1` ve `Seccomp=2` durumu.
+GUI içindeki Konsol sekmesinden `developer` ardından `test` veya `test ultra` çalıştırıldığında RootFS bütünlüğü, `safebox-core status --json` durumu, Cgroup v2 (`MemoryMax`, `CPUQuota`), CPU affinity, namespace izolasyonu, `mountinfo`, `/dev`, UTS hostname, `NoNewPrivs=1` ve `Seccomp=2` canlı olarak doğrulanır.
 
-Yerel geliştirme sırasında otomatik birim ve seccomp test paketini çalıştırmak için:
+Yerel geliştirme sırasında tüm Rust, ShellCheck ve Python testlerini çalıştırmak için:
 
 ```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release --offline --locked --workspace
+shellcheck --severity=style usr/bin/safebox usr/share/safebox/guest-init usr/share/safebox/safebox-guest-blocker
 python3 -m unittest discover -s tests -v
 ```
 
@@ -104,23 +107,18 @@ python3 -m unittest discover -s tests -v
 
 ## 🛡️ Güvenlik Mimarisi ve İzolasyon Sınırları (Tavizler)
 
-SafeBox, kullanım kolaylığı ve performans sağlamak amacıyla bazı katı sanallaştırma prensiplerinden bilinçli olarak taviz verir. Lütfen aşağıdaki güvenlik sınırlarını dikkate alın:
-
-- **Çekirdek (Kernel) Paylaşımı:** Sistem ayrı bir çekirdek (VM) kullanmaz. `uname -r` host bilgisini gösterir. Ana sisteminizde çekirdek tabanlı (Kernel Exploit) bir zafiyet varsa SafeBox sizi koruyamaz.
-- **Seccomp Filtrelemesi:** SafeBox artık varsayılan olarak bir Seccomp BPF denylist filtresi uygular (`unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl`, `ptrace` vb. engellenir). Ancak bu bir denylist yaklaşımıdır; sıradan uygulama çağrıları açık bırakıldığı için tam VM/donanım yalıtımının yerini tutmaz.
-- **Grafik / X11 Sınırı:** GPU aygıt düğümleri (`/dev/dri`, NVIDIA) aktarılmaz; host'un ana `:0` X11 soketi de paylaşılmaz. Bunun yerine `-nolisten tcp` ile başlatılan izole bir Xephyr sunucusu içinde yazılım tabanlı rendering kullanılır. Ancak Xephyr kendisi host X sunucusunun bir istemcisi olduğu için X11 protokol yüzeyi tamamen sıfır değildir.
-- **Ses Soketleri:** Kullanıcı sesi açtığında (`Audio=1`), PulseAudio veya PipeWire soketi doğrudan ana sistemden bağlanır. İzole edilmemiş ses soketleri teknik olarak host mikrofona erişim veya ses dinleme riskine açıktır.
-- **Loglama:** SafeBox içindeki dosya değişiklikleri RAM'de tutulur ve çıkışta silinir; ancak motor günlükleri ana sistemde `~/.local/share/safebox/safebox-engine.log` altında kalır.
+- **Çekirdek (Kernel) Paylaşımı:** Sistem ayrı bir çekirdek (VM) kullanmaz. `uname -r` host bilgisini gösterir. Host çekirdeğindeki zafiyetlere karşı VM düzeyinde koruma sağlamaz.
+- **Seccomp Filtrelemesi:** Rust motoru tarafından üretilen cBPF denylist filtresi `x86_64` için 44 ve `aarch64` için 41 yüksek riskli sistem çağrısını (`unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl`, `ptrace` vb.) `-EPERM` ile engeller.
+- **Grafik / X11 Sınırı:** GPU aygıt düğümleri (`/dev/dri`, NVIDIA) ve host `:0` X11 soketi aktarılmaz; `-nolisten tcp` ile başlatılan izole Xephyr sunucusu içinde yazılım tabanlı rendering kullanılır.
+- **Ses Soketleri:** Ses açıkken (`Audio=1`) PulseAudio veya PipeWire soketi doğrudan bağlanır; host mikrofona erişim/dinleme riski içerir.
+- **Loglama:** Dosya değişiklikleri RAM'de tutulup çıkışta silinir; ancak motor günlükleri `~/.local/share/safebox/safebox-engine.log` altında kalır.
 - **İç İçe Sandbox (Nested):** `safebox-guest-blocker`, RootFS'te `bubblewrap` olmaması ve Seccomp BPF (`unshare`/`setns` engeli) ile iç içe sandbox oluşturma engellenmiştir.
 
 ---
 
 ## 📞 Destek ve Lisans
 
-Bu proje **MIT Lisansı** altında yayınlanmıştır.
-Geliştirici: Mehmet Akif Şahin (winexee)
-
-Bug raporları ve iletişim için: [GitHub Issues](https://github.com/winexee/safebox/issues)
+Bu proje **MIT Lisansı** altında yayınlanmıştır. Geliştirici: Mehmet Akif Şahin (winexee) — [GitHub Issues](https://github.com/winexee/safebox/issues)
 
 ### Snap Confinement Notu
-SafeBox Snap paketi olarak dağıtıldığında `confinement: classic` (klasik izolasyon) kullanır. Snap'in strict AppArmor/seccomp katmanı `bwrap`'ın namespace oluşturma ve `/var/lib/safebox/rootfs` erişim yeteneklerini engellediği için `classic` zorunludur. Gerçek izolasyon sınırı Snap tarafından değil, SafeBox'ın çalıştırdığı Bubblewrap, Cgroup v2 ve Seccomp BPF mimarisi tarafından sağlanmaktadır.
+SafeBox Snap paketi olarak dağıtıldığında `confinement: classic` kullanır. Strict AppArmor/seccomp katmanı `bwrap` namespace ve `/var/lib/safebox/rootfs` erişimini engellediği için `classic` zorunludur. Gerçek izolasyon Bubblewrap, Cgroup v2 ve Seccomp BPF mimarisi tarafından sağlanır.

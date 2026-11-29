@@ -17,16 +17,36 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            build-essential \
             bubblewrap \
-            libseccomp2 \
             python3-gi \
             gir1.2-gtk-3.0 \
             appstream \
             shellcheck
 
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Run Rust formatting check
+        run: cargo fmt --check
+
+      - name: Run Rust clippy lints
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Build release binaries offline
+        run: cargo build --release --offline --locked --workspace
+
       - name: Run shellcheck
         run: |
-          shellcheck usr/bin/safebox usr/bin/safebox-core usr/bin/safebox-setup usr/share/safebox/guest-init usr/share/safebox/safebox-guest-blocker
+          shellcheck --severity=style \
+            usr/bin/safebox \
+            usr/share/safebox/guest-init \
+            usr/share/safebox/safebox-guest-blocker
 
-      - name: Run automated test suite
+      - name: Run Python integration and packaging tests
         run: python3 -m unittest discover -s tests -v

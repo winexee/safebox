@@ -1,0 +1,1293 @@
+//! SafeBox Enterprise Hardened Engine (Rust implementation).
+
+mod config;
+mod mock;
+mod seccomp;
+mod sys;
+
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{self, Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use config::{
+    find_in_path, parse_args, validate_rootfs, CliAction, RuntimePaths, SandboxConfig, VERSION,
+};
+
+struct EngineLog {
+    file: File,
+}
+
+impl EngineLog {
+    fn open_append(path: &Path) -> Option<Self> {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+            .map(|file| Self { file })
+    }
+
+    fn open_truncate(path: &Path) -> Option<Self> {
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .ok()
+            .map(|file| Self { file })
+    }
+
+    fn line(&mut self, msg: &str) {
+        let _ = writeln!(self.file, "{msg}");
+        let _ = self.file.flush();
+    }
+
+    fn try_clone_file(&self) -> Option<File> {
+        self.file.try_clone().ok()
+    }
+}
+
+struct RuntimeGuard {
+    paths: RuntimePaths,
+    xephyr: Option<Child>,
+    target_disp: Option<String>,
+    session_started: bool,
+    cleaned_up: bool,
+    log: Option<EngineLog>,
+}
+
+impl RuntimeGuard {
+    fn new(paths: RuntimePaths) -> Self {
+        Self {
+            paths,
+            xephyr: None,
+            target_disp: None,
+            session_started: false,
+            cleaned_up: false,
+            log: None,
+        }
+    }
+
+    fn log_line(&mut self, msg: &str) {
+        if let Some(log) = &mut self.log {
+            log.line(msg);
+        } else if let Some(mut fallback) = EngineLog::open_append(&self.paths.engine_log) {
+            fallback.line(msg);
+        }
+    }
+
+    fn cleanup(&mut self) {
+        if self.cleaned_up {
+            return;
+        }
+        self.cleaned_up = true;
+
+        if self.session_started {
+            self.log_line("[BİLGİ] Oturum kapatılıyor...");
+            stop_user_scope();
+        }
+
+        if let Some(mut child) = self.xephyr.take() {
+            let pid = child.id();
+            sys::send_sigterm(pid);
+            let deadline = Instant::now() + Duration::from_millis(200);
+            let mut exited = false;
+            while Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    exited = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            if !exited {
+                sys::send_sigkill(pid);
+                let _ = child.wait();
+            }
+        }
+
+        if let Some(disp) = &self.target_disp {
+            let num = disp.strip_prefix(':').unwrap_or(disp);
+            let _ = fs::remove_file(format!("/tmp/.X{num}-lock"));
+            let _ = fs::remove_dir_all(format!("/tmp/.X11-unix/X{num}"));
+            let _ = fs::remove_file(format!("/tmp/.X11-unix/X{num}"));
+        }
+
+        if self.session_started {
+            let _ = fs::remove_file(&self.paths.pid_file);
+            let _ = fs::remove_file(&self.paths.bwrap_json);
+            let _ = fs::remove_file(&self.paths.state_json);
+            let _ = fs::remove_file(&self.paths.seccomp_bpf);
+            let _ = fs::remove_file(&self.paths.xephyr_closed_flag);
+            let ts = sys::formatted_timestamp();
+            self.log_line(&format!("=== [{ts}] Oturum Kapatıldı ==="));
+        }
+    }
+}
+
+impl Drop for RuntimeGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+fn stop_user_scope() {
+    let _ = Command::new("systemctl")
+        .args(["--user", "stop", "safebox-app.scope"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = Command::new("systemctl")
+        .args(["--user", "reset-failed", "safebox-app.scope"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn ensure_runtime_dirs(paths: &RuntimePaths) -> std::io::Result<()> {
+    fs::create_dir_all(&paths.log_dir)?;
+    fs::create_dir_all(&paths.proc_mock_dir)?;
+    fs::create_dir_all(paths.sys_mock_dir.join("devices/system/cpu"))?;
+    fs::create_dir_all(&paths.etc_mock_dir)?;
+    fs::create_dir_all(&paths.runtime_dir)?;
+    let _ = fs::set_permissions(&paths.runtime_dir, fs::Permissions::from_mode(0o700));
+    Ok(())
+}
+
+fn print_help() {
+    println!(
+        "SafeBox Engine v{VERSION}\n\
+         Kullanım:\n\
+         \x20 safebox-core [SEÇENEKLER] [RAM_GB] [CPU_CORES] [RESOLUTION] [SHARE] [AUDIO] [NET] [SECCOMP]\n\
+         \x20 safebox-core status [--json] [--rootfs <YOL>]\n\n\
+         Seçenekler:\n\
+         \x20 --rootfs <YOL>      Varsayılan /var/lib/safebox/rootfs yerine özel RootFS yolu kullan (test amaçlı)\n\
+         \x20 --share-dir <YOL>   Varsayılan paylaşım/varlık dizini yerine özel dizin kullan\n\
+         \x20 -h, --help          Yardım metnini göster\n\
+         \x20 -V, --version       Sürüm bilgisini göster"
+    );
+}
+
+fn json_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn write_state_json(
+    path: &Path,
+    cfg: &SandboxConfig,
+    effective_cores: usize,
+    disp: &str,
+    xephyr_pid: Option<u32>,
+) {
+    let payload = format!(
+        "{{\n\
+         \x20 \"version\": \"{}\",\n\
+         \x20 \"core_pid\": {},\n\
+         \x20 \"xephyr_pid\": {},\n\
+         \x20 \"display\": \"{}\",\n\
+         \x20 \"ram_gb\": {},\n\
+         \x20 \"cpu_cores\": {},\n\
+         \x20 \"resolution\": \"{}\",\n\
+         \x20 \"share_folder\": {},\n\
+         \x20 \"audio\": {},\n\
+         \x20 \"net\": {},\n\
+         \x20 \"seccomp\": {}\n\
+         }}\n",
+        json_escape(VERSION),
+        process::id(),
+        xephyr_pid.map_or_else(|| "null".to_string(), |p| p.to_string()),
+        json_escape(disp),
+        cfg.ram_gb,
+        effective_cores,
+        json_escape(&cfg.resolution),
+        cfg.share_folder,
+        cfg.audio,
+        cfg.net,
+        cfg.seccomp
+    );
+    let _ = fs::write(path, payload);
+}
+
+fn extract_json_raw_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let after_key = &json[pos + needle.len()..];
+    let colon = after_key.find(':')?;
+    let val = after_key[colon + 1..].trim_start();
+    if let Some(rest) = val.strip_prefix('"') {
+        let end = rest.find('"')?;
+        Some(&val[..end + 2])
+    } else {
+        let end = val.find([',', '}', '\n', '\r']).unwrap_or(val.len());
+        Some(val[..end].trim())
+    }
+}
+
+fn extract_json_u32(json: &str, key: &str) -> Option<u32> {
+    extract_json_raw_value(json, key)?.parse::<u32>().ok()
+}
+
+fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
+    match extract_json_raw_value(json, key)? {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn extract_json_string(json: &str, key: &str) -> Option<String> {
+    let raw = extract_json_raw_value(json, key)?;
+    let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
+    Some(inner.to_string())
+}
+
+fn build_status_json_payload(paths: &RuntimePaths, rootfs: &Path, proc_root: &Path) -> String {
+    let rootfs_ok = validate_rootfs(rootfs);
+    let bwrap_raw = fs::read_to_string(&paths.bwrap_json).unwrap_or_default();
+    let state_raw = fs::read_to_string(&paths.state_json).unwrap_or_default();
+
+    let candidate_pid = extract_json_u32(&bwrap_raw, "child-pid").filter(|&p| p > 0);
+    let mut active_child_pid: Option<u32> = None;
+    let mut cgroup_ok = false;
+    let mut no_new_privs: Option<String> = None;
+    let mut seccomp_mode: Option<String> = None;
+    let mut cpus_allowed: Option<String> = None;
+
+    if let Some(pid) = candidate_pid {
+        let pdir = proc_root.join(pid.to_string());
+        if pdir.is_dir() {
+            if let Ok(cg) = fs::read_to_string(pdir.join("cgroup")) {
+                if cg.contains("safebox-app.scope") {
+                    active_child_pid = Some(pid);
+                    cgroup_ok = true;
+                }
+            }
+            if active_child_pid.is_some() {
+                if let Ok(st) = fs::read_to_string(pdir.join("status")) {
+                    for line in st.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            let val = v.trim().to_string();
+                            match k.trim() {
+                                "NoNewPrivs" => no_new_privs = Some(val),
+                                "Seccomp" => seccomp_mode = Some(val),
+                                "Cpus_allowed_list" => cpus_allowed = Some(val),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let running = active_child_pid.is_some();
+    let core_pid = if running {
+        extract_json_u32(&state_raw, "core_pid")
+    } else {
+        None
+    };
+    let xephyr_pid = if running {
+        extract_json_u32(&state_raw, "xephyr_pid")
+    } else {
+        None
+    };
+    let display = if running {
+        extract_json_string(&state_raw, "display")
+    } else {
+        None
+    };
+    let resolution = if running {
+        extract_json_string(&state_raw, "resolution")
+    } else {
+        None
+    };
+    let ram_gb = if running {
+        extract_json_u32(&state_raw, "ram_gb")
+    } else {
+        None
+    };
+    let cpu_cores = if running {
+        extract_json_u32(&state_raw, "cpu_cores")
+    } else {
+        None
+    };
+    let net = if running {
+        extract_json_bool(&state_raw, "net")
+    } else {
+        None
+    };
+    let seccomp_cfg = if running {
+        extract_json_bool(&state_raw, "seccomp")
+    } else {
+        None
+    };
+    let audio = if running {
+        extract_json_bool(&state_raw, "audio")
+    } else {
+        None
+    };
+    let share_folder = if running {
+        extract_json_bool(&state_raw, "share_folder")
+    } else {
+        None
+    };
+
+    let opt_u32 = |v: Option<u32>| v.map_or_else(|| "null".to_string(), |n| n.to_string());
+    let opt_bool = |v: Option<bool>| v.map_or_else(|| "null".to_string(), |b| b.to_string());
+    let opt_str = |v: Option<String>| {
+        v.map_or_else(
+            || "null".to_string(),
+            |s| format!("\"{}\"", json_escape(&s)),
+        )
+    };
+
+    format!(
+        "{{\n\
+         \x20 \"version\": \"{}\",\n\
+         \x20 \"desktop\": \"Cinnamon 2D\",\n\
+         \x20 \"running\": {running},\n\
+         \x20 \"rootfs_ok\": {rootfs_ok},\n\
+         \x20 \"rootfs_path\": \"{}\",\n\
+         \x20 \"runtime_dir\": \"{}\",\n\
+         \x20 \"child_pid\": {},\n\
+         \x20 \"core_pid\": {},\n\
+         \x20 \"xephyr_pid\": {},\n\
+         \x20 \"display\": {},\n\
+         \x20 \"resolution\": {},\n\
+         \x20 \"ram_gb\": {},\n\
+         \x20 \"cpu_cores\": {},\n\
+         \x20 \"net\": {},\n\
+         \x20 \"seccomp\": {},\n\
+         \x20 \"audio\": {},\n\
+         \x20 \"share_folder\": {},\n\
+         \x20 \"cgroup_ok\": {cgroup_ok},\n\
+         \x20 \"no_new_privs\": {},\n\
+         \x20 \"seccomp_mode\": {},\n\
+         \x20 \"cpus_allowed\": {}\n\
+         }}",
+        json_escape(VERSION),
+        json_escape(&rootfs.to_string_lossy()),
+        json_escape(&paths.runtime_dir.to_string_lossy()),
+        opt_u32(active_child_pid),
+        opt_u32(core_pid),
+        opt_u32(xephyr_pid),
+        opt_str(display),
+        opt_str(resolution),
+        opt_u32(ram_gb),
+        opt_u32(cpu_cores),
+        opt_bool(net),
+        opt_bool(seccomp_cfg),
+        opt_bool(audio),
+        opt_bool(share_folder),
+        opt_str(no_new_privs),
+        opt_str(seccomp_mode),
+        opt_str(cpus_allowed),
+    )
+}
+
+fn run_status(json: bool, rootfs: &Path) -> i32 {
+    let paths = RuntimePaths::from_env();
+    let payload = build_status_json_payload(&paths, rootfs, Path::new("/proc"));
+    if json {
+        println!("{payload}");
+    } else if let Some(pid) = extract_json_u32(&payload, "child_pid") {
+        println!("SafeBox Durumu: Çalışıyor (PID: {pid})\nMasaüstü: Cinnamon 2D");
+    } else {
+        println!("SafeBox Durumu: Hazır (Çalışan oturum yok)\nMasaüstü: Cinnamon 2D");
+    }
+    sys::EXIT_OK
+}
+
+fn exec_bwrap_bridge(bwrap_json: &Path, seccomp_bpf: Option<&Path>, cmd: &[String]) -> i32 {
+    let json_file = match OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(bwrap_json)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!(
+                "[HATA] bwrap json dosyası açılamadı ({}): {e}",
+                bwrap_json.display()
+            );
+            return 1;
+        }
+    };
+
+    let high_json = match sys::dup_high_fd(json_file.as_raw_fd()) {
+        Ok(fd) => fd,
+        Err(e) => {
+            eprintln!("[HATA] FD 8 çoğaltılamadı: {e}");
+            return 1;
+        }
+    };
+    drop(json_file);
+
+    let high_seccomp = if let Some(bpf_path) = seccomp_bpf {
+        let bpf_file = match File::open(bpf_path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!(
+                    "[HATA] Seccomp BPF dosyası açılamadı ({}): {e}",
+                    bpf_path.display()
+                );
+                return 1;
+            }
+        };
+        let fd = match sys::dup_high_fd(bpf_file.as_raw_fd()) {
+            Ok(fd) => fd,
+            Err(e) => {
+                eprintln!("[HATA] FD 7 çoğaltılamadı: {e}");
+                return 1;
+            }
+        };
+        drop(bpf_file);
+        Some(fd)
+    } else {
+        None
+    };
+
+    if let Err(e) = sys::place_inheritable_fd(high_json, 8) {
+        eprintln!("[HATA] FD 8 yerleştirilemedi: {e}");
+        return 1;
+    }
+    if let Some(fd) = high_seccomp {
+        if let Err(e) = sys::place_inheritable_fd(fd, 7) {
+            eprintln!("[HATA] FD 7 yerleştirilemedi: {e}");
+            return 1;
+        }
+    }
+
+    let err = Command::new(&cmd[0]).args(&cmd[1..]).exec();
+    eprintln!("[HATA] '{}' çalıştırılamadı: {err}", cmd[0]);
+    1
+}
+
+fn find_free_display() -> Option<String> {
+    for d in 10..=99 {
+        let unix_sock = PathBuf::from(format!("/tmp/.X11-unix/X{d}"));
+        let lock = PathBuf::from(format!("/tmp/.X{d}-lock"));
+        if !unix_sock.exists() && !lock.exists() {
+            return Some(format!(":{d}"));
+        }
+    }
+    None
+}
+
+fn launch_and_wait_xephyr(guard: &mut RuntimeGuard, disp: &str, resolution: &str) -> bool {
+    guard.log_line(&format!("[BİLGİ] Xephyr başlatılıyor: {disp}"));
+
+    let mut cmd = Command::new("Xephyr");
+    cmd.args([
+        disp,
+        "-nolisten",
+        "tcp",
+        "-screen",
+        resolution,
+        "-title",
+        &format!("SafeBox Secure Workspace ({disp})"),
+        "-extension",
+        "MIT-SHM",
+    ]);
+
+    if let Some(log_file) = guard.log.as_ref().and_then(EngineLog::try_clone_file) {
+        if let Ok(err_clone) = log_file.try_clone() {
+            cmd.stdout(Stdio::from(log_file));
+            cmd.stderr(Stdio::from(err_clone));
+        }
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            guard.log_line(&format!("[HATA] Xephyr başlatılamadı: {e}"));
+            return false;
+        }
+    };
+
+    let has_xlsclients = find_in_path("xlsclients").is_some();
+    let num = disp.strip_prefix(':').unwrap_or(disp);
+    let sock_path = PathBuf::from(format!("/tmp/.X11-unix/X{num}"));
+    let mut ready = false;
+
+    for i in 1..=50 {
+        if let Ok(Some(_)) = child.try_wait() {
+            guard.log_line("[HATA] Xephyr süreci başlatılamadı veya erken sonlandı!");
+            guard.xephyr = Some(child);
+            return false;
+        }
+        if sock_path.exists() {
+            if has_xlsclients {
+                let probe = Command::new("xlsclients")
+                    .env_remove("XAUTHORITY")
+                    .env("DISPLAY", disp)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                if matches!(probe, Ok(s) if s.success()) {
+                    ready = true;
+                    guard.log_line(&format!("[BİLGİ] Xephyr hazır (Deneme: {i})"));
+                    break;
+                }
+            } else if i >= 5 {
+                ready = true;
+                guard.log_line(&format!("[BİLGİ] Xephyr soketi hazır (Deneme: {i})"));
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    guard.xephyr = Some(child);
+    if !ready {
+        guard.log_line("[HATA] Xephyr başlatılamadı (Timeout veya Çökme)");
+    }
+    ready
+}
+
+fn validate_share_and_etc(guard: &mut RuntimeGuard, share_dir: &Path) -> Result<(), i32> {
+    let required_entries = [
+        "guest-init",
+        "safebox-guest-blocker",
+        "guest-etc",
+        "guest-apps",
+    ];
+    for entry in required_entries {
+        let p = share_dir.join(entry);
+        if !p.exists() {
+            guard.log_line(&format!(
+                "[HATA] Gerekli dosya/dizin bulunamadı: {}",
+                p.display()
+            ));
+            guard.log_line(
+                "[UYARI] SafeBox düzgün yüklenmemiş olabilir. Lütfen paketi yeniden kurun.",
+            );
+            return Err(sys::EXIT_MISSING_SHARE_FILE);
+        }
+    }
+
+    let guest_etc_files = [
+        "passwd",
+        "group",
+        "shadow",
+        "nsswitch.conf",
+        "hostname",
+        "hosts",
+    ];
+    for file in guest_etc_files {
+        let p = share_dir.join("guest-etc").join(file);
+        if !p.is_file() {
+            guard.log_line(&format!("[HATA] {} bulunamadı!", p.display()));
+            return Err(sys::EXIT_MISSING_GUEST_ETC);
+        }
+    }
+    Ok(())
+}
+
+fn build_bwrap_args(
+    cfg: &SandboxConfig,
+    paths: &RuntimePaths,
+    disp: &str,
+    log: &mut Option<EngineLog>,
+) -> Vec<String> {
+    let mut emit = |msg: &str| {
+        if let Some(l) = log.as_mut() {
+            l.line(msg);
+        }
+    };
+
+    let push_bind = |args: &mut Vec<String>, flag: &str, src: &Path, dst: &str| {
+        args.push(flag.to_string());
+        args.push(src.to_string_lossy().into_owned());
+        args.push(dst.to_string());
+    };
+
+    let mut args: Vec<String> = vec![
+        "--clearenv".into(),
+        "--unshare-user".into(),
+        "--unshare-ipc".into(),
+        "--unshare-pid".into(),
+        "--unshare-uts".into(),
+        "--unshare-cgroup-try".into(),
+        "--uid".into(),
+        "1000".into(),
+        "--gid".into(),
+        "1000".into(),
+        "--hostname".into(),
+        "safebox-sandbox".into(),
+    ];
+
+    push_bind(&mut args, "--ro-bind", &cfg.rootfs, "/");
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &paths.etc_mock_dir.join("machine-id"),
+        "/etc/machine-id",
+    );
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &paths.etc_mock_dir.join("os-release"),
+        "/etc/os-release",
+    );
+
+    for f in [
+        "passwd",
+        "group",
+        "shadow",
+        "nsswitch.conf",
+        "hostname",
+        "hosts",
+    ] {
+        push_bind(
+            &mut args,
+            "--ro-bind",
+            &cfg.share_dir.join("guest-etc").join(f),
+            &format!("/etc/{f}"),
+        );
+    }
+
+    args.extend(["--dev".into(), "/dev".into()]);
+    for dev in [
+        "/dev/null",
+        "/dev/zero",
+        "/dev/full",
+        "/dev/random",
+        "/dev/urandom",
+    ] {
+        args.extend(["--dev-bind".into(), dev.into(), dev.into()]);
+    }
+
+    args.extend(["--proc".into(), "/proc".into()]);
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &paths.proc_mock_dir.join("meminfo"),
+        "/proc/meminfo",
+    );
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &paths.proc_mock_dir.join("cpuinfo"),
+        "/proc/cpuinfo",
+    );
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &paths.proc_mock_dir.join("stat"),
+        "/proc/stat",
+    );
+
+    args.extend(["--tmpfs".into(), "/sys".into()]);
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &paths.sys_mock_dir.join("devices/system/cpu/online"),
+        "/sys/devices/system/cpu/online",
+    );
+
+    args.extend([
+        "--tmpfs".into(),
+        "/tmp".into(),
+        "--tmpfs".into(),
+        "/var".into(),
+        "--dir".into(),
+        "/var/tmp".into(),
+        "--dir".into(),
+        "/var/lib/dbus".into(),
+    ]);
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &paths.etc_mock_dir.join("machine-id"),
+        "/var/lib/dbus/machine-id",
+    );
+
+    args.extend([
+        "--tmpfs".into(),
+        "/run".into(),
+        "--dir".into(),
+        "/run/dbus".into(),
+        "--dir".into(),
+        "/run/user/1000".into(),
+        "--setenv".into(),
+        "XDG_RUNTIME_DIR".into(),
+        "/run/user/1000".into(),
+        "--tmpfs".into(),
+        "/home".into(),
+        "--ro-bind-try".into(),
+        "/usr/share/icons".into(),
+        "/usr/share/icons".into(),
+        "--ro-bind-try".into(),
+        "/usr/share/themes".into(),
+        "/usr/share/themes".into(),
+        "--dir".into(),
+        "/home/safebox".into(),
+        "--dir".into(),
+        "/home/safebox/.local/bin".into(),
+        "--setenv".into(),
+        "HOME".into(),
+        "/home/safebox".into(),
+        "--setenv".into(),
+        "USER".into(),
+        "safebox".into(),
+        "--setenv".into(),
+        "LOGNAME".into(),
+        "safebox".into(),
+        "--setenv".into(),
+        "DISPLAY".into(),
+        disp.to_string(),
+        "--setenv".into(),
+        "PATH".into(),
+        "/home/safebox/.local/bin:/usr/local/bin:/usr/bin:/bin".into(),
+        "--setenv".into(),
+        "SAFEBOX_SHARE".into(),
+        if cfg.share_folder { "1" } else { "0" }.into(),
+    ]);
+
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &cfg.share_dir.join("guest-apps"),
+        "/tmp/guest-apps",
+    );
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &cfg.share_dir.join("safebox-guest-blocker"),
+        "/home/safebox/.local/bin/safebox",
+    );
+    args.extend(["--die-with-parent".into(), "--new-session".into()]);
+
+    if cfg.net {
+        emit("[BİLGİ] Ağ namespace'i paylaşılıyor (Ana makine internet erişimi).");
+        let resolved_dir = Path::new("/run/systemd/resolve");
+        if resolved_dir.is_dir() {
+            push_bind(&mut args, "--ro-bind", resolved_dir, "/run/systemd/resolve");
+        }
+        let resolv_conf = Path::new("/etc/resolv.conf");
+        if resolv_conf.is_file() {
+            push_bind(&mut args, "--ro-bind-try", resolv_conf, "/etc/resolv.conf");
+        }
+    } else {
+        emit("[BİLGİ] Ağ namespace'i tamamen izole ediliyor (İnternet yok).");
+        args.push("--unshare-net".into());
+    }
+
+    if cfg.audio {
+        let host_runtime = env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", sys::current_uid())));
+        let pulse_sock = host_runtime.join("pulse/native");
+        let pipewire_sock = host_runtime.join("pipewire-0");
+        if sys::is_socket_file(&pulse_sock) {
+            emit("[BİLGİ] PulseAudio soketi bulundu");
+            push_bind(
+                &mut args,
+                "--bind",
+                &pulse_sock,
+                "/run/user/1000/pulse/native",
+            );
+            args.extend([
+                "--setenv".into(),
+                "PULSE_SERVER".into(),
+                "unix:/run/user/1000/pulse/native".into(),
+            ]);
+        } else if sys::is_socket_file(&pipewire_sock) {
+            emit("[BİLGİ] PipeWire soketi bulundu");
+            push_bind(
+                &mut args,
+                "--bind",
+                &pipewire_sock,
+                "/run/user/1000/pipewire-0",
+            );
+            args.extend([
+                "--setenv".into(),
+                "PIPEWIRE_REMOTE".into(),
+                "/run/user/1000/pipewire-0".into(),
+            ]);
+        } else {
+            emit("[UYARI] Aktif bir ses soketi bulunamadı!");
+        }
+    }
+
+    if cfg.share_folder {
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let share_host = home.join("SafeBox-Paylasim");
+        let _ = fs::create_dir_all(&share_host);
+        push_bind(&mut args, "--bind", &share_host, "/home/safebox/Paylasim");
+        emit(&format!(
+            "[BİLGİ] Paylaşım klasörü bağlandı: {} -> /home/safebox/Paylasim",
+            share_host.display()
+        ));
+    } else {
+        emit("[BİLGİ] Paylaşım klasörü kapalı.");
+    }
+
+    let disp_num = disp.strip_prefix(':').unwrap_or(disp);
+    let x11_sock = format!("/tmp/.X11-unix/X{disp_num}");
+    args.extend(["--bind".into(), x11_sock.clone(), x11_sock]);
+    args.extend(["--info-fd".into(), "8".into()]);
+
+    if cfg.seccomp {
+        args.extend(["--seccomp".into(), "7".into()]);
+    }
+
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &cfg.share_dir.join("guest-init"),
+        "/home/safebox/.local/bin/guest-init",
+    );
+    args.push("/home/safebox/.local/bin/guest-init".into());
+    args
+}
+
+fn run_engine(cfg: SandboxConfig) -> i32 {
+    let paths = RuntimePaths::from_env();
+    if let Err(e) = ensure_runtime_dirs(&paths) {
+        eprintln!("[HATA] Çalışma dizinleri oluşturulamadı: {e}");
+        return 1;
+    }
+
+    if !validate_rootfs(&cfg.rootfs) {
+        if let Some(mut log) = EngineLog::open_append(&paths.engine_log) {
+            log.line(&format!(
+                "[HATA] RootFS eksik, bozuk veya temel bileşenler eksik: {}",
+                cfg.rootfs.display()
+            ));
+        }
+        return sys::EXIT_MISSING_ROOTFS;
+    }
+
+    let lock_file = match OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&paths.lock_file)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            if let Some(mut log) = EngineLog::open_append(&paths.engine_log) {
+                log.line(&format!("[HATA] Kilit dosyası açılamadı: {e}"));
+            }
+            return 1;
+        }
+    };
+
+    match sys::try_flock_exclusive(&lock_file) {
+        Ok(true) => {}
+        Ok(false) => {
+            if let Some(mut log) = EngineLog::open_append(&paths.engine_log) {
+                log.line("[HATA] SafeBox zaten çalışıyor. Aynı anda birden fazla oturum açılamaz.");
+            }
+            return sys::EXIT_ALREADY_RUNNING;
+        }
+        Err(e) => {
+            if let Some(mut log) = EngineLog::open_append(&paths.engine_log) {
+                log.line(&format!("[HATA] Kilit alınamadı: {e}"));
+            }
+            return 1;
+        }
+    }
+
+    stop_user_scope();
+    let _ = fs::remove_file(&paths.bwrap_json);
+    let _ = fs::remove_file(&paths.state_json);
+    let _ = fs::remove_file(&paths.seccomp_bpf);
+    let _ = fs::remove_file(&paths.xephyr_closed_flag);
+
+    let mut guard = RuntimeGuard::new(paths.clone());
+    guard.session_started = true;
+    let _ = fs::write(&paths.pid_file, format!("{}\n", process::id()));
+
+    guard.log = EngineLog::open_truncate(&paths.engine_log);
+    let ts = sys::formatted_timestamp();
+    guard.log_line(&format!(
+        "=== [{ts}] SafeBox Engine v{VERSION} Başlatılıyor ==="
+    ));
+
+    if let Err(e) = sys::install_signal_handlers() {
+        guard.log_line(&format!("[UYARI] Sinyal işleyici kurulamadı: {e}"));
+    }
+
+    for req_bin in ["Xephyr", "bwrap"] {
+        if find_in_path(req_bin).is_none() {
+            guard.log_line(&format!(
+                "[HATA] Gerekli sistem aracı bulunamadı: {req_bin}"
+            ));
+            return sys::EXIT_MISSING_TOOL_OR_XEPHYR;
+        }
+    }
+
+    let host_cores = sys::online_cpu_count().max(1);
+    let effective_cores = usize::try_from(cfg.cpu_cores)
+        .unwrap_or(host_cores)
+        .min(host_cores)
+        .max(1);
+
+    if let Err(e) = mock::write_mock_environment(&paths, cfg.ram_gb, effective_cores) {
+        guard.log_line(&format!("[HATA] Mock ortam dosyaları yazılamadı: {e}"));
+        return 1;
+    }
+
+    let Some(disp) = find_free_display() else {
+        guard.log_line("[HATA] Boş X11 ekranı bulunamadı!");
+        return sys::EXIT_NO_DISPLAY;
+    };
+    guard.target_disp = Some(disp.clone());
+
+    if !launch_and_wait_xephyr(&mut guard, &disp, &cfg.resolution) {
+        return sys::EXIT_MISSING_TOOL_OR_XEPHYR;
+    }
+
+    if let Err(code) = validate_share_and_etc(&mut guard, &cfg.share_dir) {
+        return code;
+    }
+
+    if cfg.seccomp {
+        match seccomp::write_current_arch_bpf(&paths.seccomp_bpf) {
+            Ok(()) => guard.log_line("[BİLGİ] Seccomp BPF filtresi etkinleştirildi."),
+            Err(e) => {
+                guard.log_line(&format!("[HATA] Seccomp BPF filtresi oluşturulamadı: {e}"));
+                return sys::EXIT_SECCOMP_FAILED;
+            }
+        }
+    } else {
+        guard.log_line("[UYARI] Seccomp BPF filtresi kullanıcı tercihiyle devre dışı bırakıldı.");
+    }
+
+    let bwrap_args = build_bwrap_args(&cfg, &paths, &disp, &mut guard.log);
+
+    if find_in_path("systemd-run").is_none() {
+        guard.log_line("[HATA] Güvenlik politikası (Cgroup/systemd-run) uygulanamadığı için başlatma iptal edildi.");
+        return sys::EXIT_CGROUP_POLICY_FAILED;
+    }
+
+    let self_exe = match env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            guard.log_line(&format!("[HATA] Yürütülebilir dosya yolu alınamadı: {e}"));
+            return 1;
+        }
+    };
+
+    let cpu_affinity = format!("0-{}", effective_cores.saturating_sub(1));
+    let cpu_quota_val = effective_cores * 100;
+
+    guard.log_line("[BİLGİ] Sandbox başlatılıyor...");
+    guard.log_line("[BİLGİ] Çalıştırma zinciri başlatılıyor...");
+    guard.log_line("[BİLGİ] systemd-run ile deneniyor...");
+    write_state_json(
+        &paths.state_json,
+        &cfg,
+        effective_cores,
+        &disp,
+        guard.xephyr.as_ref().map(Child::id),
+    );
+
+    let mut cmd = Command::new("taskset");
+    cmd.args([
+        "-c",
+        &cpu_affinity,
+        "systemd-run",
+        "--user",
+        "--scope",
+        "--unit=safebox-app.scope",
+        "-p",
+        &format!("MemoryMax={}G", cfg.ram_gb),
+        "-p",
+        &format!("CPUQuota={cpu_quota_val}%"),
+    ]);
+    cmd.arg(&self_exe);
+    cmd.arg("--exec-bwrap");
+    cmd.arg(&paths.bwrap_json);
+    if cfg.seccomp {
+        cmd.arg("--seccomp-bpf");
+        cmd.arg(&paths.seccomp_bpf);
+    }
+    cmd.arg("--");
+    cmd.arg("bwrap");
+    cmd.args(&bwrap_args);
+
+    if let Some(log_file) = guard.log.as_ref().and_then(EngineLog::try_clone_file) {
+        if let Ok(err_clone) = log_file.try_clone() {
+            cmd.stdout(Stdio::from(log_file));
+            cmd.stderr(Stdio::from(err_clone));
+        }
+    }
+
+    let mut systemd_child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            guard.log_line(&format!("[HATA] systemd-run başlatılamadı: {e}"));
+            guard.log_line("[HATA] Güvenlik politikası (Cgroup/systemd-run) uygulanamadığı için başlatma iptal edildi.");
+            return sys::EXIT_CGROUP_POLICY_FAILED;
+        }
+    };
+
+    let exit_code = monitor_sandbox(&mut guard, &mut systemd_child);
+    drop(lock_file);
+    exit_code
+}
+
+fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
+    loop {
+        if let Some(sig) = sys::take_received_signal() {
+            stop_user_scope();
+            let pid = systemd_child.id();
+            sys::send_sigterm(pid);
+            let _ = wait_child_briefly(systemd_child, Duration::from_secs(2));
+            if guard.paths.xephyr_closed_flag.exists() {
+                return sys::EXIT_OK;
+            }
+            return sys::signal_exit_code(sig);
+        }
+
+        if let Some(ref mut xephyr) = guard.xephyr {
+            if matches!(xephyr.try_wait(), Ok(Some(_))) {
+                guard.xephyr = None;
+                guard.log_line("[BİLGİ] Xephyr kapandı. Sandbox durduruluyor...");
+                let _ = fs::write(&guard.paths.xephyr_closed_flag, b"1\n");
+                stop_user_scope();
+                if !wait_child_briefly(systemd_child, Duration::from_secs(3)) {
+                    let pid = systemd_child.id();
+                    sys::send_sigterm(pid);
+                    if !wait_child_briefly(systemd_child, Duration::from_secs(1)) {
+                        sys::send_sigkill(pid);
+                        let _ = systemd_child.wait();
+                    }
+                }
+                return sys::EXIT_OK;
+            }
+        }
+
+        match systemd_child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return sys::EXIT_OK;
+                }
+                let xephyr_dead = guard
+                    .xephyr
+                    .as_mut()
+                    .is_some_and(|x| matches!(x.try_wait(), Ok(Some(_))));
+                if guard.paths.xephyr_closed_flag.exists() || xephyr_dead {
+                    guard.log_line(
+                        "[BİLGİ] Xephyr penceresi kapatıldığı için oturum sonlandırıldı.",
+                    );
+                    return sys::EXIT_OK;
+                }
+                let rc = status.code().unwrap_or(1);
+                guard.log_line(&format!(
+                    "[HATA] systemd-run başarısız oldu (Hata Kodu: {rc})"
+                ));
+                guard.log_line("[HATA] Güvenlik politikası (Cgroup/systemd-run) uygulanamadığı için başlatma iptal edildi.");
+                return sys::EXIT_CGROUP_POLICY_FAILED;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                guard.log_line(&format!("[HATA] Sandbox süreç durumu izlenemedi: {e}"));
+                return sys::EXIT_CGROUP_POLICY_FAILED;
+            }
+        }
+
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_child_briefly(child: &mut Child, max_wait: Duration) -> bool {
+    let deadline = Instant::now() + max_wait;
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    false
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let exit_code = match parse_args(&args) {
+        Ok(CliAction::Help) => {
+            print_help();
+            sys::EXIT_OK
+        }
+        Ok(CliAction::Version) => {
+            println!("safebox-core {VERSION}");
+            sys::EXIT_OK
+        }
+        Ok(CliAction::Status { json, rootfs }) => run_status(json, &rootfs),
+        Ok(CliAction::ExecBwrap {
+            bwrap_json,
+            seccomp_bpf,
+            cmd,
+        }) => exec_bwrap_bridge(&bwrap_json, seccomp_bpf.as_deref(), &cmd),
+        Ok(CliAction::Run(cfg)) => run_engine(cfg),
+        Err(err_msg) => {
+            let paths = RuntimePaths::from_env();
+            let _ = ensure_runtime_dirs(&paths);
+            if let Some(mut log) = EngineLog::open_append(&paths.engine_log) {
+                log.line(&err_msg);
+            }
+            eprintln!("{err_msg}");
+            sys::EXIT_INVALID_ARGS
+        }
+    };
+    process::exit(exit_code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bwrap_args_include_hardening_and_seccomp() {
+        let tmp = std::env::temp_dir().join(format!("safebox_unit_args_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let share_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../usr/share/safebox")
+            .canonicalize()
+            .unwrap();
+        let paths = RuntimePaths {
+            log_dir: tmp.clone(),
+            proc_mock_dir: tmp.join("mock_proc"),
+            sys_mock_dir: tmp.join("mock_sys"),
+            etc_mock_dir: tmp.join("mock_etc"),
+            engine_log: tmp.join("engine.log"),
+            runtime_dir: tmp.join("run"),
+            lock_file: tmp.join("run/safebox.lock"),
+            pid_file: tmp.join("run/safebox-core.pid"),
+            bwrap_json: tmp.join("run/safebox-bwrap.json"),
+            state_json: tmp.join("run/safebox-state.json"),
+            seccomp_bpf: tmp.join("run/safebox-seccomp.bpf"),
+            xephyr_closed_flag: tmp.join("run/xephyr-closed"),
+        };
+        let cfg = SandboxConfig {
+            ram_gb: 2,
+            cpu_cores: 2,
+            resolution: "1280x720".into(),
+            share_folder: false,
+            audio: false,
+            net: false,
+            seccomp: true,
+            rootfs: tmp.join("rootfs"),
+            share_dir,
+        };
+        let mut log = None;
+        let args = build_bwrap_args(&cfg, &paths, ":10", &mut log);
+        assert!(args.contains(&"--unshare-cgroup-try".to_string()));
+        assert!(args.contains(&"--unshare-net".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--seccomp", "7"]));
+        assert!(args.windows(2).any(|w| w == ["--info-fd", "8"]));
+        assert!(args
+            .iter()
+            .any(|a| a == "/home/safebox/.local/bin/guest-init"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validate_rootfs_requires_marker_bash_and_cinnamon() {
+        let tmp = std::env::temp_dir().join(format!("safebox_unit_rootfs_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("bin")).unwrap();
+        fs::create_dir_all(tmp.join("usr/bin")).unwrap();
+
+        assert!(!validate_rootfs(&tmp));
+        fs::write(tmp.join(".safebox-rootfs-complete"), b"").unwrap();
+        assert!(!validate_rootfs(&tmp));
+
+        for p in [tmp.join("bin/bash"), tmp.join("usr/bin/cinnamon")] {
+            fs::write(&p, b"#!/bin/sh\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(validate_rootfs(&tmp));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn status_json_reports_idle_and_active_state() {
+        let tmp = std::env::temp_dir().join(format!("safebox_unit_status_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("run")).unwrap();
+        let proc_root = tmp.join("proc");
+        fs::create_dir_all(proc_root.join("4242")).unwrap();
+        let paths = RuntimePaths {
+            log_dir: tmp.clone(),
+            proc_mock_dir: tmp.join("mock_proc"),
+            sys_mock_dir: tmp.join("mock_sys"),
+            etc_mock_dir: tmp.join("mock_etc"),
+            engine_log: tmp.join("engine.log"),
+            runtime_dir: tmp.join("run"),
+            lock_file: tmp.join("run/safebox.lock"),
+            pid_file: tmp.join("run/safebox-core.pid"),
+            bwrap_json: tmp.join("run/safebox-bwrap.json"),
+            state_json: tmp.join("run/safebox-state.json"),
+            seccomp_bpf: tmp.join("run/safebox-seccomp.bpf"),
+            xephyr_closed_flag: tmp.join("run/xephyr-closed"),
+        };
+
+        let rootfs = tmp.join("rootfs");
+        let idle = build_status_json_payload(&paths, &rootfs, &proc_root);
+        assert_eq!(extract_json_bool(&idle, "running"), Some(false));
+        assert_eq!(extract_json_bool(&idle, "rootfs_ok"), Some(false));
+
+        fs::write(&paths.bwrap_json, r#"{"child-pid": 4242}"#).unwrap();
+        fs::write(
+            &paths.state_json,
+            r#"{"core_pid": 4000, "xephyr_pid": 4001, "display": ":10", "ram_gb": 4, "cpu_cores": 2, "resolution": "1366x768", "share_folder": true, "audio": false, "net": true, "seccomp": true}"#,
+        )
+        .unwrap();
+        fs::write(
+            proc_root.join("4242/cgroup"),
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/safebox-app.scope\n",
+        )
+        .unwrap();
+        fs::write(
+            proc_root.join("4242/status"),
+            "NoNewPrivs:\t1\nSeccomp:\t2\nCpus_allowed_list:\t0-1\n",
+        )
+        .unwrap();
+
+        let active = build_status_json_payload(&paths, &rootfs, &proc_root);
+        assert_eq!(extract_json_bool(&active, "running"), Some(true));
+        assert_eq!(extract_json_u32(&active, "child_pid"), Some(4242));
+        assert_eq!(extract_json_bool(&active, "cgroup_ok"), Some(true));
+        assert_eq!(
+            extract_json_string(&active, "no_new_privs"),
+            Some("1".into())
+        );
+        assert_eq!(
+            extract_json_string(&active, "seccomp_mode"),
+            Some("2".into())
+        );
+        assert_eq!(extract_json_string(&active, "display"), Some(":10".into()));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

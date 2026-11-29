@@ -15,10 +15,17 @@ import shutil
 import subprocess
 import threading
 import time
+import warnings
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, GLib
+with warnings.catch_warnings():
+    warnings.filterwarnings(
+        "ignore",
+        message=r".*unix_signal_add_full.*",
+        category=gi.PyGIDeprecationWarning,
+    )
+    from gi.repository import Gtk, GLib
 
 VERSION = "1.7.30"
 
@@ -32,14 +39,18 @@ def get_runtime_dir():
 
 
 def resolve_bin(binary_name):
-    """Resolve an executable across Snap, local repository checkout, or system /usr/bin."""
+    """Resolve an executable across Snap, local repository checkout (usr/bin or target/), or /usr/bin."""
     snap_dir = os.environ.get("SNAP")
     candidates = []
     if snap_dir:
         candidates.append(os.path.join(snap_dir, "usr", "bin", binary_name))
+        candidates.append(os.path.join(snap_dir, "bin", binary_name))
 
     usr_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    repo_root = os.path.dirname(usr_root)
     candidates.append(os.path.join(usr_root, "bin", binary_name))
+    candidates.append(os.path.join(repo_root, "target", "release", binary_name))
+    candidates.append(os.path.join(repo_root, "target", "debug", binary_name))
     candidates.append(os.path.join("/usr/bin", binary_name))
 
     for path in candidates:
@@ -245,9 +256,33 @@ class SafeBoxGUI(Gtk.Window):
         mark = buf.create_mark(None, buf.get_end_iter(), False)
         self.console_view.scroll_to_mark(mark, 0.05, True, 0.0, 1.0)
 
-    def _find_running_sandbox_pid(self, retries=1):
+    def query_core_status(self):
+        """Query structured runtime and RootFS status from safebox-core status --json."""
+        core_bin = resolve_bin("safebox-core")
+        if os.path.isfile(core_bin) and os.access(core_bin, os.X_OK):
+            try:
+                res = subprocess.run(
+                    [core_bin, "status", "--json"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    data = json.loads(res.stdout)
+                    if isinstance(data, dict):
+                        return data
+            except Exception:
+                pass
+        return None
+
+    def _find_running_sandbox_pid(self, retries=1, status_out=None):
         bwrap_json = os.path.join(get_runtime_dir(), "safebox-bwrap.json")
         for attempt in range(retries):
+            status_data = self.query_core_status()
+            if status_data and status_data.get("running") and status_data.get("child_pid"):
+                if isinstance(status_out, dict):
+                    status_out.update(status_data)
+                return str(status_data["child_pid"])
             try:
                 with open(bwrap_json, "r", encoding="utf-8") as jf:
                     bwrap_info = json.load(jf)
@@ -292,13 +327,24 @@ class SafeBoxGUI(Gtk.Window):
             if self.dev_mode:
                 self.append_log("Geliştirici komutları aktif. (test, test ultra ve sistem komutları: uname, vb.)")
         elif cmd == "status":
-            pid = self._find_running_sandbox_pid(retries=1)
+            status_data = {}
+            pid = self._find_running_sandbox_pid(retries=1, status_out=status_data)
             if pid:
-                self.append_log(f"SafeBox Durumu: Çalışıyor (PID: {pid})\nMasaüstü: Cinnamon 2D")
+                extra = ""
+                if status_data.get("running"):
+                    disp = status_data.get("display") or "?"
+                    ram = status_data.get("ram_gb") or "?"
+                    cpu = status_data.get("cpu_cores") or "?"
+                    seccomp_st = "Etkin" if status_data.get("seccomp") else "Kapalı"
+                    net_st = "Paylaşımlı" if status_data.get("net") else "İzole"
+                    extra = f"\nEkran: {disp} | RAM: {ram}GB | CPU: {cpu} | Ağ: {net_st} | Seccomp: {seccomp_st}"
+                self.append_log(f"SafeBox Durumu: Çalışıyor (PID: {pid})\nMasaüstü: Cinnamon 2D{extra}")
             else:
                 self.append_log("SafeBox Durumu: Hazır (Çalışan oturum yok)\nMasaüstü: Cinnamon 2D")
         elif cmd == "sysinfo":
-            self.append_log(f"SafeBox Sürüm: {VERSION}\nMasaüstü: Cinnamon 2D")
+            status_data = self.query_core_status()
+            rootfs_state = "Hazır" if (status_data and status_data.get("rootfs_ok")) else "Bilinmiyor/Eksik"
+            self.append_log(f"SafeBox Sürüm: {VERSION}\nÇekirdek: Rust (safebox-core)\nMasaüstü: Cinnamon 2D\nRootFS: {rootfs_state}")
         elif cmd == "purge":
             if self._find_running_sandbox_pid(retries=1):
                 self.append_log("[UYARI] SafeBox aktifken önbellek temizlenemez. Önce oturumu kapatın.")
@@ -394,10 +440,26 @@ class SafeBoxGUI(Gtk.Window):
             tests_total += 1
             try:
                 current_user = getpass.getuser()
-                sandbox_pid = self._find_running_sandbox_pid(retries=10)
+                status_data = {}
+                sandbox_pid = self._find_running_sandbox_pid(retries=10, status_out=status_data)
 
                 if sandbox_pid:
-                    log(f"✓ Arka Plan Süreci: Aktif (PID: {sandbox_pid})")
+                    if status_data.get("running"):
+                        if isinstance(status_data.get("ram_gb"), int):
+                            expected_ram_gb = status_data["ram_gb"]
+                        if isinstance(status_data.get("cpu_cores"), int):
+                            expected_cpu_cores = status_data["cpu_cores"]
+                        if isinstance(status_data.get("net"), bool):
+                            net_shared = status_data["net"]
+                        if isinstance(status_data.get("seccomp"), bool):
+                            seccomp_enabled = status_data["seccomp"]
+                        log(
+                            f"✓ Arka Plan Süreci: Aktif (PID: {sandbox_pid}, "
+                            f"Ekran: {status_data.get('display') or '?'}, "
+                            f"RAM: {expected_ram_gb}GB, CPU: {expected_cpu_cores})"
+                        )
+                    else:
+                        log(f"✓ Arka Plan Süreci: Aktif (PID: {sandbox_pid})")
                     tests_passed += 1
 
                     # Test 3: Cgroup Limiti

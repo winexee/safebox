@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "crates/safebox-core",
+    "crates/safebox-setup",
+]
+resolver = "2"

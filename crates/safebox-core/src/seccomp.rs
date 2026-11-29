@@ -1,0 +1,363 @@
+//! Pure-Rust classic BPF (cBPF) seccomp program generator for Bubblewrap (--seccomp FD).
+//! Produces `struct sock_filter[]` bytecode offline without C headers or FFI dependencies.
+
+use std::fs;
+use std::path::Path;
+
+const SCMP_ACT_ALLOW: u32 = 0x7FFF_0000;
+const SCMP_ACT_KILL: u32 = 0x0000_0000;
+const SCMP_ACT_ERRNO_EPERM: u32 = 0x0005_0001; // EPERM = 1
+
+const BPF_LD_W_ABS: u16 = 0x20;
+const BPF_JMP_JEQ_K: u16 = 0x15;
+const BPF_JMP_JGE_K: u16 = 0x35;
+const BPF_RET_K: u16 = 0x06;
+
+const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+const SYSCALL_SKIP_NR: u32 = 0xFFFF_FFFF;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetArch {
+    X86_64,
+    Aarch64,
+}
+
+impl TargetArch {
+    pub fn current() -> Result<Self, String> {
+        match std::env::consts::ARCH {
+            "x86_64" => Ok(Self::X86_64),
+            "aarch64" => Ok(Self::Aarch64),
+            other => Err(format!("Unsupported architecture for Seccomp BPF: {other}")),
+        }
+    }
+
+    fn audit_arch(self) -> u32 {
+        match self {
+            Self::X86_64 => AUDIT_ARCH_X86_64,
+            Self::Aarch64 => AUDIT_ARCH_AARCH64,
+        }
+    }
+
+    fn denied_syscalls(self) -> &'static [u32] {
+        match self {
+            Self::X86_64 => &X86_64_DENIED_NRS,
+            Self::Aarch64 => &AARCH64_DENIED_NRS,
+        }
+    }
+}
+
+// Sorted unique syscall numbers matching the hardened denylist:
+// Nested namespaces/mounts: unshare, setns, mount, umount2, pivot_root, chroot,
+//   move_mount, open_tree, fsopen, fsconfig, fsmount, fspick, mount_setattr
+// Kernel/module/hw/reboot: kexec_load, kexec_file_load, init_module, finit_module,
+//   delete_module, reboot, swapon, swapoff, acct, quotactl, quotactl_fd, syslog,
+//   vhangup, ioperm, iopl, modify_ldt
+// High-risk attack surface: bpf, userfaultfd, io_uring_setup/enter/register,
+//   perf_event_open, lookup_dcookie, open_by_handle_at, name_to_handle_at,
+//   add_key, request_key, keyctl, ptrace, process_vm_readv, process_vm_writev
+const X86_64_DENIED_NRS: [u32; 44] = [
+    101, // ptrace
+    103, // syslog
+    153, // vhangup
+    154, // modify_ldt
+    155, // pivot_root
+    161, // chroot
+    163, // acct
+    165, // mount
+    166, // umount2
+    167, // swapon
+    168, // swapoff
+    169, // reboot
+    172, // iopl
+    173, // ioperm
+    175, // init_module
+    176, // delete_module
+    179, // quotactl
+    212, // lookup_dcookie
+    246, // kexec_load
+    248, // add_key
+    249, // request_key
+    250, // keyctl
+    272, // unshare
+    298, // perf_event_open
+    303, // name_to_handle_at
+    304, // open_by_handle_at
+    308, // setns
+    310, // process_vm_readv
+    311, // process_vm_writev
+    313, // finit_module
+    320, // kexec_file_load
+    321, // bpf
+    323, // userfaultfd
+    425, // io_uring_setup
+    426, // io_uring_enter
+    427, // io_uring_register
+    428, // open_tree
+    429, // move_mount
+    430, // fsopen
+    431, // fsconfig
+    432, // fsmount
+    433, // fspick
+    442, // mount_setattr
+    443, // quotactl_fd
+];
+
+const AARCH64_DENIED_NRS: [u32; 41] = [
+    18,  // lookup_dcookie
+    39,  // umount2
+    40,  // mount
+    41,  // pivot_root
+    51,  // chroot
+    58,  // vhangup
+    60,  // quotactl
+    89,  // acct
+    97,  // unshare
+    104, // kexec_load
+    105, // init_module
+    106, // delete_module
+    116, // syslog
+    117, // ptrace
+    142, // reboot
+    217, // add_key
+    218, // request_key
+    219, // keyctl
+    224, // swapon
+    225, // swapoff
+    241, // perf_event_open
+    264, // name_to_handle_at
+    265, // open_by_handle_at
+    268, // setns
+    270, // process_vm_readv
+    271, // process_vm_writev
+    273, // finit_module
+    280, // bpf
+    282, // userfaultfd
+    294, // kexec_file_load
+    425, // io_uring_setup
+    426, // io_uring_enter
+    427, // io_uring_register
+    428, // open_tree
+    429, // move_mount
+    430, // fsopen
+    431, // fsconfig
+    432, // fsmount
+    433, // fspick
+    442, // mount_setattr
+    443, // quotactl_fd
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SockFilter {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+
+impl SockFilter {
+    const fn new(code: u16, jt: u8, jf: u8, k: u32) -> Self {
+        Self { code, jt, jf, k }
+    }
+
+    fn to_le_bytes(self) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out[0..2].copy_from_slice(&self.code.to_le_bytes());
+        out[2] = self.jt;
+        out[3] = self.jf;
+        out[4..8].copy_from_slice(&self.k.to_le_bytes());
+        out
+    }
+}
+
+pub fn build_bpf_for_arch(arch: TargetArch) -> Result<Vec<u8>, String> {
+    let denied = arch.denied_syscalls();
+    if denied.len() > 245 {
+        return Err("Too many syscalls for single-byte BPF jump offsets".into());
+    }
+
+    let mut insns = vec![
+        SockFilter::new(BPF_LD_W_ABS, 0, 0, 4), // A = seccomp_data.arch
+        SockFilter::new(BPF_JMP_JEQ_K, 1, 0, arch.audit_arch()),
+        SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_KILL),
+        SockFilter::new(BPF_LD_W_ABS, 0, 0, 0), // A = seccomp_data.nr
+    ];
+
+    let mut checks: Vec<(u16, u32)> = Vec::with_capacity(denied.len() + 2);
+    if arch == TargetArch::X86_64 {
+        // Allow tracer/debugger syscall-skip sentinel (-1) while blocking x32 ABI (>= 0x40000000).
+        let skip_to_allow = u8::try_from(denied.len() + 1)
+            .map_err(|_| "Jump offset overflow in Seccomp BPF".to_string())?;
+        insns.push(SockFilter::new(
+            BPF_JMP_JEQ_K,
+            skip_to_allow,
+            0,
+            SYSCALL_SKIP_NR,
+        ));
+        checks.push((BPF_JMP_JGE_K, X32_SYSCALL_BIT));
+    }
+
+    for &nr in denied {
+        checks.push((BPF_JMP_JEQ_K, nr));
+    }
+
+    let total_checks = checks.len();
+    for (idx, (op, val)) in checks.into_iter().enumerate() {
+        let remaining_checks = total_checks - idx - 1;
+        let jt_to_deny = u8::try_from(remaining_checks + 1)
+            .map_err(|_| "Jump offset overflow in Seccomp BPF".to_string())?;
+        insns.push(SockFilter::new(op, jt_to_deny, 0, val));
+    }
+
+    insns.push(SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ALLOW));
+    insns.push(SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ERRNO_EPERM));
+
+    let mut bytes = Vec::with_capacity(insns.len() * 8);
+    for insn in insns {
+        bytes.extend_from_slice(&insn.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+pub fn write_current_arch_bpf(output_path: &Path) -> Result<(), String> {
+    let arch = TargetArch::current()?;
+    let bytes = build_bpf_for_arch(arch)?;
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Seccomp dizini oluşturulamadı: {e}"))?;
+    }
+    fs::write(output_path, &bytes)
+        .map_err(|e| format!("Seccomp BPF yazılamadı ({}): {e}", output_path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn decode_insns(bytes: &[u8]) -> Vec<SockFilter> {
+        assert_eq!(bytes.len() % 8, 0);
+        (0..bytes.len())
+            .step_by(8)
+            .map(|i| {
+                let c = &bytes[i..i + 8];
+                SockFilter {
+                    code: u16::from_le_bytes([c[0], c[1]]),
+                    jt: c[2],
+                    jf: c[3],
+                    k: u32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn builds_valid_bpf_for_both_arches() {
+        for arch in [TargetArch::X86_64, TargetArch::Aarch64] {
+            let bytes = build_bpf_for_arch(arch).expect("valid bpf");
+            let insns = decode_insns(&bytes);
+            assert!(insns.len() > 40);
+            assert_eq!(insns[2].k, SCMP_ACT_KILL);
+            assert_eq!(insns[insns.len() - 2].k, SCMP_ACT_ALLOW);
+            assert_eq!(insns[insns.len() - 1].k, SCMP_ACT_ERRNO_EPERM);
+
+            for (pc, insn) in insns.iter().enumerate() {
+                if insn.code == BPF_JMP_JEQ_K || insn.code == BPF_JMP_JGE_K {
+                    let t = pc + 1 + usize::from(insn.jt);
+                    assert!(t < insns.len(), "pc={pc} jump out of bounds ({t})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_duplicate_syscalls_in_tables() {
+        for table in [&X86_64_DENIED_NRS[..], &AARCH64_DENIED_NRS[..]] {
+            for win in table.windows(2) {
+                assert!(win[0] < win[1], "unsorted or duplicate syscall: {win:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn bwrap_enforces_rust_seccomp_bpf() {
+        use std::os::unix::process::CommandExt;
+
+        let Ok(probe) = Command::new("bwrap")
+            .args([
+                "--unshare-user",
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "/bin/true",
+            ])
+            .output()
+        else {
+            return;
+        };
+        if !probe.status.success() {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("safebox_rust_seccomp_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let bpf_path = dir.join("filter.bpf");
+        write_current_arch_bpf(&bpf_path).unwrap();
+
+        let bpf_file = fs::File::open(&bpf_path).unwrap();
+        let bpf_raw_fd = std::os::unix::io::AsRawFd::as_raw_fd(&bpf_file);
+
+        let guest_py = concat!(
+            "import ctypes, errno, platform\n",
+            "st = dict(line.split(':', 1) for line in open('/proc/self/status') if ':' in line)\n",
+            "assert st['NoNewPrivs'].strip() == '1'\n",
+            "assert st['Seccomp'].strip() == '2'\n",
+            "libc = ctypes.CDLL(None, use_errno=True)\n",
+            "nrs = {'x86_64': [272, 321, 323, 246, 250, 425, 101], 'aarch64': [97, 280, 282, 104, 219, 425, 117]}[platform.machine().lower()]\n",
+            "for nr in nrs:\n",
+            "    ctypes.set_errno(0)\n",
+            "    r = libc.syscall(nr, 0, 0, 0, 0, 0, 0)\n",
+            "    assert r == -1 and ctypes.get_errno() == errno.EPERM, (nr, r, ctypes.get_errno())\n",
+            "print('RUST_SECCOMP_OK')\n"
+        );
+
+        let mut cmd = Command::new("bwrap");
+        cmd.args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-uts",
+            "--unshare-ipc",
+            "--unshare-net",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--seccomp",
+            "7",
+            "python3",
+            "-c",
+            guest_py,
+        ]);
+        unsafe {
+            cmd.pre_exec(move || crate::sys::place_inheritable_fd(bpf_raw_fd, 7));
+        }
+
+        let out = cmd.output().unwrap();
+        drop(bpf_file);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "bwrap failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("RUST_SECCOMP_OK"));
+    }
+}

@@ -4,6 +4,9 @@
 *.changes
 *.buildinfo
 
+# Rust
+/target/
+
 # Nano editor backups
 *.save
 *.save.*

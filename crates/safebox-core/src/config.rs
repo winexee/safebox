@@ -1,0 +1,432 @@
+//! CLI parsing, validation, and path resolution for safebox-core.
+
+use std::env;
+use std::path::{Path, PathBuf};
+
+use crate::sys;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DEFAULT_ROOTFS: &str = "/var/lib/safebox/rootfs";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxConfig {
+    pub ram_gb: u32,
+    pub cpu_cores: u32,
+    pub resolution: String,
+    pub share_folder: bool,
+    pub audio: bool,
+    pub net: bool,
+    pub seccomp: bool,
+    pub rootfs: PathBuf,
+    pub share_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliAction {
+    Run(SandboxConfig),
+    Status {
+        json: bool,
+        rootfs: PathBuf,
+    },
+    Help,
+    Version,
+    ExecBwrap {
+        bwrap_json: PathBuf,
+        seccomp_bpf: Option<PathBuf>,
+        cmd: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimePaths {
+    pub log_dir: PathBuf,
+    pub proc_mock_dir: PathBuf,
+    pub sys_mock_dir: PathBuf,
+    pub etc_mock_dir: PathBuf,
+    pub engine_log: PathBuf,
+    pub runtime_dir: PathBuf,
+    pub lock_file: PathBuf,
+    pub pid_file: PathBuf,
+    pub bwrap_json: PathBuf,
+    pub state_json: PathBuf,
+    pub seccomp_bpf: PathBuf,
+    pub xephyr_closed_flag: PathBuf,
+}
+
+impl RuntimePaths {
+    pub fn from_env() -> Self {
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let log_dir = home.join(".local/share/safebox");
+        let proc_mock_dir = log_dir.join("mock_proc");
+        let sys_mock_dir = log_dir.join("mock_sys");
+        let etc_mock_dir = log_dir.join("mock_etc");
+        let engine_log = log_dir.join("safebox-engine.log");
+
+        let runtime_dir = match env::var_os("XDG_RUNTIME_DIR") {
+            Some(xdg) if !xdg.is_empty() => {
+                let p = PathBuf::from(xdg);
+                if sys::is_writable_dir(&p) {
+                    p.join("safebox")
+                } else {
+                    log_dir.join("run")
+                }
+            }
+            _ => log_dir.join("run"),
+        };
+
+        let lock_file = runtime_dir.join("safebox.lock");
+        let pid_file = runtime_dir.join("safebox-core.pid");
+        let bwrap_json = runtime_dir.join("safebox-bwrap.json");
+        let state_json = runtime_dir.join("safebox-state.json");
+        let seccomp_bpf = runtime_dir.join("safebox-seccomp.bpf");
+        let xephyr_closed_flag = runtime_dir.join("xephyr-closed");
+
+        Self {
+            log_dir,
+            proc_mock_dir,
+            sys_mock_dir,
+            etc_mock_dir,
+            engine_log,
+            runtime_dir,
+            lock_file,
+            pid_file,
+            bwrap_json,
+            state_json,
+            seccomp_bpf,
+            xephyr_closed_flag,
+        }
+    }
+}
+
+pub fn resolve_default_share_dir() -> PathBuf {
+    if let Some(override_dir) = env::var_os("SAFEBOX_SHARE_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(override_dir);
+    }
+    if let Some(snap) = env::var_os("SNAP").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(snap).join("usr/share/safebox");
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Ok(canon) = std::fs::canonicalize(&exe) {
+            for ancestor in canon.ancestors().take(4) {
+                let installed_share = ancestor.join("share/safebox");
+                if installed_share.is_dir() {
+                    return installed_share;
+                }
+                let repo_share = ancestor.join("usr/share/safebox");
+                if repo_share.is_dir() {
+                    return repo_share;
+                }
+            }
+        }
+    }
+    PathBuf::from("/usr/share/safebox")
+}
+
+pub fn parse_args<I, S>(args: I) -> Result<CliAction, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let raw: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+
+    if let Some(first) = raw.first() {
+        if first == "--exec-bwrap" {
+            return parse_exec_bwrap(&raw[1..]);
+        }
+        if first == "status" {
+            return parse_status(&raw[1..]);
+        }
+    }
+
+    let mut rootfs_override: Option<PathBuf> = env::var_os("SAFEBOX_ROOTFS")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut share_dir_override: Option<PathBuf> = None;
+    let mut positionals: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < raw.len() {
+        let arg = &raw[i];
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--rootfs" => {
+                i += 1;
+                if i >= raw.len() || raw[i].is_empty() {
+                    return Err(
+                        "[HATA] --rootfs parametresi için bir dizin yolu gereklidir.".into(),
+                    );
+                }
+                rootfs_override = Some(PathBuf::from(&raw[i]));
+            }
+            _ if arg.starts_with("--rootfs=") => {
+                let val = &arg["--rootfs=".len()..];
+                if val.is_empty() {
+                    return Err("[HATA] --rootfs parametresi boş olamaz.".into());
+                }
+                rootfs_override = Some(PathBuf::from(val));
+            }
+            "--share-dir" => {
+                i += 1;
+                if i >= raw.len() || raw[i].is_empty() {
+                    return Err(
+                        "[HATA] --share-dir parametresi için bir dizin yolu gereklidir.".into(),
+                    );
+                }
+                share_dir_override = Some(PathBuf::from(&raw[i]));
+            }
+            _ if arg.starts_with("--share-dir=") => {
+                let val = &arg["--share-dir=".len()..];
+                if val.is_empty() {
+                    return Err("[HATA] --share-dir parametresi boş olamaz.".into());
+                }
+                share_dir_override = Some(PathBuf::from(val));
+            }
+            _ if arg.starts_with('-') => {
+                return Err(format!("[HATA] Bilinmeyen seçenek: {arg}"));
+            }
+            _ => positionals.push(arg.clone()),
+        }
+        i += 1;
+    }
+
+    if positionals.len() > 7 {
+        return Err(format!(
+            "[HATA] Fazla konumsal argüman verildi: {} (en fazla 7 beklenir)",
+            positionals.len()
+        ));
+    }
+
+    let ram_raw = positionals.first().map(String::as_str).unwrap_or("4");
+    let cpu_raw = positionals.get(1).map(String::as_str).unwrap_or("4");
+    let res_raw = positionals.get(2).map(String::as_str).unwrap_or("1366x768");
+    let share_raw = positionals.get(3).map(String::as_str).unwrap_or("1");
+    let audio_raw = positionals.get(4).map(String::as_str).unwrap_or("1");
+    let net_raw = positionals.get(5).map(String::as_str).unwrap_or("1");
+    let seccomp_raw = positionals.get(6).map(String::as_str).unwrap_or("1");
+
+    let ram_gb = parse_positive_int(ram_raw)
+        .ok_or_else(|| format!("[HATA] Geçersiz RAM değeri: {ram_raw}"))?;
+    let cpu_cores = parse_positive_int(cpu_raw)
+        .ok_or_else(|| format!("[HATA] Geçersiz CPU çekirdek değeri: {cpu_raw}"))?;
+    if !is_valid_resolution(res_raw) {
+        return Err(format!("[HATA] Geçersiz ekran çözünürlüğü: {res_raw}"));
+    }
+
+    let share_folder = parse_bool_flag(share_raw)?;
+    let audio = parse_bool_flag(audio_raw)?;
+    let net = parse_bool_flag(net_raw)?;
+    let seccomp = parse_bool_flag(seccomp_raw)?;
+
+    let rootfs = rootfs_override.unwrap_or_else(|| PathBuf::from(DEFAULT_ROOTFS));
+    let share_dir = share_dir_override.unwrap_or_else(resolve_default_share_dir);
+
+    Ok(CliAction::Run(SandboxConfig {
+        ram_gb,
+        cpu_cores,
+        resolution: res_raw.to_string(),
+        share_folder,
+        audio,
+        net,
+        seccomp,
+        rootfs,
+        share_dir,
+    }))
+}
+
+fn parse_exec_bwrap(args: &[String]) -> Result<CliAction, String> {
+    if args.is_empty() {
+        return Err("[HATA] --exec-bwrap için json dosya yolu eksik.".into());
+    }
+    let bwrap_json = PathBuf::from(&args[0]);
+    let mut seccomp_bpf = None;
+    let mut idx = 1;
+    if idx < args.len() && args[idx] == "--seccomp-bpf" {
+        idx += 1;
+        if idx >= args.len() {
+            return Err("[HATA] --seccomp-bpf yolu eksik.".into());
+        }
+        seccomp_bpf = Some(PathBuf::from(&args[idx]));
+        idx += 1;
+    }
+    if idx >= args.len() || args[idx] != "--" {
+        return Err("[HATA] --exec-bwrap için '--' ayırıcısı eksik.".into());
+    }
+    let cmd = args[idx + 1..].to_vec();
+    if cmd.is_empty() {
+        return Err("[HATA] --exec-bwrap çalıştırılacak komut eksik.".into());
+    }
+    Ok(CliAction::ExecBwrap {
+        bwrap_json,
+        seccomp_bpf,
+        cmd,
+    })
+}
+
+fn parse_status(args: &[String]) -> Result<CliAction, String> {
+    let mut json = false;
+    let mut rootfs_override: Option<PathBuf> = env::var_os("SAFEBOX_ROOTFS")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true,
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "--rootfs" => {
+                i += 1;
+                if i >= args.len() || args[i].is_empty() {
+                    return Err(
+                        "[HATA] --rootfs parametresi için bir dizin yolu gereklidir.".into(),
+                    );
+                }
+                rootfs_override = Some(PathBuf::from(&args[i]));
+            }
+            s if s.starts_with("--rootfs=") => {
+                let val = &s["--rootfs=".len()..];
+                if val.is_empty() {
+                    return Err("[HATA] --rootfs parametresi boş olamaz.".into());
+                }
+                rootfs_override = Some(PathBuf::from(val));
+            }
+            other => {
+                return Err(format!(
+                    "[HATA] status alt komutu için bilinmeyen argüman: {other}"
+                ));
+            }
+        }
+        i += 1;
+    }
+    Ok(CliAction::Status {
+        json,
+        rootfs: rootfs_override.unwrap_or_else(|| PathBuf::from(DEFAULT_ROOTFS)),
+    })
+}
+
+fn parse_positive_int(s: &str) -> Option<u32> {
+    if s.is_empty() || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok().filter(|&n| n >= 1)
+}
+
+fn is_valid_resolution(s: &str) -> bool {
+    let Some((w, h)) = s.split_once('x') else {
+        return false;
+    };
+    !w.is_empty()
+        && !h.is_empty()
+        && w.bytes().all(|b| b.is_ascii_digit())
+        && h.bytes().all(|b| b.is_ascii_digit())
+        && w.parse::<u32>().ok().filter(|&v| v > 0).is_some()
+        && h.parse::<u32>().ok().filter(|&v| v > 0).is_some()
+}
+
+fn parse_bool_flag(s: &str) -> Result<bool, String> {
+    match s {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(format!(
+            "[HATA] Geçersiz boolean parametre değeri: {s} (0 veya 1 olmalı)"
+        )),
+    }
+}
+
+pub fn find_in_path(bin_name: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(bin_name);
+        if sys::is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn validate_rootfs(rootfs: &Path) -> bool {
+    let complete = rootfs.join(".safebox-rootfs-complete").is_file();
+    let has_bash = sys::is_executable_file(&rootfs.join("bin/bash"))
+        || sys::is_executable_file(&rootfs.join("usr/bin/bash"));
+    let has_cinnamon = sys::is_executable_file(&rootfs.join("usr/bin/cinnamon"));
+    complete && has_bash && has_cinnamon
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_defaults_and_flags() {
+        let act = parse_args(["--rootfs", "/tmp/custom-rootfs", "--share-dir=/tmp/share"]).unwrap();
+        let CliAction::Run(cfg) = act else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.ram_gb, 4);
+        assert_eq!(cfg.cpu_cores, 4);
+        assert_eq!(cfg.resolution, "1366x768");
+        assert!(cfg.share_folder);
+        assert!(cfg.audio);
+        assert!(cfg.net);
+        assert!(cfg.seccomp);
+        assert_eq!(cfg.rootfs, PathBuf::from("/tmp/custom-rootfs"));
+        assert_eq!(cfg.share_dir, PathBuf::from("/tmp/share"));
+    }
+
+    #[test]
+    fn rejects_invalid_inputs() {
+        let cases = [
+            vec!["abc", "2", "1366x768", "1", "1", "1", "1"],
+            vec!["4", "0", "1366x768", "1", "1", "1", "1"],
+            vec!["4", "2", "invalid_res", "1", "1", "1", "1"],
+            vec!["4", "2", "0x768", "1", "1", "1", "1"],
+            vec!["4", "2", "1366x768", "2", "1", "1", "1"],
+            vec!["4", "2", "1366x768", "1", "1", "1", "9"],
+            vec!["--unknown-flag"],
+        ];
+        for args in cases {
+            assert!(
+                parse_args(args.clone()).is_err(),
+                "expected error for {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_exec_bwrap_bridge() {
+        let act = parse_args([
+            "--exec-bwrap",
+            "/run/user/1000/safebox/bwrap.json",
+            "--seccomp-bpf",
+            "/run/user/1000/safebox/seccomp.bpf",
+            "--",
+            "bwrap",
+            "--ro-bind",
+            "/",
+            "/",
+        ])
+        .unwrap();
+        match act {
+            CliAction::ExecBwrap {
+                bwrap_json,
+                seccomp_bpf,
+                cmd,
+            } => {
+                assert_eq!(
+                    bwrap_json,
+                    PathBuf::from("/run/user/1000/safebox/bwrap.json")
+                );
+                assert_eq!(
+                    seccomp_bpf,
+                    Some(PathBuf::from("/run/user/1000/safebox/seccomp.bpf"))
+                );
+                assert_eq!(cmd, vec!["bwrap", "--ro-bind", "/", "/"]);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+}

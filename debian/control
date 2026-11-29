@@ -2,15 +2,15 @@ Source: safebox
 Section: utils
 Priority: optional
 Maintainer: Mehmet Akif Şahin <mehmetakifsahin500@gmail.com>
-Build-Depends: debhelper-compat (= 13)
+Build-Depends: debhelper-compat (= 13), cargo, rustc
 Standards-Version: 4.6.2
 Homepage: https://github.com/winexee/safebox
 
 Package: safebox
-Architecture: all
+Architecture: any
 Depends: ${misc:Depends},
+         ${shlibs:Depends},
          bubblewrap,
-         libseccomp2,
          xserver-xephyr,
          dbus-x11,
          python3,

@@ -1,3 +1,18 @@
 #!/usr/bin/make -f
 %:
 	dh $@
+
+override_dh_auto_build:
+	cargo build --release --offline --locked --workspace
+
+override_dh_auto_test:
+	cargo test --offline --locked --workspace
+
+override_dh_auto_install:
+	install -D -m 0755 target/release/safebox-core debian/safebox/usr/bin/safebox-core
+	install -D -m 0755 target/release/safebox-setup debian/safebox/usr/bin/safebox-setup
+	dh_auto_install
+
+override_dh_auto_clean:
+	cargo clean || true
+	dh_auto_clean
