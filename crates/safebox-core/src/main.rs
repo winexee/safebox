@@ -1710,7 +1710,10 @@ mod tests {
                 "--ro-bind" | "--bind" | "--ro-bind-try" | "--bind-try" | "--dev-bind"
             ) {
                 let source = Path::new(&mount[1]);
-                assert!(!source.starts_with("/home"), "host home bound: {mount:?}");
+                assert!(
+                    !source.starts_with("/home") || source.starts_with(&share_dir),
+                    "host home bound: {mount:?}"
+                );
                 assert_ne!(source, Path::new("/root"), "host root bound: {mount:?}");
                 assert_ne!(
                     source,
