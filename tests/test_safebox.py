@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHARE_DIR = os.path.join(REPO_ROOT, "usr", "share", "safebox")
@@ -107,6 +108,58 @@ class TestSafeBoxUserSettings(unittest.TestCase):
             self.assertTrue(safebox_gui_state.save_user_settings(injected, config_home))
             with open(settings_path, encoding="utf-8") as settings_file:
                 self.assertEqual(set(json.load(settings_file)), set(loaded))
+
+
+class TestSafeBoxStatusHelpers(unittest.TestCase):
+    def test_parse_host_mode_status_uses_explicit_json_key(self):
+        self.assertEqual(
+            safebox_gui_state.parse_host_mode_status({"host_mode_ok": True}),
+            (True, ()),
+        )
+        self.assertEqual(
+            safebox_gui_state.parse_host_mode_status(
+                {"host_mode_ok": False, "host_mode_missing": ["bwrap", "Xephyr"]}
+            ),
+            (False, ("bwrap", "Xephyr")),
+        )
+        self.assertEqual(safebox_gui_state.parse_host_mode_status({}), (None, None))
+        self.assertEqual(
+            safebox_gui_state.parse_host_mode_status({"host_mode_ok": False}),
+            (None, None),
+        )
+
+    def test_resolve_bin_checks_source_build_and_path(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_root = os.path.join(temp_dir, "checkout")
+            source_file = os.path.join(repo_root, "usr", "share", "safebox", "safebox_gui_state.py")
+            os.makedirs(os.path.dirname(source_file))
+            os.makedirs(os.path.join(repo_root, "crates", "safebox-core"))
+            with open(os.path.join(repo_root, "Cargo.toml"), "w", encoding="utf-8") as manifest:
+                manifest.write("[workspace]\n")
+
+            path_dir = os.path.join(temp_dir, "path-bin")
+            release_bin = os.path.join(repo_root, "target", "release", "safebox-core")
+            debug_bin = os.path.join(repo_root, "target", "debug", "safebox-core")
+            path_core = os.path.join(path_dir, "safebox-core")
+            path_setup = os.path.join(path_dir, "safebox-setup")
+            for path in (release_bin, debug_bin, path_core, path_setup):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as binary:
+                    binary.write("#!/bin/sh\nexit 0\n")
+                os.chmod(path, 0o755)
+
+            with mock.patch.object(safebox_gui_state, "__file__", source_file):
+                with mock.patch.dict(os.environ, {"PATH": path_dir, "SNAP": ""}):
+                    self.assertEqual(
+                        safebox_gui_state.resolve_bin("safebox-core"), release_bin
+                    )
+                    os.unlink(release_bin)
+                    self.assertEqual(
+                        safebox_gui_state.resolve_bin("safebox-core"), debug_bin
+                    )
+                    self.assertEqual(
+                        safebox_gui_state.resolve_bin("safebox-setup"), path_setup
+                    )
 
 
 def find_rust_binary(name):
@@ -358,7 +411,30 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
             self.assertFalse(payload["running"])
             self.assertFalse(payload["rootfs_ok"])
             self.assertIsInstance(payload["host_mode_ok"], bool)
+            self.assertIsInstance(payload["host_mode_missing"], list)
+            self.assertEqual(payload["host_mode_ok"], not payload["host_mode_missing"])
             self.assertEqual(payload["desktop"], "Cinnamon 2D")
+
+            no_path_env = env.copy()
+            no_path_env["PATH"] = ""
+            standard_path_status = subprocess.run(
+                [core, "status", "--json", "--rootfs", missing_rf_path],
+                env=no_path_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(standard_path_status.returncode, 0)
+            standard_path_payload = json.loads(standard_path_status.stdout)
+            expected_missing = [
+                name
+                for name in ("bwrap", "Xephyr")
+                if not any(
+                    os.path.isfile(os.path.join(directory, name))
+                    and os.access(os.path.join(directory, name), os.X_OK)
+                    for directory in ("/usr/bin", "/bin")
+                )
+            ]
+            self.assertEqual(standard_path_payload["host_mode_missing"], expected_missing)
 
             runtime_dir = os.path.join(env["XDG_RUNTIME_DIR"], "safebox")
             self.assertTrue(os.path.isdir(runtime_dir))
@@ -402,8 +478,8 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
             "import safebox_gui\n"
             "import safebox_gui_state\n"
             "assert 'gi' not in sys.modules\n"
-            "assert os.path.normpath(safebox_gui.resolve_bin('safebox-core')).endswith(tuple(os.path.normpath(path) for path in ('target/release/safebox-core', 'target/debug/safebox-core', '/usr/bin/safebox-core')))\n"
-            "assert os.path.normpath(safebox_gui.resolve_bin('safebox-setup')).endswith(tuple(os.path.normpath(path) for path in ('target/release/safebox-setup', 'target/debug/safebox-setup', '/usr/bin/safebox-setup')))\n"
+            "assert os.path.basename(safebox_gui.resolve_bin('safebox-core')) == 'safebox-core'\n"
+            "assert os.path.basename(safebox_gui.resolve_bin('safebox-setup')) == 'safebox-setup'\n"
             "assert safebox_gui._cpu_list_count('2-3,6,8-9') == 5\n"
             "assert safebox_gui._cpu_list_count('bad') is None\n"
             "assert safebox_gui._allowed_cpu_count() >= 1\n"

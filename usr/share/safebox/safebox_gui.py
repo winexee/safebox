@@ -22,6 +22,7 @@ from safebox_gui_state import (
     cpu_list_count,
     get_app_version,
     load_user_settings,
+    parse_host_mode_status,
     resolve_bin,
     runtime_dir,
     save_user_settings,
@@ -53,6 +54,9 @@ class SafeBoxGUI:
         self._busy_starting = False
         self._busy_installing = False
         self._updating_settings = False
+        self._status_diagnostic = None
+        self._last_status_diagnostic = None
+        self._last_status_diagnostic_language = None
         self.translatable = []
         self.window = Adw.ApplicationWindow(application=application)
         self.window.set_default_size(1040, 720)
@@ -670,7 +674,9 @@ class SafeBoxGUI:
         )
         rootfs_ready = status.get("rootfs_ok") is True
         host_mode = self.sandbox_mode_combo.get_selected() == 0
-        host_mode_ready = status.get("host_mode_ok") is True
+        host_mode_ready, _missing_tools = parse_host_mode_status(status)
+        host_mode_ready = host_mode_ready is True
+        self._log_status_diagnostic()
         if host_mode and host_mode_ready or not host_mode and rootfs_ready:
             self.rootfs_badge.remove_css_class("warning-pill")
             self.rootfs_badge.add_css_class("status-pill")
@@ -746,24 +752,77 @@ class SafeBoxGUI:
         mark = buf.create_mark(None, buf.get_end_iter(), False)
         self.console_view.scroll_to_mark(mark, 0.05, True, 0.0, 1.0)
 
+    def _log_status_diagnostic(self):
+        diagnostic = self._status_diagnostic
+        if (
+            diagnostic == self._last_status_diagnostic
+            and self.language == self._last_status_diagnostic_language
+        ):
+            return
+        self._last_status_diagnostic = diagnostic
+        self._last_status_diagnostic_language = self.language
+        if diagnostic:
+            key, values = diagnostic
+            self.append_log(translate(self.language, key, **values))
+
     def query_core_status(self):
         """Query structured runtime and RootFS status from safebox-core status --json."""
+        self._status_diagnostic = None
         core_bin = resolve_bin("safebox-core")
-        if os.path.isfile(core_bin) and os.access(core_bin, os.X_OK):
-            try:
-                res = subprocess.run(
-                    [core_bin, "status", "--json"],
-                    capture_output=True,
-                    text=True,
-                    timeout=2,
+        if not os.path.isfile(core_bin) or not os.access(core_bin, os.X_OK):
+            self._status_diagnostic = ("core_binary_missing", {})
+            return None
+        try:
+            res = subprocess.run(
+                [core_bin, "status", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+        except subprocess.TimeoutExpired:
+            self._status_diagnostic = (
+                "core_status_failed",
+                {"reason": "status command timed out"},
+            )
+            return None
+        except OSError as error:
+            self._status_diagnostic = (
+                "core_status_failed",
+                {"reason": str(error)},
+            )
+            return None
+        if res.returncode != 0:
+            self._status_diagnostic = (
+                "core_status_failed",
+                {"reason": f"exit code {res.returncode}: {res.stderr.strip()}"},
+            )
+            return None
+        try:
+            data = json.loads(res.stdout)
+        except json.JSONDecodeError as error:
+            self._status_diagnostic = (
+                "core_status_failed",
+                {"reason": f"invalid JSON: {error}"},
+            )
+            return None
+        if not isinstance(data, dict):
+            self._status_diagnostic = (
+                "core_status_failed",
+                {"reason": "status JSON is not an object"},
+            )
+            return None
+        host_mode_ready, missing_tools = parse_host_mode_status(data)
+        if host_mode_ready is None:
+            self._status_diagnostic = ("core_status_outdated", {})
+        elif not host_mode_ready:
+            if missing_tools:
+                self._status_diagnostic = (
+                    "host_mode_requirements_missing",
+                    {"requirements": ", ".join(missing_tools)},
                 )
-                if res.returncode == 0 and res.stdout.strip():
-                    data = json.loads(res.stdout)
-                    if isinstance(data, dict):
-                        return data
-            except Exception:
-                pass
-        return None
+            else:
+                self._status_diagnostic = ("host_mode_missing_unknown", {})
+        return data
 
     def _find_running_sandbox_pid(self, retries=1, status_out=None):
         bwrap_json = os.path.join(get_runtime_dir(), "safebox-bwrap.json")

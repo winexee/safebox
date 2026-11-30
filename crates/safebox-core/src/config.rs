@@ -418,8 +418,15 @@ fn parse_bool_flag(s: &str) -> Result<bool, String> {
 }
 
 pub fn find_in_path(bin_name: &str) -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join(bin_name);
+            if sys::is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for dir in [Path::new("/usr/bin"), Path::new("/bin")] {
         let candidate = dir.join(bin_name);
         if sys::is_executable_file(&candidate) {
             return Some(candidate);

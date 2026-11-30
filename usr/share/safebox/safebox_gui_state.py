@@ -5,6 +5,7 @@ import json
 import multiprocessing
 import os
 import re
+import shutil
 import tempfile
 from dataclasses import dataclass
 
@@ -57,6 +58,11 @@ TRANSLATIONS = {
         "desktop_cinnamon": "Cinnamon",
         "host_mode_ready": "Instant Host ready",
         "host_mode_unavailable": "Instant Host unavailable",
+        "core_binary_missing": "safebox-core binary not found in PATH, the source build, or /usr/bin.",
+        "core_status_failed": "Could not read safebox-core status: {reason}",
+        "core_status_outdated": "safebox-core status JSON has no valid host_mode_ok field; update or rebuild safebox-core.",
+        "host_mode_requirements_missing": "Instant Host unavailable: missing {requirements}.",
+        "host_mode_missing_unknown": "Instant Host is unavailable, but safebox-core did not report the missing requirements.",
         "install_rootfs": "Install RootFS",
         "installing_rootfs": "Installing RootFS…",
         "rootfs_install_started": "RootFS setup started. Progress is shown in Console & Diagnostics.",
@@ -162,6 +168,11 @@ TRANSLATIONS = {
         "desktop_cinnamon": "Cinnamon",
         "host_mode_ready": "Anında Ana Sistem hazır",
         "host_mode_unavailable": "Anında Ana Sistem kullanılamıyor",
+        "core_binary_missing": "safebox-core ikilisi PATH, kaynak derlemesi veya /usr/bin içinde bulunamadı.",
+        "core_status_failed": "safebox-core durumu okunamadı: {reason}",
+        "core_status_outdated": "safebox-core durum JSON'unda geçerli host_mode_ok alanı yok; safebox-core'u güncelleyin veya yeniden derleyin.",
+        "host_mode_requirements_missing": "Anında Ana Sistem kullanılamıyor: eksik gereksinimler {requirements}.",
+        "host_mode_missing_unknown": "Anında Ana Sistem kullanılamıyor; safebox-core eksik gereksinimleri bildirmedi.",
         "install_rootfs": "RootFS Kur",
         "installing_rootfs": "RootFS kuruluyor…",
         "rootfs_install_started": "RootFS kurulumu başladı. İlerleme Konsol ve Tanılama bölümünde gösteriliyor.",
@@ -417,7 +428,7 @@ def get_app_version(metadata_paths=None):
 
 
 def resolve_bin(binary_name):
-    """Resolve an executable across Snap, a local checkout, and /usr/bin."""
+    """Resolve an executable across Snap, a source build, PATH, and /usr/bin."""
     snap_dir = os.environ.get("SNAP")
     candidates = []
     if snap_dir:
@@ -430,11 +441,23 @@ def resolve_bin(binary_name):
 
     usr_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     repo_root = os.path.dirname(usr_root)
+    is_source_checkout = (
+        os.path.isfile(os.path.join(repo_root, "Cargo.toml"))
+        and os.path.isdir(os.path.join(repo_root, "crates", "safebox-core"))
+    )
+    if is_source_checkout:
+        candidates.extend(
+            (
+                os.path.join(repo_root, "target", "release", binary_name),
+                os.path.join(repo_root, "target", "debug", binary_name),
+            )
+        )
+    path_binary = shutil.which(binary_name)
+    if path_binary:
+        candidates.append(path_binary)
     candidates.extend(
         (
             os.path.join(usr_root, "bin", binary_name),
-            os.path.join(repo_root, "target", "release", binary_name),
-            os.path.join(repo_root, "target", "debug", binary_name),
             os.path.join("/usr/bin", binary_name),
         )
     )
@@ -442,6 +465,21 @@ def resolve_bin(binary_name):
         if os.path.isfile(path) and os.access(path, os.X_OK):
             return path
     return os.path.join("/usr/bin", binary_name)
+
+
+def parse_host_mode_status(status):
+    """Return readiness and missing tools, or None readiness for an old/malformed core."""
+    if not isinstance(status, dict):
+        return None, None
+    ready = status.get("host_mode_ok")
+    if not isinstance(ready, bool):
+        return None, None
+    if ready:
+        return True, ()
+    missing = status.get("host_mode_missing")
+    if not isinstance(missing, list) or not all(isinstance(item, str) for item in missing):
+        return None, None
+    return False, tuple(missing)
 
 
 def runtime_dir():

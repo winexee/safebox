@@ -269,9 +269,25 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
     Some(inner.to_string())
 }
 
+fn missing_host_mode_requirements() -> Vec<&'static str> {
+    ["bwrap", "Xephyr"]
+        .into_iter()
+        .filter(|name| find_in_path(name).is_none())
+        .collect()
+}
+
 fn build_status_json_payload(paths: &RuntimePaths, rootfs: &Path, proc_root: &Path) -> String {
     let rootfs_ok = validate_rootfs(rootfs);
-    let host_mode_ok = find_in_path("bwrap").is_some() && find_in_path("Xephyr").is_some();
+    let host_mode_missing = missing_host_mode_requirements();
+    let host_mode_ok = host_mode_missing.is_empty();
+    let host_mode_missing_json = format!(
+        "[{}]",
+        host_mode_missing
+            .iter()
+            .map(|name| format!("\"{}\"", json_escape(name)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     let bwrap_raw = fs::read_to_string(&paths.bwrap_json).unwrap_or_default();
     let state_raw = fs::read_to_string(&paths.state_json).unwrap_or_default();
 
@@ -377,6 +393,7 @@ fn build_status_json_payload(paths: &RuntimePaths, rootfs: &Path, proc_root: &Pa
          \x20 \"running\": {running},\n\
          \x20 \"rootfs_ok\": {rootfs_ok},\n\
          \x20 \"host_mode_ok\": {host_mode_ok},\n\
+         \x20 \"host_mode_missing\": {host_mode_missing_json},\n\
          \x20 \"rootfs_path\": \"{}\",\n\
          \x20 \"runtime_dir\": \"{}\",\n\
          \x20 \"child_pid\": {},\n\
