@@ -73,6 +73,7 @@ pub struct SandboxConfig {
     pub seccomp: bool,
     pub rootfs: PathBuf,
     pub share_dir: PathBuf,
+    pub import_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +219,7 @@ where
     let mut mode = SandboxMode::parse(&mode_default)?;
     let mut desktop = DesktopEnvironment::parse(&desktop_default)?;
     let mut share_dir_override: Option<PathBuf> = None;
+    let mut import_file: Option<PathBuf> = None;
     let mut positionals: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -270,6 +272,20 @@ where
                     );
                 }
                 share_dir_override = Some(PathBuf::from(&raw[i]));
+            }
+            "--import-file" => {
+                i += 1;
+                if i >= raw.len() || raw[i].is_empty() {
+                    return Err("[HATA] --import-file için bir dosya yolu gereklidir.".into());
+                }
+                import_file = Some(PathBuf::from(&raw[i]));
+            }
+            _ if arg.starts_with("--import-file=") => {
+                let val = &arg["--import-file=".len()..];
+                if val.is_empty() {
+                    return Err("[HATA] --import-file yolu boş olamaz.".into());
+                }
+                import_file = Some(PathBuf::from(val));
             }
             _ if arg.starts_with("--share-dir=") => {
                 let val = &arg["--share-dir=".len()..];
@@ -329,6 +345,7 @@ where
         seccomp,
         rootfs,
         share_dir,
+        import_file,
     }))
 }
 
@@ -522,6 +539,18 @@ mod tests {
         };
         assert_eq!(cfg.mode, SandboxMode::Rootfs);
         assert_eq!(cfg.desktop, DesktopEnvironment::Icewm);
+    }
+
+    #[test]
+    fn parses_optional_import_file() {
+        let act = parse_args(["--import-file", "/tmp/example.txt"]).unwrap();
+        let CliAction::Run(cfg) = act else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.import_file, Some(PathBuf::from("/tmp/example.txt")));
+
+        assert!(parse_args(["--import-file"]).is_err());
+        assert!(parse_args(["--import-file="]).is_err());
     }
 
     #[test]

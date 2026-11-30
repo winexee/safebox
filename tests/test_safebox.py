@@ -182,6 +182,24 @@ class TestSafeBoxStatusHelpers(unittest.TestCase):
         with self.assertRaises(ValueError):
             safebox_gui_state.security_profile_settings("unknown")
 
+    def test_resource_monitor_formatting_and_cpu_sampling(self):
+        self.assertEqual(safebox_gui_state.format_memory_usage(1024 * 1024), "1 MiB")
+        self.assertEqual(
+            safebox_gui_state.format_memory_usage(1024 * 1024 * 1024), "1.0 GiB"
+        )
+        self.assertIsNone(safebox_gui_state.format_memory_usage(-1))
+        self.assertEqual(
+            safebox_gui_state.calculate_cpu_usage_percent(1_000_000, 0, 1, 2),
+            50.0,
+        )
+        self.assertEqual(
+            safebox_gui_state.calculate_cpu_usage_percent(3_000_000, 0, 1, 1),
+            100.0,
+        )
+        self.assertIsNone(
+            safebox_gui_state.calculate_cpu_usage_percent(10, 20, 1, 1)
+        )
+
     def test_watchdog_detects_missing_or_old_heartbeat_only_while_running(self):
         is_stale = safebox_gui_state.watchdog_is_stale
         self.assertFalse(is_stale({"running": False, "watchdog_age_secs": 30}))
@@ -204,6 +222,7 @@ class TestSafeBoxStatusHelpers(unittest.TestCase):
             {"idle_add": staticmethod(lambda *args: idle_calls.append(args))},
         )
         gui._update_status_labels = mock.Mock()
+        gui._update_resource_monitor = mock.Mock()
         gui._query_core_status_with_diagnostic = mock.Mock(
             return_value=({"running": False}, None)
         )

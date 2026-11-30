@@ -48,6 +48,11 @@ TRANSLATIONS = {
         "hero_description": "A disposable desktop isolated from your personal files.",
         "start": "Start Sandbox",
         "starting": "Starting sandbox…",
+        "import_file": "Import File into Sandbox",
+        "import_file_title": "Choose a file to import",
+        "import_file_accept": "Import",
+        "import_file_local_error": "Select a file stored on this device.",
+        "import_file_starting": "Copying {name} into a private, read-only sandbox mount and starting a session.",
         "stop_sandbox": "Stop Sandbox",
         "stopping_sandbox": "Stopping sandbox…",
         "sandbox_stopped": "Sandbox stopped.",
@@ -102,6 +107,11 @@ TRANSLATIONS = {
         "resource_settings": "Resource limits",
         "cpu": "CPU limit (cores)",
         "memory": "Memory limit",
+        "live_monitor": "Live resource monitor",
+        "cpu_usage": "Sandbox CPU usage",
+        "memory_usage": "Sandbox memory usage",
+        "resource_sampling": "Sampling…",
+        "resource_unavailable": "Unavailable",
         "resolution": "Screen resolution",
         "display_settings": "Display",
         "hardware_acceleration": "Hardware acceleration",
@@ -174,6 +184,11 @@ TRANSLATIONS = {
         "hero_description": "Kişisel dosyalarınızdan yalıtılmış, geçici bir masaüstü.",
         "start": "Sanal Alanı Başlat",
         "starting": "Sanal alan başlatılıyor…",
+        "import_file": "Dosyayı Sanal Alana Aktar",
+        "import_file_title": "Aktarılacak dosyayı seçin",
+        "import_file_accept": "Aktar",
+        "import_file_local_error": "Bu cihazda kayıtlı bir dosya seçin.",
+        "import_file_starting": "{name} özel, salt okunur sanal alan bağlamasına kopyalanıyor ve oturum başlatılıyor.",
         "stop_sandbox": "Sanal Alanı Durdur",
         "stopping_sandbox": "Sanal alan durduruluyor…",
         "sandbox_stopped": "Sanal alan durduruldu.",
@@ -228,6 +243,11 @@ TRANSLATIONS = {
         "resource_settings": "Kaynak sınırları",
         "cpu": "CPU sınırı (çekirdek)",
         "memory": "Bellek sınırı",
+        "live_monitor": "Canlı kaynak izleyici",
+        "cpu_usage": "Sanal alan CPU kullanımı",
+        "memory_usage": "Sanal alan bellek kullanımı",
+        "resource_sampling": "Ölçülüyor…",
+        "resource_unavailable": "Kullanılamıyor",
         "resolution": "Ekran çözünürlüğü",
         "display_settings": "Ekran",
         "hardware_acceleration": "Donanım hızlandırması",
@@ -388,6 +408,29 @@ def watchdog_is_stale(status, enabled=True):
         return False
     age = status.get("watchdog_age_secs")
     return type(age) is not int or age >= WATCHDOG_STALE_SECONDS
+
+
+def format_memory_usage(memory_bytes):
+    if type(memory_bytes) is not int or memory_bytes < 0:
+        return None
+    mebibytes = memory_bytes / (1024 * 1024)
+    if mebibytes >= 1024:
+        return f"{mebibytes / 1024:.1f} GiB"
+    return f"{mebibytes:.0f} MiB"
+
+
+def calculate_cpu_usage_percent(current_usec, previous_usec, elapsed_seconds, cpu_limit):
+    if (
+        type(current_usec) is not int
+        or type(previous_usec) is not int
+        or current_usec < previous_usec
+        or elapsed_seconds <= 0
+        or type(cpu_limit) is not int
+        or cpu_limit < 1
+    ):
+        return None
+    percent = (current_usec - previous_usec) / (elapsed_seconds * 1_000_000 * cpu_limit) * 100
+    return round(min(100.0, max(0.0, percent)), 1)
 
 
 def load_user_settings(config_home=None):

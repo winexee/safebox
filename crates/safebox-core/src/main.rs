@@ -8,7 +8,7 @@ mod sys;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -181,6 +181,8 @@ impl RuntimeGuard {
             let _ = fs::remove_file(&self.paths.seccomp_bpf);
             let _ = fs::remove_file(&self.paths.xephyr_closed_flag);
             let _ = fs::remove_file(self.paths.runtime_dir.join("safebox-heartbeat"));
+            let _ = fs::remove_file(self.paths.runtime_dir.join("safebox-imported-file"));
+            let _ = fs::remove_file(self.paths.runtime_dir.join(".safebox-imported-file.tmp"));
             let ts = sys::formatted_timestamp();
             self.log_line(&format!("=== [{ts}] Oturum Kapatıldı ==="));
         }
@@ -226,6 +228,7 @@ fn print_help() {
          Seçenekler:\n\
          \x20 --mode <host|rootfs> Varsayılan host modu veya izole RootFS modu\n\
          \x20 --desktop <ad>      auto, openbox, icewm, xfce veya cinnamon\n\
+         \x20 --import-file <yol> Tek bir dosyanın salt okunur, geçici kopyasını aktar\n\
          \x20 --rootfs <YOL>      Varsayılan /var/lib/safebox/rootfs yerine özel RootFS yolu kullan (test amaçlı)\n\
          \x20 --share-dir <YOL>   Varsayılan paylaşım/varlık dizini yerine özel dizin kullan\n\
          \x20 -h, --help          Yardım metnini göster\n\
@@ -306,6 +309,11 @@ fn extract_json_u32(json: &str, key: &str) -> Option<u32> {
     extract_json_raw_value(json, key)?.parse::<u32>().ok()
 }
 
+#[cfg(test)]
+fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
+    extract_json_raw_value(json, key)?.parse::<u64>().ok()
+}
+
 fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
     match extract_json_raw_value(json, key)? {
         "true" => Some(true),
@@ -329,6 +337,46 @@ fn heartbeat_age_secs(paths: &RuntimePaths) -> Option<u32> {
     Some(age.min(u32::MAX as u64) as u32)
 }
 
+fn cgroup_resource_usage(
+    pid: u32,
+    proc_root: &Path,
+    cgroup_root: &Path,
+) -> (Option<u64>, Option<u64>) {
+    let cgroup = fs::read_to_string(proc_root.join(pid.to_string()).join("cgroup")).ok();
+    let Some(relative) = cgroup
+        .as_deref()
+        .and_then(|contents| contents.lines().find_map(|line| line.strip_prefix("0::")))
+        .and_then(|path| path.strip_prefix('/'))
+        .map(Path::new)
+    else {
+        return (None, None);
+    };
+    if relative.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return (None, None);
+    }
+
+    let directory = cgroup_root.join(relative);
+    let memory_bytes = fs::read_to_string(directory.join("memory.current"))
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    let cpu_usage_usec = fs::read_to_string(directory.join("cpu.stat"))
+        .ok()
+        .and_then(|stats| {
+            stats.lines().find_map(|line| {
+                let mut fields = line.split_whitespace();
+                (fields.next()? == "usage_usec").then(|| fields.next()?.parse::<u64>().ok())?
+            })
+        });
+    (memory_bytes, cpu_usage_usec)
+}
+
 fn missing_host_mode_requirements() -> Vec<&'static str> {
     ["bwrap", "Xephyr"]
         .into_iter()
@@ -336,7 +384,12 @@ fn missing_host_mode_requirements() -> Vec<&'static str> {
         .collect()
 }
 
-fn build_status_json_payload(paths: &RuntimePaths, rootfs: &Path, proc_root: &Path) -> String {
+fn build_status_json_payload(
+    paths: &RuntimePaths,
+    rootfs: &Path,
+    proc_root: &Path,
+    cgroup_root: &Path,
+) -> String {
     let rootfs_ok = validate_rootfs(rootfs);
     let host_mode_missing = missing_host_mode_requirements();
     let host_mode_ok = host_mode_missing.is_empty();
@@ -391,6 +444,9 @@ fn build_status_json_payload(paths: &RuntimePaths, rootfs: &Path, proc_root: &Pa
     } else {
         None
     };
+    let (memory_usage_bytes, cpu_usage_usec) = active_child_pid.map_or((None, None), |pid| {
+        cgroup_resource_usage(pid, proc_root, cgroup_root)
+    });
     let core_pid = if running {
         extract_json_u32(&state_raw, "core_pid")
     } else {
@@ -443,6 +499,7 @@ fn build_status_json_payload(paths: &RuntimePaths, rootfs: &Path, proc_root: &Pa
     };
 
     let opt_u32 = |v: Option<u32>| v.map_or_else(|| "null".to_string(), |n| n.to_string());
+    let opt_u64 = |v: Option<u64>| v.map_or_else(|| "null".to_string(), |n| n.to_string());
     let opt_bool = |v: Option<bool>| v.map_or_else(|| "null".to_string(), |b| b.to_string());
     let opt_str = |v: Option<String>| {
         v.map_or_else(
@@ -476,7 +533,9 @@ fn build_status_json_payload(paths: &RuntimePaths, rootfs: &Path, proc_root: &Pa
          \x20 \"no_new_privs\": {},\n\
          \x20 \"seccomp_mode\": {},\n\
          \x20 \"cpus_allowed\": {},\n\
-         \x20 \"watchdog_age_secs\": {}\n\
+         \x20 \"watchdog_age_secs\": {},\n\
+         \x20 \"memory_usage_bytes\": {},\n\
+         \x20 \"cpu_usage_usec\": {}\n\
          }}",
         json_escape(VERSION),
         json_escape(&rootfs.to_string_lossy()),
@@ -496,12 +555,19 @@ fn build_status_json_payload(paths: &RuntimePaths, rootfs: &Path, proc_root: &Pa
         opt_str(seccomp_mode),
         opt_str(cpus_allowed),
         opt_u32(watchdog_age_secs),
+        opt_u64(memory_usage_bytes),
+        opt_u64(cpu_usage_usec),
     )
 }
 
 fn run_status(json: bool, rootfs: &Path) -> i32 {
     let paths = RuntimePaths::from_env();
-    let payload = build_status_json_payload(&paths, rootfs, Path::new("/proc"));
+    let payload = build_status_json_payload(
+        &paths,
+        rootfs,
+        Path::new("/proc"),
+        Path::new("/sys/fs/cgroup"),
+    );
     if json {
         println!("{payload}");
     } else if let Some(pid) = extract_json_u32(&payload, "child_pid") {
@@ -1005,6 +1071,23 @@ fn build_bwrap_args(
             "/home/safebox".into(),
         ]);
     }
+    if let Some(import_file) = cfg.import_file.as_ref() {
+        let filename = import_file
+            .file_name()
+            .ok_or_else(|| "--import-file must name a file.".to_string())?
+            .to_string_lossy();
+        args.extend([
+            "--dir".into(),
+            "/home/safebox/Imported".into(),
+            "--ro-bind".into(),
+            paths
+                .runtime_dir
+                .join("safebox-imported-file")
+                .to_string_lossy()
+                .into_owned(),
+            format!("/home/safebox/Imported/{filename}"),
+        ]);
+    }
     args.extend([
         "--tmpfs".into(),
         "/tmp".into(),
@@ -1280,6 +1363,87 @@ fn resolve_cpu_affinity(
     (effective, format_cpu_list(&fallback_list))
 }
 
+fn clear_import_files(paths: &RuntimePaths) -> std::io::Result<()> {
+    for path in [
+        paths.runtime_dir.join("safebox-imported-file"),
+        paths.runtime_dir.join(".safebox-imported-file.tmp"),
+    ] {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn stage_import_file(source: &Path, paths: &RuntimePaths) -> Result<PathBuf, String> {
+    let source = fs::canonicalize(source).map_err(|error| {
+        format!(
+            "Could not resolve import file {}: {error}",
+            source.display()
+        )
+    })?;
+    if !fs::metadata(&source)
+        .map_err(|error| {
+            format!(
+                "Could not inspect import file {}: {error}",
+                source.display()
+            )
+        })?
+        .is_file()
+    {
+        return Err(format!(
+            "Import source is not a regular file: {}",
+            source.display()
+        ));
+    }
+    let mut input = File::open(&source)
+        .map_err(|error| format!("Could not open import file {}: {error}", source.display()))?;
+    if !input
+        .metadata()
+        .map_err(|error| {
+            format!(
+                "Could not inspect import file {}: {error}",
+                source.display()
+            )
+        })?
+        .is_file()
+    {
+        return Err(format!(
+            "Import source is not a regular file: {}",
+            source.display()
+        ));
+    }
+
+    clear_import_files(paths)
+        .map_err(|error| format!("Could not prepare import staging: {error}"))?;
+    let temporary = paths.runtime_dir.join(".safebox-imported-file.tmp");
+    let staged = paths.runtime_dir.join("safebox-imported-file");
+    let result = (|| {
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|error| format!("Could not create import staging file: {error}"))?;
+        std::io::copy(&mut input, &mut output)
+            .map_err(|error| format!("Could not copy import file: {error}"))?;
+        output
+            .sync_all()
+            .map_err(|error| format!("Could not sync import file: {error}"))?;
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o400))
+            .map_err(|error| format!("Could not protect import copy: {error}"))?;
+        fs::rename(&temporary, &staged)
+            .map_err(|error| format!("Could not finalize import copy: {error}"))?;
+        Ok(staged.clone())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
 fn run_engine(cfg: SandboxConfig) -> i32 {
     let paths = RuntimePaths::from_env();
     if let Err(e) = ensure_runtime_dirs(&paths) {
@@ -1345,6 +1509,28 @@ fn run_engine(cfg: SandboxConfig) -> i32 {
     guard.log_line(&format!(
         "=== [{ts}] SafeBox Engine v{VERSION} Başlatılıyor ==="
     ));
+
+    if let Err(error) = clear_import_files(&paths) {
+        guard.log_line(&format!(
+            "[HATA] Önceki dosya aktarım kopyası temizlenemedi: {error}"
+        ));
+        return 1;
+    }
+    if let Some(import_file) = cfg.import_file.as_deref() {
+        match stage_import_file(import_file, &paths) {
+            Ok(_) => guard.log_line(&format!(
+                "[BİLGİ] Dosya salt okunur ve geçici olarak aktarıldı: {}",
+                import_file
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+            )),
+            Err(error) => {
+                guard.log_line(&format!("[HATA] Dosya aktarımı başarısız: {error}"));
+                return 1;
+            }
+        }
+    }
 
     if let Err(e) = sys::install_signal_handlers() {
         guard.log_line(&format!("[UYARI] Sinyal işleyici kurulamadı: {e}"));
@@ -1817,6 +2003,7 @@ mod tests {
             seccomp: true,
             rootfs: tmp.join("rootfs"),
             share_dir,
+            import_file: None,
         };
         let mut log = None;
         let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();
@@ -1865,6 +2052,7 @@ mod tests {
             seccomp: true,
             rootfs: tmp.join("unused-rootfs"),
             share_dir: share_dir.clone(),
+            import_file: None,
         };
         let mut log = None;
         let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();
@@ -1923,6 +2111,67 @@ mod tests {
         assert!(!args.iter().any(|arg| arg == "/dev/dri"));
         assert!(!args.iter().any(|arg| arg.starts_with("/dev/nvidia")));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn import_file_is_staged_private_and_bound_read_only() {
+        let tmp = std::env::temp_dir().join(format!("safebox_import_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("run")).unwrap();
+        let source = tmp.join("suspicious sample.txt");
+        fs::write(&source, b"sample contents").unwrap();
+        let paths = RuntimePaths {
+            log_dir: tmp.clone(),
+            proc_mock_dir: tmp.join("mock_proc"),
+            sys_mock_dir: tmp.join("mock_sys"),
+            etc_mock_dir: tmp.join("mock_etc"),
+            engine_log: tmp.join("engine.log"),
+            runtime_dir: tmp.join("run"),
+            lock_file: tmp.join("run/safebox.lock"),
+            pid_file: tmp.join("run/safebox-core.pid"),
+            bwrap_json: tmp.join("run/safebox-bwrap.json"),
+            state_json: tmp.join("run/safebox-state.json"),
+            seccomp_bpf: tmp.join("run/safebox-seccomp.bpf"),
+            xephyr_closed_flag: tmp.join("run/xephyr-closed"),
+        };
+        let staged = stage_import_file(&source, &paths).unwrap();
+        assert_eq!(fs::read(&staged).unwrap(), b"sample contents");
+        assert!(stage_import_file(&tmp, &paths).is_err());
+        assert_eq!(
+            fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+
+        let share_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../usr/share/safebox")
+            .canonicalize()
+            .unwrap();
+        let cfg = SandboxConfig {
+            mode: SandboxMode::Rootfs,
+            desktop: DesktopEnvironment::Auto,
+            ram_gb: 2,
+            cpu_cores: 2,
+            resolution: "1280x720".into(),
+            share_folder: false,
+            audio: false,
+            net: false,
+            seccomp: true,
+            rootfs: tmp.join("rootfs"),
+            share_dir,
+            import_file: Some(source.clone()),
+        };
+        let mut log = None;
+        let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();
+        assert!(args.windows(3).any(|mount| {
+            mount
+                == [
+                    "--ro-bind",
+                    staged.to_str().unwrap(),
+                    "/home/safebox/Imported/suspicious sample.txt",
+                ]
+        }));
+        assert!(!args.iter().any(|arg| arg == source.to_str().unwrap()));
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[test]
@@ -1985,6 +2234,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("run")).unwrap();
         let proc_root = tmp.join("proc");
+        let cgroup_root = tmp.join("cgroup");
         fs::create_dir_all(proc_root.join("4242")).unwrap();
         let paths = RuntimePaths {
             log_dir: tmp.clone(),
@@ -2002,7 +2252,7 @@ mod tests {
         };
 
         let rootfs = tmp.join("rootfs");
-        let idle = build_status_json_payload(&paths, &rootfs, &proc_root);
+        let idle = build_status_json_payload(&paths, &rootfs, &proc_root, &cgroup_root);
         assert_eq!(extract_json_bool(&idle, "running"), Some(false));
         assert_eq!(extract_json_bool(&idle, "rootfs_ok"), Some(false));
         assert!(extract_json_bool(&idle, "host_mode_ok").is_some());
@@ -2024,10 +2274,20 @@ mod tests {
             "NoNewPrivs:\t1\nSeccomp:\t2\nCpus_allowed_list:\t0-1\n",
         )
         .unwrap();
+        let active_cgroup = cgroup_root
+            .join("user.slice/user-1000.slice/user@1000.service/app.slice/safebox-app.scope");
+        fs::create_dir_all(&active_cgroup).unwrap();
+        fs::write(active_cgroup.join("memory.current"), "9437184\n").unwrap();
+        fs::write(active_cgroup.join("cpu.stat"), "usage_usec 7654321\n").unwrap();
 
-        let active = build_status_json_payload(&paths, &rootfs, &proc_root);
+        let active = build_status_json_payload(&paths, &rootfs, &proc_root, &cgroup_root);
         assert_eq!(extract_json_bool(&active, "running"), Some(true));
         assert_eq!(extract_json_u32(&active, "watchdog_age_secs"), Some(0));
+        assert_eq!(
+            extract_json_u64(&active, "memory_usage_bytes"),
+            Some(9_437_184)
+        );
+        assert_eq!(extract_json_u64(&active, "cpu_usage_usec"), Some(7_654_321));
         assert_eq!(extract_json_u32(&active, "child_pid"), Some(4242));
         assert_eq!(extract_json_bool(&active, "cgroup_ok"), Some(true));
         assert_eq!(

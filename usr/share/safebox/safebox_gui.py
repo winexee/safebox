@@ -20,7 +20,9 @@ from safebox_gui_state import (
     SECURITY_PROFILES,
     SANDBOX_MODES,
     allowed_cpu_count,
+    calculate_cpu_usage_percent,
     cpu_list_count,
+    format_memory_usage,
     get_app_version,
     load_user_settings,
     parse_host_mode_status,
@@ -65,6 +67,8 @@ class SafeBoxGUI:
         self._busy_installing = False
         self._busy_stopping = False
         self.watchdog_enabled = self.user_settings["watchdog_enabled"]
+        self._last_cpu_sample = None
+        self._import_file_dialog = None
         self._updating_settings = False
         self._status_data = {}
         self._status_refresh_pending = False
@@ -105,7 +109,7 @@ class SafeBoxGUI:
         self.append_log(translate(self.language, "sandbox_ready_log", version=self.version))
         self.append_log("Komut listesini görmek için 'help' yazabilirsiniz.")
         self.refresh_status()
-        GLib.timeout_add_seconds(5, self._poll_status)
+        GLib.timeout_add_seconds(2, self._poll_status)
 
     def _install_styles(self):
         css = """
@@ -241,6 +245,11 @@ class SafeBoxGUI:
         self.btn_start.set_halign(Gtk.Align.START)
         self.btn_start.connect("clicked", self.on_start_sandbox)
         hero.append(self.btn_start)
+        self.btn_import_file = Gtk.Button()
+        self._bind(self.btn_import_file, "set_label", "import_file")
+        self.btn_import_file.set_halign(Gtk.Align.START)
+        self.btn_import_file.connect("clicked", self._choose_import_file)
+        hero.append(self.btn_import_file)
         self.btn_stop = Gtk.Button()
         self._bind(self.btn_stop, "set_label", "stop_sandbox")
         self.btn_stop.set_halign(Gtk.Align.START)
@@ -305,6 +314,18 @@ class SafeBoxGUI:
             RESOLUTIONS.index(self.user_settings["resolution"]),
         )
         self.res_combo.connect("notify::selected", self._on_resource_setting_changed)
+
+        monitor = self._preferences_group(page, "live_monitor")
+        for title_key, attribute in (
+            ("cpu_usage", "cpu_usage_value"),
+            ("memory_usage", "memory_usage_value"),
+        ):
+            row = Adw.ActionRow()
+            self._bind(row, "set_title", title_key)
+            value = Gtk.Label(label=translate(self.language, "resource_sampling"))
+            row.add_suffix(value)
+            monitor.add(row)
+            setattr(self, attribute, value)
 
         display = self._preferences_group(page, "display_settings")
         self.hardware_acceleration = Adw.SwitchRow()
@@ -735,6 +756,7 @@ class SafeBoxGUI:
         self._refresh_settings_choices()
         self._update_permission_availability()
         self._update_status_labels()
+        self._update_resource_monitor(self._status_data)
 
     def _sync_theme_class(self, *_args):
         manager = self.Adw.StyleManager.get_default()
@@ -865,6 +887,43 @@ class SafeBoxGUI:
         else:
             self.btn_start.set_sensitive(True)
             self.btn_start.set_label(translate(self.language, "start"))
+        self.btn_import_file.set_sensitive(
+            not busy
+            and not running
+            and ((host_mode and host_mode_ready) or (not host_mode and rootfs_ready))
+        )
+
+    def _update_resource_monitor(self, status):
+        unavailable = translate(self.language, "resource_unavailable")
+        if not status.get("running"):
+            self.cpu_usage_value.set_text(unavailable)
+            self.memory_usage_value.set_text(unavailable)
+            self._last_cpu_sample = None
+            return
+
+        memory_text = format_memory_usage(status.get("memory_usage_bytes"))
+        self.memory_usage_value.set_text(memory_text or unavailable)
+
+        current_usec = status.get("cpu_usage_usec")
+        now = time.monotonic()
+        if type(current_usec) is not int:
+            self.cpu_usage_value.set_text(unavailable)
+            self._last_cpu_sample = None
+            return
+        if self._last_cpu_sample is None:
+            self.cpu_usage_value.set_text(translate(self.language, "resource_sampling"))
+        else:
+            previous_usec, previous_time = self._last_cpu_sample
+            percent = calculate_cpu_usage_percent(
+                current_usec,
+                previous_usec,
+                now - previous_time,
+                status.get("cpu_cores"),
+            )
+            self.cpu_usage_value.set_text(
+                f"{percent:.1f}%" if percent is not None else unavailable
+            )
+        self._last_cpu_sample = (current_usec, now)
 
     def _stop_sandbox(self, *_args):
         if self._busy_stopping:
@@ -928,6 +987,40 @@ class SafeBoxGUI:
         self.refresh_status()
         return False
 
+    def _choose_import_file(self, *_args):
+        if self._busy_starting or self._busy_installing or self._busy_stopping:
+            return
+        chooser = self.Gtk.FileChooserNative.new(
+            translate(self.language, "import_file_title"),
+            self.window,
+            self.Gtk.FileChooserAction.OPEN,
+            translate(self.language, "import_file_accept"),
+            translate(self.language, "cancel"),
+        )
+        chooser.connect("response", self._on_import_file_response)
+        self._import_file_dialog = chooser
+        chooser.show()
+
+    def _on_import_file_response(self, dialog, response):
+        self._import_file_dialog = None
+        if response != self.Gtk.ResponseType.ACCEPT:
+            return
+        selected = dialog.get_file()
+        file_path = selected.get_path() if selected is not None else None
+        if not file_path:
+            self.append_log(
+                translate(self.language, "import_file_local_error"), is_error=True
+            )
+            return
+        self.append_log(
+            translate(
+                self.language,
+                "import_file_starting",
+                name=os.path.basename(file_path),
+            )
+        )
+        self.on_start_sandbox(None, file_path)
+
     def refresh_status(self):
         self._update_status_labels()
         if self._status_refresh_pending:
@@ -949,6 +1042,7 @@ class SafeBoxGUI:
         self._status_data = status or {}
         self._status_diagnostic = diagnostic
         self._update_status_labels()
+        self._update_resource_monitor(self._status_data)
         return False
 
     def _poll_status(self):
@@ -1552,7 +1646,9 @@ class SafeBoxGUI:
         finally:
             GLib.idle_add(reenable_console)
 
-    def on_start_sandbox(self, widget):
+    def on_start_sandbox(self, widget, import_file=None):
+        if self._busy_starting or self._busy_installing or self._busy_stopping:
+            return
         ram_text = self._combo_value(self.ram_combo)
         cpu_text = str(int(self.cpu_combo.get_value()))
         res = self._combo_value(self.res_combo)
@@ -1568,6 +1664,7 @@ class SafeBoxGUI:
         seccomp = "1" if self.chk_seccomp.get_active() else "0"
 
         self.btn_start.set_sensitive(False)
+        self.btn_import_file.set_sensitive(False)
         self._busy_starting = True
         self.btn_start.set_label(translate(self.language, "starting"))
         self.append_log(f"[BAŞLATILIYOR] RAM={ram}GB, CPU={cpu}, Ekran={res}, Seccomp={seccomp}...")
@@ -1592,6 +1689,8 @@ class SafeBoxGUI:
                 net,
                 seccomp,
             ]
+            if import_file:
+                cmd.extend(["--import-file", import_file])
 
             def forward_output(stream, is_error):
                 if stream is None:
