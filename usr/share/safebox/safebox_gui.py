@@ -14,11 +14,15 @@ import time
 
 from safebox_gui_state import (
     DEFAULT_PERMISSIONS,
+    RAM_LIMITS,
+    RESOLUTIONS,
     allowed_cpu_count,
     cpu_list_count,
     get_app_version,
+    load_user_settings,
     resolve_bin,
     runtime_dir,
+    save_user_settings,
     translate,
 )
 
@@ -37,16 +41,28 @@ class SafeBoxGUI:
         self.GLib = GLib
         self.Gdk = Gdk
         self.application = application
-        self.language = "tr"
+        self.user_settings = load_user_settings()
+        self.language = self.user_settings["language"]
+        self._appearance_index = ("system", "dark", "light").index(
+            self.user_settings["theme"]
+        )
         self.version = get_app_version()
         self.dev_mode = False
         self._busy_starting = False
+        self._busy_installing = False
+        self._updating_settings = False
         self.translatable = []
         self.window = Adw.ApplicationWindow(application=application)
         self.window.set_default_size(1040, 720)
         self.window.set_title(f"SafeBox {self.version}")
 
-        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.DEFAULT)
+        Adw.StyleManager.get_default().set_color_scheme(
+            (
+                Adw.ColorScheme.DEFAULT,
+                Adw.ColorScheme.FORCE_DARK,
+                Adw.ColorScheme.FORCE_LIGHT,
+            )[self._appearance_index]
+        )
         self._install_styles()
         Adw.StyleManager.get_default().connect("notify::dark", self._sync_theme_class)
         self._sync_theme_class()
@@ -205,6 +221,11 @@ class SafeBoxGUI:
         self.btn_start.set_halign(Gtk.Align.START)
         self.btn_start.connect("clicked", self.on_start_sandbox)
         hero.append(self.btn_start)
+        self.btn_install_rootfs = Gtk.Button()
+        self._bind(self.btn_install_rootfs, "set_label", "install_rootfs")
+        self.btn_install_rootfs.set_halign(Gtk.Align.START)
+        self.btn_install_rootfs.connect("clicked", self._start_rootfs_install)
+        hero.append(self.btn_install_rootfs)
         page.append(hero)
 
         security = self._preferences_group(page, "security_summary")
@@ -237,24 +258,27 @@ class SafeBoxGUI:
             upper=cpu_count,
             step_increment=1,
             page_increment=1,
-            value=max(1, cpu_count // 2),
+            value=self.user_settings["cpu_limit"],
         )
         self.cpu_combo = Adw.SpinRow.new(adjustment, 1, 0)
         self._bind(self.cpu_combo, "set_title", "cpu")
         self.cpu_combo.set_digits(0)
+        self.cpu_combo.connect("notify::value", self._on_resource_setting_changed)
         resources.add(self.cpu_combo)
         self.ram_combo = self._combo_row(
             resources,
             "memory",
-            ["1 GB", "2 GB", "3 GB", "4 GB", "6 GB", "8 GB"],
-            3,
+            [f"{limit} GB" for limit in RAM_LIMITS],
+            RAM_LIMITS.index(self.user_settings["ram_limit"]),
         )
+        self.ram_combo.connect("notify::selected", self._on_resource_setting_changed)
         self.res_combo = self._combo_row(
             resources,
             "resolution",
-            ["1024x768", "1280x720", "1366x768", "1600x900", "1920x1080"],
-            2,
+            list(RESOLUTIONS),
+            RESOLUTIONS.index(self.user_settings["resolution"]),
         )
+        self.res_combo.connect("notify::selected", self._on_resource_setting_changed)
 
         display = self._preferences_group(page, "display_settings")
         self.hardware_acceleration = Adw.SwitchRow()
@@ -393,11 +417,10 @@ class SafeBoxGUI:
             "set_subtitle",
             "appearance_setting_description",
         )
-        self._appearance_index = 0
         self.appearance_combo.connect(
             "notify::selected", self._on_appearance_selected
         )
-        self._updating_settings = False
+        self._refresh_settings_choices()
         self.pages.add_titled(page, "settings", translate(self.language, "settings"))
 
     def _build_about(self):
@@ -470,12 +493,14 @@ class SafeBoxGUI:
             return
         self.language = "tr" if row.get_selected() == 0 else "en"
         self._update_language()
+        self._save_user_settings()
 
     def _on_appearance_selected(self, row, _property):
         if self._updating_settings:
             return
         self._appearance_index = row.get_selected()
         self._set_theme(self._appearance_index)
+        self._save_user_settings()
 
     def _set_theme(self, selected):
         scheme = (
@@ -484,6 +509,21 @@ class SafeBoxGUI:
             self.Adw.ColorScheme.FORCE_LIGHT,
         )[selected]
         self.Adw.StyleManager.get_default().set_color_scheme(scheme)
+
+    def _on_resource_setting_changed(self, *_args):
+        if not self._updating_settings:
+            self._save_user_settings()
+
+    def _save_user_settings(self):
+        settings = {
+            "language": self.language,
+            "theme": ("system", "dark", "light")[self._appearance_index],
+            "cpu_limit": int(self.cpu_combo.get_value()),
+            "ram_limit": int(self._combo_value(self.ram_combo).split()[0]),
+            "resolution": self._combo_value(self.res_combo),
+        }
+        if not save_user_settings(settings):
+            self.append_log(translate(self.language, "settings_save_failed"))
 
     def _update_language(self):
         for widget, method, key in self.translatable:
@@ -551,10 +591,25 @@ class SafeBoxGUI:
         self.rootfs_badge.set_text(
             translate(self.language, "rootfs_ready" if rootfs_ready else "rootfs_missing")
         )
-        if status.get("running"):
+        busy = self._busy_starting or self._busy_installing
+        self.btn_install_rootfs.set_visible(not rootfs_ready)
+        self.btn_install_rootfs.set_sensitive(not busy and not status.get("running"))
+        self.btn_install_rootfs.set_label(
+            translate(
+                self.language,
+                "installing_rootfs" if self._busy_installing else "install_rootfs",
+            )
+        )
+        if self._busy_installing:
+            self.btn_start.set_sensitive(False)
+            self.btn_start.set_label(translate(self.language, "installing_rootfs"))
+        elif status.get("running"):
             self.btn_start.set_sensitive(False)
             self.btn_start.set_label(translate(self.language, "status_running"))
-        elif not self._busy_starting:
+        elif self._busy_starting:
+            self.btn_start.set_sensitive(False)
+            self.btn_start.set_label(translate(self.language, "starting"))
+        else:
             self.btn_start.set_sensitive(True)
             self.btn_start.set_label(translate(self.language, "start"))
 
@@ -1203,32 +1258,80 @@ class SafeBoxGUI:
     def _on_rootfs_dialog_response(self, dialog, response):
         if response != "setup":
             self._busy_starting = False
-            self.btn_start.set_sensitive(True)
-            self.btn_start.set_label(translate(self.language, "start"))
+            self.refresh_status()
             return
-        self.append_log("[BİLGİ] RootFS kurulumu başlatılıyor...")
+        self._busy_starting = False
+        self._start_rootfs_install()
+
+    def _start_rootfs_install(self, *_args):
+        if self._busy_installing:
+            return
+        if not shutil.which("pkexec"):
+            self.append_log(
+                translate(
+                    self.language,
+                    "rootfs_install_unavailable",
+                    code=127,
+                    error="pkexec not found",
+                )
+            )
+            self.refresh_status()
+            return
+        if not shutil.which("safebox-setup"):
+            self.append_log(
+                translate(
+                    self.language,
+                    "rootfs_install_unavailable",
+                    code=127,
+                    error="safebox-setup not found",
+                )
+            )
+            self.refresh_status()
+            return
+
+        self._busy_installing = True
+        self.btn_start.set_sensitive(False)
+        self.btn_start.set_label(translate(self.language, "installing_rootfs"))
+        self.btn_install_rootfs.set_sensitive(False)
+        self.btn_install_rootfs.set_label(translate(self.language, "installing_rootfs"))
+        self.append_log(translate(self.language, "rootfs_install_started"))
+        self.nav_list.select_row(self.nav_rows[3])
 
         def setup_thread():
-            setup_cmd = ["pkexec", resolve_bin("safebox-setup"), "--yes"]
             try:
-                rc = subprocess.run(setup_cmd).returncode
-            except Exception as e:
-                self.GLib.idle_add(self.append_log, f"[HATA] Kurulum başlatılamadı: {e}")
-                rc = 1
-
-            def on_setup_done():
-                self._busy_starting = False
-                self.btn_start.set_sensitive(True)
-                self.btn_start.set_label(translate(self.language, "start"))
-                if rc == 0:
-                    self.append_log("[BİLGİ] Kurulum başarıyla tamamlandı. Yeniden başlatabilirsiniz.")
-                else:
-                    self.append_log(f"[HATA] Kurulum başarısız oldu (Hata kodu: {rc}).")
-                self.refresh_status()
-
-            self.GLib.idle_add(on_setup_done)
+                process = subprocess.Popen(
+                    ["pkexec", "safebox-setup", "--yes"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                )
+                if process.stdout is not None:
+                    for line in process.stdout:
+                        self.GLib.idle_add(self.append_log, line.rstrip("\r\n"))
+                returncode = process.wait()
+            except OSError as error:
+                self.GLib.idle_add(
+                    self.append_log,
+                    translate(
+                        self.language,
+                        "rootfs_install_unavailable",
+                        code=127,
+                        error=str(error),
+                    ),
+                )
+                returncode = 127
+            self.GLib.idle_add(self._finish_rootfs_install, returncode)
 
         threading.Thread(target=setup_thread, daemon=True).start()
+
+    def _finish_rootfs_install(self, returncode):
+        self._busy_installing = False
+        key = "rootfs_install_success" if returncode == 0 else "rootfs_install_failure"
+        self.append_log(translate(self.language, key, code=returncode))
+        self.refresh_status()
 
 
 def main():

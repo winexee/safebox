@@ -1,10 +1,16 @@
 """Display-independent configuration and localization helpers for SafeBox."""
 
 import gzip
+import json
 import multiprocessing
 import os
 import re
+import tempfile
 from dataclasses import dataclass
+
+
+RAM_LIMITS = (1, 2, 3, 4, 6, 8)
+RESOLUTIONS = ("1024x768", "1280x720", "1366x768", "1600x900", "1920x1080")
 
 
 @dataclass(frozen=True)
@@ -36,6 +42,13 @@ TRANSLATIONS = {
         "hero_description": "A disposable desktop isolated from your personal files.",
         "start": "Start Sandbox",
         "starting": "Starting sandbox…",
+        "install_rootfs": "Install RootFS",
+        "installing_rootfs": "Installing RootFS…",
+        "rootfs_install_started": "RootFS setup started. Progress is shown in Console & Diagnostics.",
+        "rootfs_install_success": "RootFS setup completed successfully (exit code: {code}).",
+        "rootfs_install_failure": "RootFS setup failed (exit code: {code}).",
+        "rootfs_install_unavailable": "Could not start RootFS setup (exit code: {code}): {error}",
+        "settings_save_failed": "Could not save launcher settings.",
         "security_summary": "Security at a glance",
         "privacy": "Personal privacy",
         "privacy_description": "Your home files stay outside the sandbox.",
@@ -120,6 +133,13 @@ TRANSLATIONS = {
         "hero_description": "Kişisel dosyalarınızdan yalıtılmış, geçici bir masaüstü.",
         "start": "Sanal Alanı Başlat",
         "starting": "Sanal alan başlatılıyor…",
+        "install_rootfs": "RootFS Kur",
+        "installing_rootfs": "RootFS kuruluyor…",
+        "rootfs_install_started": "RootFS kurulumu başladı. İlerleme Konsol ve Tanılama bölümünde gösteriliyor.",
+        "rootfs_install_success": "RootFS kurulumu başarıyla tamamlandı (çıkış kodu: {code}).",
+        "rootfs_install_failure": "RootFS kurulumu başarısız oldu (çıkış kodu: {code}).",
+        "rootfs_install_unavailable": "RootFS kurulumu başlatılamadı (çıkış kodu: {code}): {error}",
+        "settings_save_failed": "Başlatıcı ayarları kaydedilemedi.",
         "security_summary": "Güvenlik özeti",
         "privacy": "Kişisel gizlilik",
         "privacy_description": "Ev dizininiz sanal alanın dışında kalır.",
@@ -188,6 +208,93 @@ TRANSLATIONS = {
         "sandbox_ready_log": "SafeBox hazır (sürüm: {version}).",
     },
 }
+
+
+def default_user_settings():
+    """Return safe launcher preferences without any sandbox permission state."""
+    return {
+        "language": "tr",
+        "theme": "system",
+        "cpu_limit": max(1, allowed_cpu_count() // 2),
+        "ram_limit": 4,
+        "resolution": "1366x768",
+    }
+
+
+def _settings_path(config_home=None):
+    if config_home is None:
+        config_home = os.environ.get("XDG_CONFIG_HOME")
+        if not config_home:
+            config_home = os.path.expanduser("~/.config")
+    return os.path.join(config_home, "safebox", "settings.json")
+
+
+def _validated_settings(settings):
+    defaults = default_user_settings()
+    if not isinstance(settings, dict):
+        return defaults
+
+    language = settings.get("language")
+    theme = settings.get("theme")
+    cpu_limit = settings.get("cpu_limit")
+    ram_limit = settings.get("ram_limit")
+    resolution = settings.get("resolution")
+    if language not in ("tr", "en"):
+        language = defaults["language"]
+    if theme not in ("system", "dark", "light"):
+        theme = defaults["theme"]
+    if isinstance(cpu_limit, bool) or not isinstance(cpu_limit, int):
+        cpu_limit = defaults["cpu_limit"]
+    if not 1 <= cpu_limit <= max(1, allowed_cpu_count()):
+        cpu_limit = defaults["cpu_limit"]
+    if isinstance(ram_limit, bool) or not isinstance(ram_limit, int):
+        ram_limit = defaults["ram_limit"]
+    if ram_limit not in RAM_LIMITS:
+        ram_limit = defaults["ram_limit"]
+    if resolution not in RESOLUTIONS:
+        resolution = defaults["resolution"]
+    return {
+        "language": language,
+        "theme": theme,
+        "cpu_limit": cpu_limit,
+        "ram_limit": ram_limit,
+        "resolution": resolution,
+    }
+
+
+def load_user_settings(config_home=None):
+    """Load allowlisted, validated launcher preferences; ignore permission fields."""
+    try:
+        with open(_settings_path(config_home), "r", encoding="utf-8") as settings_file:
+            settings = json.load(settings_file)
+    except (OSError, ValueError, UnicodeError):
+        return default_user_settings()
+    return _validated_settings(settings)
+
+
+def save_user_settings(settings, config_home=None):
+    """Atomically save only validated, non-security-sensitive launcher preferences."""
+    path = _settings_path(config_home)
+    directory = os.path.dirname(path)
+    temporary_path = None
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=directory, prefix=".settings-", delete=False
+        ) as settings_file:
+            temporary_path = settings_file.name
+            os.chmod(temporary_path, 0o600)
+            json.dump(_validated_settings(settings), settings_file, indent=2)
+            settings_file.write("\n")
+        os.replace(temporary_path, path)
+        return True
+    except OSError:
+        if temporary_path:
+            try:
+                os.unlink(temporary_path)
+            except OSError:
+                pass
+        return False
 
 
 def translate(language, key, **values):

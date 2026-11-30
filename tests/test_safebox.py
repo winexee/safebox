@@ -23,6 +23,84 @@ if SHARE_DIR not in sys.path:
 import safebox_gui_state
 
 
+class TestSafeBoxUserSettings(unittest.TestCase):
+    def test_save_and_load_user_settings_from_xdg_config(self):
+        with tempfile.TemporaryDirectory() as config_home:
+            previous = os.environ.get("XDG_CONFIG_HOME")
+            os.environ["XDG_CONFIG_HOME"] = config_home
+            try:
+                expected = {
+                    "language": "en",
+                    "theme": "dark",
+                    "cpu_limit": 1,
+                    "ram_limit": 6,
+                    "resolution": "1920x1080",
+                }
+                self.assertTrue(safebox_gui_state.save_user_settings(expected))
+                self.assertEqual(safebox_gui_state.load_user_settings(), expected)
+            finally:
+                if previous is None:
+                    os.environ.pop("XDG_CONFIG_HOME", None)
+                else:
+                    os.environ["XDG_CONFIG_HOME"] = previous
+
+    def test_corrupt_or_invalid_settings_fall_back_to_defaults(self):
+        with tempfile.TemporaryDirectory() as config_home:
+            settings_dir = os.path.join(config_home, "safebox")
+            os.makedirs(settings_dir)
+            settings_path = os.path.join(settings_dir, "settings.json")
+            defaults = safebox_gui_state.default_user_settings()
+            with open(settings_path, "w", encoding="utf-8") as settings_file:
+                settings_file.write("{invalid json")
+            self.assertEqual(safebox_gui_state.load_user_settings(config_home), defaults)
+
+            with open(settings_path, "w", encoding="utf-8") as settings_file:
+                json.dump(
+                    {
+                        "language": "xx",
+                        "theme": "neon",
+                        "cpu_limit": 0,
+                        "ram_limit": 99,
+                        "resolution": "not-a-resolution",
+                    },
+                    settings_file,
+                )
+            self.assertEqual(safebox_gui_state.load_user_settings(config_home), defaults)
+
+    def test_settings_ignore_injected_security_permissions(self):
+        with tempfile.TemporaryDirectory() as config_home:
+            settings_dir = os.path.join(config_home, "safebox")
+            os.makedirs(settings_dir)
+            settings_path = os.path.join(settings_dir, "settings.json")
+            injected = {
+                "language": "en",
+                "theme": "light",
+                "cpu_limit": 1,
+                "ram_limit": 2,
+                "resolution": "1024x768",
+                "network": True,
+                "audio": True,
+                "shared_folder": True,
+                "seccomp": False,
+            }
+            with open(settings_path, "w", encoding="utf-8") as settings_file:
+                json.dump(injected, settings_file)
+            loaded = safebox_gui_state.load_user_settings(config_home)
+            self.assertEqual(
+                loaded,
+                {
+                    "language": "en",
+                    "theme": "light",
+                    "cpu_limit": 1,
+                    "ram_limit": 2,
+                    "resolution": "1024x768",
+                },
+            )
+            self.assertTrue(safebox_gui_state.save_user_settings(injected, config_home))
+            with open(settings_path, encoding="utf-8") as settings_file:
+                self.assertEqual(set(json.load(settings_file)), set(loaded))
+
+
 def find_rust_binary(name):
     for rel in (f"target/release/{name}", f"target/debug/{name}"):
         p = os.path.join(REPO_ROOT, rel)
@@ -202,7 +280,7 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         self.assertIn("query_core_status", gui_text)
         self.assertIn("_allowed_cpu_count", gui_text)
         self.assertNotIn('"/var/lib/safebox/rootfs/.safebox-rootfs-complete"', gui_text)
-        self.assertIn('resolve_bin("safebox-setup"), "--yes"', gui_text)
+        self.assertIn('["pkexec", "safebox-setup", "--yes"]', gui_text)
         self.assertIn("query_core_status", gui_text)
         self.assertFalse(safebox_gui_state.DEFAULT_PERMISSIONS.network)
         self.assertFalse(safebox_gui_state.DEFAULT_PERMISSIONS.audio)
