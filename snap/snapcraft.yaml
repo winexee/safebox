@@ -1,12 +1,13 @@
 name: safebox
-version: '1.7.30'
+version: '2.0.0'
 title: SafeBox
-summary: Cinnamon 2D sandbox desktop with GTK3 controls
+summary: Read-only host sandbox desktop with GTK4 and Libadwaita controls
 description: |
-  SafeBox is a Rust-powered Bubblewrap sandbox with an isolated Cinnamon 2D
-  desktop running inside Xephyr. It provides namespace isolation, Seccomp BPF,
-  Cgroup v2 resource limits, and a GTK3 control center. Guest filesystem
-  changes are ephemeral and discarded when the session exits.
+  SafeBox is a Rust-powered Bubblewrap sandbox with an Instant Host Read-Only
+  mode that starts without a RootFS download. Choose Openbox, IceWM, XFCE, or
+  Cinnamon inside Xephyr, with Cinnamon 2D available in Isolated RootFS mode.
+  It provides namespace isolation, Seccomp BPF, Cgroup v2 resource limits, and
+  a GTK4/Libadwaita control center.
 
 license: MIT
 website: https://github.com/winexee/safebox

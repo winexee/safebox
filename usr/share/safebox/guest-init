@@ -11,6 +11,8 @@ export LC_ALL=C.UTF-8
 export XDG_SESSION_TYPE=x11
 export LIBGL_ALWAYS_SOFTWARE=1
 export CINNAMON_SOFTWARE_RENDERING=1
+export GTK_ENABLE_ANIMATIONS=0
+export GSK_RENDERER=cairo
 export GIO_USE_VFS=local
 export GVFS_DISABLE_FUSE=1
 
@@ -56,6 +58,55 @@ if [ "$selected_desktop" != "terminal" ]; then
         printf 'Selected desktop %s is unavailable; using terminal. / Seçilen masaüstü %s kullanılamıyor; terminal kullanılacak.\n' \
             "$selected_desktop" "$selected_desktop" >&2
         selected_desktop=terminal
+    fi
+fi
+
+if [ "$selected_desktop" = "openbox" ]; then
+    openbox_menu="$HOME/.config/openbox/menu.xml"
+    if [ ! -e "$openbox_menu" ]; then
+        terminal_command=""
+        for candidate in x-terminal-emulator xterm gnome-terminal; do
+            if command -v "$candidate" >/dev/null 2>&1; then
+                terminal_command="$candidate"
+                break
+            fi
+        done
+
+        file_manager_command=""
+        for candidate in thunar nemo pcmanfm nautilus; do
+            if command -v "$candidate" >/dev/null 2>&1; then
+                file_manager_command="$candidate"
+                break
+            fi
+        done
+
+        browser_command=""
+        for candidate in firefox chromium chromium-browser google-chrome epiphany; do
+            if command -v "$candidate" >/dev/null 2>&1; then
+                browser_command="$candidate"
+                break
+            fi
+        done
+
+        mkdir -p "$HOME/.config/openbox"
+        {
+            printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>'
+            printf '%s\n' '<openbox_menu xmlns="http://openbox.org/3.4/menu">'
+            printf '%s\n' '  <menu id="root-menu" label="SafeBox">'
+            if [ -n "$terminal_command" ]; then
+                printf '    <item label="Terminal"><action name="Execute"><command>%s</command></action></item>\n' "$terminal_command"
+            fi
+            if [ -n "$file_manager_command" ]; then
+                printf '    <item label="File Manager"><action name="Execute"><command>%s</command></action></item>\n' "$file_manager_command"
+            fi
+            if [ -n "$browser_command" ]; then
+                printf '    <item label="Web Browser"><action name="Execute"><command>%s</command></action></item>\n' "$browser_command"
+            fi
+            printf '%s\n' '    <separator/>'
+            printf '%s\n' '    <item label="Exit Session"><action name="Exit"/></item>'
+            printf '%s\n' '  </menu>'
+            printf '%s\n' '</openbox_menu>'
+        } > "$openbox_menu"
     fi
 fi
 

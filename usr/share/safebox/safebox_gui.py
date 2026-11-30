@@ -61,6 +61,8 @@ class SafeBoxGUI:
         self._busy_starting = False
         self._busy_installing = False
         self._updating_settings = False
+        self._status_data = {}
+        self._status_refresh_pending = False
         self._status_diagnostic = None
         self._last_status_diagnostic = None
         self._last_status_diagnostic_language = None
@@ -579,7 +581,7 @@ class SafeBoxGUI:
             return
         self._save_user_settings()
         self._update_permission_availability()
-        self._update_status_labels()
+        self.refresh_status()
 
     def _update_permission_availability(self):
         host_mode = self.sandbox_mode_combo.get_selected() == 0
@@ -689,7 +691,7 @@ class SafeBoxGUI:
         return model.get_string(row.get_selected()) if row.get_selected() >= 0 else None
 
     def _update_status_labels(self):
-        status = self.query_core_status() or {}
+        status = self._status_data
         self.status_badge.set_text(
             translate(self.language, "status_running" if status.get("running") else "status_ready")
         )
@@ -747,9 +749,29 @@ class SafeBoxGUI:
 
     def refresh_status(self):
         self._update_status_labels()
+        if self._status_refresh_pending:
+            return
+        self._status_refresh_pending = True
+
+        def refresh_thread():
+            try:
+                status, diagnostic = self._query_core_status_with_diagnostic()
+            except Exception as error:
+                status = None
+                diagnostic = ("core_status_failed", {"reason": str(error)})
+            self.GLib.idle_add(self._finish_status_refresh, status, diagnostic)
+
+        threading.Thread(target=refresh_thread, daemon=True).start()
+
+    def _finish_status_refresh(self, status, diagnostic):
+        self._status_refresh_pending = False
+        self._status_data = status or {}
+        self._status_diagnostic = diagnostic
+        self._update_status_labels()
+        return False
 
     def _poll_status(self):
-        self._update_status_labels()
+        self.refresh_status()
         return True
 
     def _copy_log(self, button):
@@ -796,11 +818,14 @@ class SafeBoxGUI:
 
     def query_core_status(self):
         """Query structured runtime and RootFS status from safebox-core status --json."""
-        self._status_diagnostic = None
+        status, diagnostic = self._query_core_status_with_diagnostic()
+        self._status_diagnostic = diagnostic
+        return status
+
+    def _query_core_status_with_diagnostic(self):
         core_bin = resolve_bin("safebox-core")
         if not os.path.isfile(core_bin) or not os.access(core_bin, os.X_OK):
-            self._status_diagnostic = ("core_binary_missing", {})
-            return None
+            return None, ("core_binary_missing", {})
         try:
             res = subprocess.run(
                 [core_bin, "status", "--json"],
@@ -809,49 +834,43 @@ class SafeBoxGUI:
                 timeout=2,
             )
         except subprocess.TimeoutExpired:
-            self._status_diagnostic = (
+            return None, (
                 "core_status_failed",
                 {"reason": "status command timed out"},
             )
-            return None
         except OSError as error:
-            self._status_diagnostic = (
-                "core_status_failed",
-                {"reason": str(error)},
-            )
-            return None
+            return None, ("core_status_failed", {"reason": str(error)})
         if res.returncode != 0:
-            self._status_diagnostic = (
+            return None, (
                 "core_status_failed",
                 {"reason": f"exit code {res.returncode}: {res.stderr.strip()}"},
             )
-            return None
         try:
             data = json.loads(res.stdout)
         except json.JSONDecodeError as error:
-            self._status_diagnostic = (
+            return None, (
                 "core_status_failed",
                 {"reason": f"invalid JSON: {error}"},
             )
-            return None
         if not isinstance(data, dict):
-            self._status_diagnostic = (
+            return None, (
                 "core_status_failed",
                 {"reason": "status JSON is not an object"},
             )
-            return None
         host_mode_ready, missing_tools = parse_host_mode_status(data)
         if host_mode_ready is None:
-            self._status_diagnostic = ("core_status_outdated", {})
+            diagnostic = ("core_status_outdated", {})
         elif not host_mode_ready:
             if missing_tools:
-                self._status_diagnostic = (
+                diagnostic = (
                     "host_mode_requirements_missing",
                     {"requirements": ", ".join(missing_tools)},
                 )
             else:
-                self._status_diagnostic = ("host_mode_missing_unknown", {})
-        return data
+                diagnostic = ("host_mode_missing_unknown", {})
+        else:
+            diagnostic = None
+        return data, diagnostic
 
     def _find_running_sandbox_pid(self, retries=1, status_out=None):
         bwrap_json = os.path.join(get_runtime_dir(), "safebox-bwrap.json")

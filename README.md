@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
-[![Release](https://img.shields.io/badge/Release-v1.7.30-brightgreen.svg)](https://github.com/winexee/safebox/releases)
+[![Release](https://img.shields.io/badge/Release-v2.0.0-brightgreen.svg)](https://github.com/winexee/safebox/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.75+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
@@ -11,6 +11,8 @@
 🌐 **[English Documentation (README.en.md)](README.en.md)** | 🏗️ **[Mimari ve Geliştirici Rehberi (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)**
 
 SafeBox, Linux üzerinde şüpheli dosyaları incelemek, güvenli ortamda gezinmek ve ana sistem dosya yapısını korumak için geliştirilmiş, **Rust** çekirdekli ve **Bubblewrap** tabanlı bir **konteyner (namespace)** sanal alanıdır.
+
+**v2.0.0:** RootFS indirmeden başlayan Anında Salt Okunur Ana Sistem modu (0 MB), Openbox/IceWM/XFCE/Cinnamon masaüstü seçimi ve GTK4/Libadwaita kontrol merkezi.
 
 > ⚠️ **UYARI - İzolasyon Sınırları:** SafeBox bir "Sanal Makine (VM)" DEĞİLDİR. Tam donanım izolasyonu sağlamaz ve çekirdeği ana sistemle paylaşır. GPU düğümleri (`/dev/dri`, NVIDIA) ve ana sistem X11 ekranı aktarılmaz. Salt Okunur Ana Sistem modu seçili sistem yollarını salt okunur bağlar; ev dizini, `/tmp`, `/var` ve `/run` Xephyr (`-nolisten tcp`) içinde geçicidir.
 

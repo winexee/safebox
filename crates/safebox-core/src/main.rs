@@ -627,7 +627,7 @@ fn launch_and_wait_xephyr(guard: &mut RuntimeGuard, disp: &str, resolution: &str
     let sock_path = PathBuf::from(format!("/tmp/.X11-unix/X{num}"));
     let mut ready = false;
 
-    for i in 1..=50 {
+    for i in 1..=100 {
         match child.try_wait() {
             Ok(Some(status)) => {
                 guard.log_line(&format!(
@@ -662,7 +662,7 @@ fn launch_and_wait_xephyr(guard: &mut RuntimeGuard, disp: &str, resolution: &str
                 break;
             }
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(50));
     }
 
     guard.xephyr = Some(child);

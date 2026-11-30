@@ -4,8 +4,8 @@ version = 3
 
 [[package]]
 name = "safebox-core"
-version = "1.7.30"
+version = "2.0.0"
 
 [[package]]
 name = "safebox-setup"
-version = "1.7.30"
+version = "2.0.0"

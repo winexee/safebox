@@ -162,6 +162,45 @@ class TestSafeBoxStatusHelpers(unittest.TestCase):
                         safebox_gui_state.resolve_bin("safebox-setup"), path_setup
                     )
 
+    def test_status_refresh_runs_query_in_background_and_applies_on_idle(self):
+        gui = safebox_gui.SafeBoxGUI.__new__(safebox_gui.SafeBoxGUI)
+        gui._status_refresh_pending = False
+        gui._status_data = {}
+        gui._status_diagnostic = None
+        idle_calls = []
+        gui.GLib = type(
+            "FakeGLib",
+            (),
+            {"idle_add": staticmethod(lambda *args: idle_calls.append(args))},
+        )
+        gui._update_status_labels = mock.Mock()
+        gui._query_core_status_with_diagnostic = mock.Mock(
+            return_value=({"running": False}, None)
+        )
+
+        with mock.patch.object(safebox_gui.threading, "Thread") as thread_class:
+            gui.refresh_status()
+
+        thread_class.assert_called_once()
+        thread_class.return_value.start.assert_called_once()
+        self.assertTrue(thread_class.call_args.kwargs["daemon"])
+        self.assertTrue(gui._status_refresh_pending)
+        gui._update_status_labels.assert_called_once()
+
+        worker = thread_class.call_args.kwargs["target"]
+        worker()
+        self.assertEqual(len(idle_calls), 1)
+        self.assertIs(idle_calls[0][0].__self__, gui)
+        self.assertIs(
+            idle_calls[0][0].__func__,
+            safebox_gui.SafeBoxGUI._finish_status_refresh,
+        )
+        self.assertEqual(idle_calls[0][1:], ({"running": False}, None))
+
+        gui._finish_status_refresh(*idle_calls[0][1:])
+        self.assertEqual(gui._status_data, {"running": False})
+        self.assertFalse(gui._status_refresh_pending)
+
 
 class TestSafeBoxConsoleErrorFormatting(unittest.TestCase):
     def test_error_line_detection(self):
@@ -308,6 +347,13 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         for crate in ("safebox-core", "safebox-setup"):
             with open(os.path.join(REPO_ROOT, "crates", crate, "Cargo.toml"), encoding="utf-8") as fh:
                 self.assertIn(f'version = "{expected_ver}"', fh.read())
+
+        with open(os.path.join(REPO_ROOT, "Cargo.lock"), encoding="utf-8") as fh:
+            lock_text = fh.read()
+        self.assertIn(f'version = "{expected_ver}"', lock_text)
+
+        with open(os.path.join(REPO_ROOT, "packaging", "arch", "PKGBUILD"), encoding="utf-8") as fh:
+            self.assertIn(f"pkgver={expected_ver}", fh.read())
 
         with open(os.path.join(REPO_ROOT, "snap", "snapcraft.yaml"), encoding="utf-8") as fh:
             snap_text = fh.read()

@@ -1,6 +1,6 @@
 [package]
 name = "safebox-core"
-version = "1.7.30"
+version = "2.0.0"
 edition = "2021"
 description = "Hardened Bubblewrap/Xephyr/Seccomp sandbox engine for SafeBox"
 license = "MIT"
