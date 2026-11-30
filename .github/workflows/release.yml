@@ -1,0 +1,52 @@
+name: SafeBox Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish Debian package
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Debian packaging and Rust build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            debhelper \
+            dpkg-dev \
+            build-essential \
+            cargo \
+            rustc
+
+      - name: Set up stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Fetch locked Cargo dependencies
+        run: cargo fetch --locked
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Build Debian package
+        run: dpkg-buildpackage -us -uc -b
+
+      - name: Collect package and generate checksums
+        run: |
+          rm -rf dist
+          mkdir -p dist
+          cp ../safebox_*.deb dist/
+          cd dist
+          sha256sum *.deb > SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.deb dist/SHA256SUMS --generate-notes
