@@ -147,7 +147,30 @@ cleanup_guest() {
 trap cleanup_guest EXIT INT TERM
 
 mkdir -p /run/dbus
-SYS_DBUS_PID="$(dbus-daemon --session --address=unix:path=/run/dbus/system_bus_socket --fork --nopidfile --print-pid --syslog-only)"
+for dbus_tool in dbus-daemon dbus-run-session; do
+    if ! command -v "$dbus_tool" >/dev/null 2>&1; then
+        printf '[ERROR] Required D-Bus tool is missing: %s. / [HATA] Gerekli D-Bus aracı bulunamadı: %s.\n' \
+            "$dbus_tool" "$dbus_tool" >&2
+        exit 127
+    fi
+done
+
+if ! SYS_DBUS_PID="$(dbus-daemon --session --address=unix:path=/run/dbus/system_bus_socket --fork --nopidfile --print-pid --syslog-only)"; then
+    printf '[ERROR] System D-Bus could not start. / [HATA] Sistem D-Bus başlatılamadı.\n' >&2
+    exit 1
+fi
+
+run_guest_session() {
+    local status
+    if dbus-run-session -- "$@"; then
+        return 0
+    else
+        status=$?
+    fi
+    printf '[ERROR] Desktop session "%s" failed to start (exit code %d). / [HATA] "%s" masaüstü oturumu başlatılamadı (çıkış kodu %d).\n' \
+        "$selected_desktop" "$status" "$selected_desktop" "$status" >&2
+    return "$status"
+}
 
 if [ "$selected_desktop" = "cinnamon" ]; then
     # Apply Cinnamon defaults inside the session D-Bus before starting Cinnamon 2D.
@@ -162,7 +185,7 @@ dconf write /org/cinnamon/desktop/interface/icon-theme "'Adwaita'" || true
 exec cinnamon-session --session cinnamon2d
 EOF
     chmod +x /tmp/.guest-session.sh
-    dbus-run-session -- /tmp/.guest-session.sh
+    run_guest_session /tmp/.guest-session.sh
 else
-    dbus-run-session -- "${session_command[@]}"
+    run_guest_session "${session_command[@]}"
 fi

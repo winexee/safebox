@@ -165,20 +165,26 @@ pub fn resolve_default_share_dir() -> PathBuf {
         }
     }
     if let Ok(exe) = env::current_exe() {
-        if let Ok(canon) = std::fs::canonicalize(&exe) {
-            for ancestor in canon.ancestors().take(4) {
-                let installed_share = ancestor.join("share/safebox");
-                if installed_share.is_dir() {
-                    return installed_share;
-                }
-                let repo_share = ancestor.join("usr/share/safebox");
-                if repo_share.is_dir() {
-                    return repo_share;
-                }
-            }
+        if let Some(share_dir) = resolve_share_dir_from_executable(&exe) {
+            return share_dir;
         }
     }
     PathBuf::from("/usr/share/safebox")
+}
+
+fn resolve_share_dir_from_executable(exe: &Path) -> Option<PathBuf> {
+    let canonical_exe = std::fs::canonicalize(exe).ok()?;
+    for ancestor in canonical_exe.ancestors().take(8) {
+        for candidate in [
+            ancestor.join("share/safebox"),
+            ancestor.join("usr/share/safebox"),
+        ] {
+            if candidate.join("guest-init").is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 pub fn parse_args<I, S>(args: I) -> Result<CliAction, String>
@@ -446,6 +452,40 @@ pub fn validate_rootfs(rootfs: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::{env, fs, process};
+
+    fn make_file(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn resolves_guest_assets_from_installed_and_checkout_layouts() {
+        let tmp = env::temp_dir().join(format!("safebox_share_resolution_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let installed_bin = tmp.join("installed/bin/safebox-core");
+        let installed_share = tmp.join("installed/share/safebox");
+        make_file(&installed_bin);
+        make_file(&installed_share.join("guest-init"));
+        assert_eq!(
+            resolve_share_dir_from_executable(&installed_bin),
+            Some(installed_share)
+        );
+
+        let checkout_bin = tmp.join("checkout/target/release/safebox-core");
+        let checkout_share = tmp.join("checkout/usr/share/safebox");
+        make_file(&checkout_bin);
+        make_file(&checkout_share.join("guest-init"));
+        assert_eq!(
+            resolve_share_dir_from_executable(&checkout_bin),
+            Some(checkout_share)
+        );
+
+        let _ = fs::remove_dir_all(tmp);
+    }
 
     #[test]
     fn parses_defaults_and_flags() {

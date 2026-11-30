@@ -92,6 +92,10 @@ fn cli_help_version_and_invalid_inputs() {
         .output()
         .unwrap();
     assert_eq!(out_rootfs.status.code(), Some(105));
+    assert!(
+        String::from_utf8_lossy(&out_rootfs.stderr).contains("[HATA]"),
+        "missing RootFS failure should be written to stderr"
+    );
 
     let status_out = Command::new(&bin)
         .args([
@@ -161,6 +165,7 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
              disp=\"${{1#:}}\"\n\
              touch \"/tmp/.X${{disp}}-lock\" \"/tmp/.X11-unix/X${{disp}}\"\n\
              trap \"exit 0\" TERM INT\n\
+             if [ \"${{MOCK_XEPHYR_CRASH:-0}}\" = \"1\" ]; then echo 'mock Xephyr startup failure' >&2; sleep 0.6; exit 23; fi\n\
              if [ \"${{MOCK_XEPHYR_AUTO_CLOSE:-0}}\" = \"1\" ]; then sleep 0.6; exit 0; fi\n\
              while true; do sleep 0.1; done\n",
             trace_dir.join("xephyr_args").display()
@@ -188,6 +193,7 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
              echo \"$*\" > \"{}\"\n\
              echo \"FD7_BYTES=$(wc -c <&7 2>/dev/null || echo ERR)\" > \"{}\"\n\
              echo '{{\"child-pid\": 99999}}' >&8 2>/dev/null || echo 'FD8=ERR' >> \"{}\"\n\
+             if [ \"${{MOCK_BWRAP_FAIL:-0}}\" = \"1\" ]; then echo 'mock bwrap mount failed' >&2; exit 42; fi\n\
              if [ \"${{MOCK_BWRAP_SLEEP:-0}}\" = \"1\" ]; then sleep 3; fi\n\
              exit 0\n",
             trace_dir.join("bwrap_args").display(),
@@ -244,6 +250,18 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
         cmd.output().unwrap()
     };
 
+    // Missing guest assets fail before Xephyr starts and explain the missing entry.
+    let missing_share_cmd = format!(
+        "\"{}\" --mode host --share-dir \"{}\" 2 2 1280x720 0 0 0 1",
+        bin.display(),
+        tmp.join("missing_share").display()
+    );
+    let missing_share_out = run_in_bwrap(&[], &missing_share_cmd);
+    assert_eq!(missing_share_out.status.code(), Some(103));
+    let missing_share_stderr = String::from_utf8_lossy(&missing_share_out.stderr);
+    assert!(missing_share_stderr.contains("[HATA]"));
+    assert!(missing_share_stderr.contains("guest-init"));
+
     // 1. Happy path with Seccomp=1, NET=0, FD 7/8 transfer, and cleanup verification
     let out1 = run_in_bwrap(&[], &base_cmd);
     assert_eq!(
@@ -269,14 +287,33 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
     assert!(!xdg.join("safebox/safebox-core.pid").exists());
     assert!(!xdg.join("safebox/safebox-seccomp.bpf").exists());
 
-    // 2. Xephyr window close -> clean exit 0
+    // 2. Child bwrap stderr is forwarded live to safebox-core stderr.
+    let out_bwrap_error = run_in_bwrap(&[("MOCK_BWRAP_FAIL", "1")], &base_cmd);
+    assert_eq!(out_bwrap_error.status.code(), Some(107));
+    assert!(
+        String::from_utf8_lossy(&out_bwrap_error.stderr).contains("mock bwrap mount failed"),
+        "child diagnostic missing from stderr: {}",
+        String::from_utf8_lossy(&out_bwrap_error.stderr)
+    );
+
+    // 3. Xephyr crash -> explicit failure and forwarded diagnostics.
+    let out_xephyr_error = run_in_bwrap(
+        &[("MOCK_XEPHYR_CRASH", "1"), ("MOCK_BWRAP_SLEEP", "1")],
+        &base_cmd,
+    );
+    assert_eq!(out_xephyr_error.status.code(), Some(102));
+    let xephyr_stderr = String::from_utf8_lossy(&out_xephyr_error.stderr);
+    assert!(xephyr_stderr.contains("mock Xephyr startup failure"));
+    assert!(xephyr_stderr.contains("Xephyr beklenmedik biçimde kapandı"));
+
+    // 4. Xephyr window close -> clean exit 0
     let out2 = run_in_bwrap(
         &[("MOCK_XEPHYR_AUTO_CLOSE", "1"), ("MOCK_BWRAP_SLEEP", "1")],
         &base_cmd,
     );
     assert_eq!(out2.status.code(), Some(0));
 
-    // 3. Concurrent flock collision -> exit 106
+    // 5. Concurrent flock collision -> exit 106
     let flock_script = format!(
         "mkdir -p \"{rt}\"; (exec 9>\"{rt}/safebox.lock\"; flock -x 9; sleep 1.5) & LPID=$!; \
          sleep 0.2; {cmd}; RC=$?; wait $LPID 2>/dev/null || true; exit $RC",

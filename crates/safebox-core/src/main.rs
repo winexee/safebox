@@ -7,7 +7,7 @@ mod sys;
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
@@ -46,6 +46,9 @@ impl EngineLog {
     }
 
     fn line(&mut self, msg: &str) {
+        if is_error_message(msg) {
+            eprintln!("{msg}");
+        }
         let _ = writeln!(self.file, "{msg}");
         let _ = self.file.flush();
     }
@@ -55,11 +58,51 @@ impl EngineLog {
     }
 }
 
+fn is_error_message(msg: &str) -> bool {
+    msg.starts_with("[HATA]") || msg.starts_with("[ERROR]")
+}
+
+fn log_early_error(path: &Path, msg: &str) {
+    if let Some(mut log) = EngineLog::open_append(path) {
+        log.line(msg);
+    } else {
+        eprintln!("{msg}");
+    }
+}
+
+fn forward_stderr<R>(
+    stderr: R,
+    component: &'static str,
+    log_file: Option<File>,
+) -> thread::JoinHandle<()>
+where
+    R: Read + Send + 'static,
+{
+    thread::spawn(move || {
+        let mut log_file = log_file;
+        for line in BufReader::new(stderr).lines() {
+            let diagnostic = match line {
+                Ok(line) => format!("[ERROR] {component}: {line}"),
+                Err(error) => {
+                    eprintln!("[ERROR] {component} stderr could not be read: {error}");
+                    break;
+                }
+            };
+            eprintln!("{diagnostic}");
+            if let Some(file) = log_file.as_mut() {
+                let _ = writeln!(file, "{diagnostic}");
+                let _ = file.flush();
+            }
+        }
+    })
+}
+
 struct RuntimeGuard {
     paths: RuntimePaths,
     xephyr: Option<Child>,
     xephyr_pid: Option<u32>,
     target_disp: Option<String>,
+    xephyr_stderr_reader: Option<thread::JoinHandle<()>>,
     session_started: bool,
     cleaned_up: bool,
     log: Option<EngineLog>,
@@ -72,6 +115,7 @@ impl RuntimeGuard {
             xephyr: None,
             xephyr_pid: None,
             target_disp: None,
+            xephyr_stderr_reader: None,
             session_started: false,
             cleaned_up: false,
             log: None,
@@ -83,6 +127,8 @@ impl RuntimeGuard {
             log.line(msg);
         } else if let Some(mut fallback) = EngineLog::open_append(&self.paths.engine_log) {
             fallback.line(msg);
+        } else if is_error_message(msg) {
+            eprintln!("{msg}");
         }
     }
 
@@ -114,6 +160,9 @@ impl RuntimeGuard {
                 sys::send_sigkill(pid);
                 let _ = child.wait();
             }
+        }
+        if let Some(reader) = self.xephyr_stderr_reader.take() {
+            let _ = reader.join();
         }
 
         if let (Some(disp), Some(pid)) = (&self.target_disp, xephyr_pid) {
@@ -506,8 +555,9 @@ fn exec_bwrap_bridge(bwrap_json: &Path, seccomp_bpf: Option<&Path>, cmd: &[Strin
         }
     }
 
-    let err = Command::new(&cmd[0]).args(&cmd[1..]).exec();
-    eprintln!("[HATA] '{}' çalıştırılamadı: {err}", cmd[0]);
+    let executable = find_in_path(&cmd[0]).unwrap_or_else(|| PathBuf::from(&cmd[0]));
+    let err = Command::new(&executable).args(&cmd[1..]).exec();
+    eprintln!("[HATA] '{}' çalıştırılamadı: {err}", executable.display());
     1
 }
 
@@ -537,7 +587,11 @@ fn remove_display_files_if_owned(lock_path: &Path, socket_path: &Path, pid: u32)
 fn launch_and_wait_xephyr(guard: &mut RuntimeGuard, disp: &str, resolution: &str) -> bool {
     guard.log_line(&format!("[BİLGİ] Xephyr başlatılıyor: {disp}"));
 
-    let mut cmd = Command::new("Xephyr");
+    let Some(xephyr_bin) = find_in_path("Xephyr") else {
+        guard.log_line("[HATA] Gerekli sistem aracı bulunamadı: Xephyr");
+        return false;
+    };
+    let mut cmd = Command::new(xephyr_bin);
     cmd.args([
         disp,
         "-nolisten",
@@ -551,11 +605,9 @@ fn launch_and_wait_xephyr(guard: &mut RuntimeGuard, disp: &str, resolution: &str
     ]);
 
     if let Some(log_file) = guard.log.as_ref().and_then(EngineLog::try_clone_file) {
-        if let Ok(err_clone) = log_file.try_clone() {
-            cmd.stdout(Stdio::from(log_file));
-            cmd.stderr(Stdio::from(err_clone));
-        }
+        cmd.stdout(Stdio::from(log_file));
     }
+    cmd.stderr(Stdio::piped());
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -565,21 +617,35 @@ fn launch_and_wait_xephyr(guard: &mut RuntimeGuard, disp: &str, resolution: &str
         }
     };
     guard.xephyr_pid = Some(child.id());
+    if let Some(stderr) = child.stderr.take() {
+        let log_file = guard.log.as_ref().and_then(EngineLog::try_clone_file);
+        guard.xephyr_stderr_reader = Some(forward_stderr(stderr, "Xephyr", log_file));
+    }
 
-    let has_xlsclients = find_in_path("xlsclients").is_some();
+    let xlsclients = find_in_path("xlsclients");
     let num = disp.strip_prefix(':').unwrap_or(disp);
     let sock_path = PathBuf::from(format!("/tmp/.X11-unix/X{num}"));
     let mut ready = false;
 
     for i in 1..=50 {
-        if let Ok(Some(_)) = child.try_wait() {
-            guard.log_line("[HATA] Xephyr süreci başlatılamadı veya erken sonlandı!");
-            guard.xephyr = Some(child);
-            return false;
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                guard.log_line(&format!(
+                    "[HATA] Xephyr {disp} ekranı için soket hazır olmadan kapandı (durum: {status})."
+                ));
+                guard.xephyr = Some(child);
+                return false;
+            }
+            Err(error) => {
+                guard.log_line(&format!("[HATA] Xephyr {disp} ekranı izlenemedi: {error}"));
+                guard.xephyr = Some(child);
+                return false;
+            }
+            Ok(None) => {}
         }
         if sock_path.exists() {
-            if has_xlsclients {
-                let probe = Command::new("xlsclients")
+            if let Some(xlsclients) = &xlsclients {
+                let probe = Command::new(xlsclients)
                     .env_remove("XAUTHORITY")
                     .env("DISPLAY", disp)
                     .stdout(Stdio::null())
@@ -601,7 +667,10 @@ fn launch_and_wait_xephyr(guard: &mut RuntimeGuard, disp: &str, resolution: &str
 
     guard.xephyr = Some(child);
     if !ready {
-        guard.log_line("[HATA] Xephyr başlatılamadı (Timeout veya Çökme)");
+        guard.log_line(&format!(
+            "[HATA] Xephyr {disp} için {} soketi zaman aşımında oluşturulmadı.",
+            sock_path.display()
+        ));
     }
     ready
 }
@@ -921,6 +990,8 @@ fn build_bwrap_args(
     args.extend([
         "--tmpfs".into(),
         "/tmp".into(),
+        "--dir".into(),
+        "/tmp/.X11-unix".into(),
         "--tmpfs".into(),
         "/var".into(),
         "--dir".into(),
@@ -1199,12 +1270,13 @@ fn run_engine(cfg: SandboxConfig) -> i32 {
     }
 
     if cfg.mode == SandboxMode::Rootfs && !validate_rootfs(&cfg.rootfs) {
-        if let Some(mut log) = EngineLog::open_append(&paths.engine_log) {
-            log.line(&format!(
+        log_early_error(
+            &paths.engine_log,
+            &format!(
                 "[HATA] RootFS eksik, bozuk veya temel bileşenler eksik: {}",
                 cfg.rootfs.display()
-            ));
-        }
+            ),
+        );
         return sys::EXIT_MISSING_ROOTFS;
     }
 
@@ -1217,9 +1289,10 @@ fn run_engine(cfg: SandboxConfig) -> i32 {
     {
         Ok(f) => f,
         Err(e) => {
-            if let Some(mut log) = EngineLog::open_append(&paths.engine_log) {
-                log.line(&format!("[HATA] Kilit dosyası açılamadı: {e}"));
-            }
+            log_early_error(
+                &paths.engine_log,
+                &format!("[HATA] Kilit dosyası açılamadı: {e}"),
+            );
             return 1;
         }
     };
@@ -1227,15 +1300,14 @@ fn run_engine(cfg: SandboxConfig) -> i32 {
     match sys::try_flock_exclusive(&lock_file) {
         Ok(true) => {}
         Ok(false) => {
-            if let Some(mut log) = EngineLog::open_append(&paths.engine_log) {
-                log.line("[HATA] SafeBox zaten çalışıyor. Aynı anda birden fazla oturum açılamaz.");
-            }
+            log_early_error(
+                &paths.engine_log,
+                "[HATA] SafeBox zaten çalışıyor. Aynı anda birden fazla oturum açılamaz.",
+            );
             return sys::EXIT_ALREADY_RUNNING;
         }
         Err(e) => {
-            if let Some(mut log) = EngineLog::open_append(&paths.engine_log) {
-                log.line(&format!("[HATA] Kilit alınamadı: {e}"));
-            }
+            log_early_error(&paths.engine_log, &format!("[HATA] Kilit alınamadı: {e}"));
             return 1;
         }
     }
@@ -1260,6 +1332,10 @@ fn run_engine(cfg: SandboxConfig) -> i32 {
         guard.log_line(&format!("[UYARI] Sinyal işleyici kurulamadı: {e}"));
     }
 
+    if let Err(code) = validate_share_and_etc(&mut guard, &cfg.share_dir) {
+        return code;
+    }
+
     for req_bin in ["Xephyr", "bwrap"] {
         if find_in_path(req_bin).is_none() {
             guard.log_line(&format!(
@@ -1268,6 +1344,16 @@ fn run_engine(cfg: SandboxConfig) -> i32 {
             return sys::EXIT_MISSING_TOOL_OR_XEPHYR;
         }
     }
+
+    let Some(taskset_bin) = find_in_path("taskset") else {
+        guard.log_line("[HATA] Gerekli sistem aracı bulunamadı: taskset");
+        return sys::EXIT_MISSING_TOOL_OR_XEPHYR;
+    };
+    let Some(systemd_run_bin) = find_in_path("systemd-run") else {
+        guard.log_line("[HATA] Gerekli sistem aracı bulunamadı: systemd-run");
+        guard.log_line("[HATA] Güvenlik politikası (Cgroup/systemd-run) uygulanamadığı için başlatma iptal edildi.");
+        return sys::EXIT_CGROUP_POLICY_FAILED;
+    };
 
     let (effective_cores, cpu_affinity) = resolve_cpu_affinity(
         Path::new("/proc/self/status"),
@@ -1285,14 +1371,6 @@ fn run_engine(cfg: SandboxConfig) -> i32 {
         return sys::EXIT_NO_DISPLAY;
     };
     guard.target_disp = Some(disp.clone());
-
-    if !launch_and_wait_xephyr(&mut guard, &disp, &cfg.resolution) {
-        return sys::EXIT_MISSING_TOOL_OR_XEPHYR;
-    }
-
-    if let Err(code) = validate_share_and_etc(&mut guard, &cfg.share_dir) {
-        return code;
-    }
 
     if cfg.seccomp {
         match seccomp::write_current_arch_bpf(&paths.seccomp_bpf) {
@@ -1316,11 +1394,6 @@ fn run_engine(cfg: SandboxConfig) -> i32 {
         }
     };
 
-    if find_in_path("systemd-run").is_none() {
-        guard.log_line("[HATA] Güvenlik politikası (Cgroup/systemd-run) uygulanamadığı için başlatma iptal edildi.");
-        return sys::EXIT_CGROUP_POLICY_FAILED;
-    }
-
     let self_exe = match env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -1328,6 +1401,10 @@ fn run_engine(cfg: SandboxConfig) -> i32 {
             return 1;
         }
     };
+
+    if !launch_and_wait_xephyr(&mut guard, &disp, &cfg.resolution) {
+        return sys::EXIT_MISSING_TOOL_OR_XEPHYR;
+    }
 
     let cpu_quota_val = effective_cores * 100;
 
@@ -1345,19 +1422,12 @@ fn run_engine(cfg: SandboxConfig) -> i32 {
         guard.xephyr.as_ref().map(Child::id),
     );
 
-    let mut cmd = Command::new("taskset");
-    cmd.args([
-        "-c",
-        &cpu_affinity,
-        "systemd-run",
-        "--user",
-        "--scope",
-        "--unit=safebox-app.scope",
-        "-p",
-        &format!("MemoryMax={}G", cfg.ram_gb),
-        "-p",
-        &format!("CPUQuota={cpu_quota_val}%"),
-    ]);
+    let mut cmd = Command::new(taskset_bin);
+    cmd.args(["-c", &cpu_affinity]);
+    cmd.arg(systemd_run_bin);
+    cmd.args(["--user", "--scope", "--unit=safebox-app.scope"]);
+    cmd.args(["-p", &format!("MemoryMax={}G", cfg.ram_gb)]);
+    cmd.args(["-p", &format!("CPUQuota={cpu_quota_val}%")]);
     cmd.arg(&self_exe);
     cmd.arg("--exec-bwrap");
     cmd.arg(&paths.bwrap_json);
@@ -1370,22 +1440,32 @@ fn run_engine(cfg: SandboxConfig) -> i32 {
     cmd.args(&bwrap_args);
 
     if let Some(log_file) = guard.log.as_ref().and_then(EngineLog::try_clone_file) {
-        if let Ok(err_clone) = log_file.try_clone() {
-            cmd.stdout(Stdio::from(log_file));
-            cmd.stderr(Stdio::from(err_clone));
-        }
+        cmd.stdout(Stdio::from(log_file));
     }
+    cmd.stderr(Stdio::piped());
 
     let mut systemd_child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            guard.log_line(&format!("[HATA] systemd-run başlatılamadı: {e}"));
+            guard.log_line(&format!("[HATA] taskset/systemd-run başlatılamadı: {e}"));
             guard.log_line("[HATA] Güvenlik politikası (Cgroup/systemd-run) uygulanamadığı için başlatma iptal edildi.");
             return sys::EXIT_CGROUP_POLICY_FAILED;
         }
     };
 
+    let stderr_thread = systemd_child.stderr.take().map(|stderr| {
+        let log_file = guard.log.as_ref().and_then(EngineLog::try_clone_file);
+        forward_stderr(stderr, "systemd-run", log_file)
+    });
+
     let exit_code = monitor_sandbox(&mut guard, &mut systemd_child);
+    if let Some(reader) = stderr_thread {
+        if reader.join().is_err() {
+            guard.log_line(
+                "[ERROR] systemd-run stderr okuyucu iş parçacığı beklenmedik biçimde durdu.",
+            );
+        }
+    }
     guard.cleanup();
     drop(guard);
     drop(lock_file);
@@ -1405,21 +1485,29 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
             return sys::signal_exit_code(sig);
         }
 
-        if let Some(ref mut xephyr) = guard.xephyr {
-            if matches!(xephyr.try_wait(), Ok(Some(_))) {
-                guard.xephyr = None;
-                guard.log_line("[BİLGİ] Xephyr kapandı. Sandbox durduruluyor...");
-                let _ = fs::write(&guard.paths.xephyr_closed_flag, b"1\n");
-                stop_user_scope();
-                if !wait_child_briefly(systemd_child, Duration::from_secs(3)) {
-                    let pid = systemd_child.id();
-                    sys::send_sigterm(pid);
-                    if !wait_child_briefly(systemd_child, Duration::from_secs(1)) {
-                        sys::send_sigkill(pid);
-                        let _ = systemd_child.wait();
-                    }
+        if let Some(xephyr_status) = guard.xephyr.as_mut().map(Child::try_wait) {
+            match xephyr_status {
+                Ok(Some(status)) if status.success() => {
+                    guard.xephyr = None;
+                    guard.log_line("[BİLGİ] Xephyr kapandı. Sandbox durduruluyor...");
+                    let _ = fs::write(&guard.paths.xephyr_closed_flag, b"1\n");
+                    stop_sandbox_child(systemd_child);
+                    return sys::EXIT_OK;
                 }
-                return sys::EXIT_OK;
+                Ok(Some(status)) => {
+                    guard.log_line(&format!(
+                        "[HATA] Xephyr beklenmedik biçimde kapandı (durum: {status}, çıkış kodu: {}).",
+                        status.code().map_or_else(|| "sinyal".into(), |code| code.to_string())
+                    ));
+                    stop_sandbox_child(systemd_child);
+                    return sys::EXIT_MISSING_TOOL_OR_XEPHYR;
+                }
+                Err(error) => {
+                    guard.log_line(&format!("[HATA] Xephyr süreç durumu izlenemedi: {error}"));
+                    stop_sandbox_child(systemd_child);
+                    return sys::EXIT_MISSING_TOOL_OR_XEPHYR;
+                }
+                Ok(None) => {}
             }
         }
 
@@ -1428,11 +1516,7 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
                 if status.success() {
                     return sys::EXIT_OK;
                 }
-                let xephyr_dead = guard
-                    .xephyr
-                    .as_mut()
-                    .is_some_and(|x| matches!(x.try_wait(), Ok(Some(_))));
-                if guard.paths.xephyr_closed_flag.exists() || xephyr_dead {
+                if guard.paths.xephyr_closed_flag.exists() {
                     guard.log_line(
                         "[BİLGİ] Xephyr penceresi kapatıldığı için oturum sonlandırıldı.",
                     );
@@ -1453,6 +1537,18 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
         }
 
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn stop_sandbox_child(systemd_child: &mut Child) {
+    stop_user_scope();
+    if !wait_child_briefly(systemd_child, Duration::from_secs(3)) {
+        let pid = systemd_child.id();
+        sys::send_sigterm(pid);
+        if !wait_child_briefly(systemd_child, Duration::from_secs(1)) {
+            sys::send_sigkill(pid);
+            let _ = systemd_child.wait();
+        }
     }
 }
 
@@ -1585,7 +1681,7 @@ mod tests {
             net: false,
             seccomp: true,
             rootfs: tmp.join("unused-rootfs"),
-            share_dir,
+            share_dir: share_dir.clone(),
         };
         let mut log = None;
         let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();
@@ -1593,9 +1689,17 @@ mod tests {
         assert!(args
             .windows(3)
             .any(|args| args == ["--ro-bind", "/usr", "/usr"]));
+        assert!(args.windows(3).any(|args| {
+            args[0] == "--ro-bind"
+                && args[1] == share_dir.join("guest-init").to_string_lossy()
+                && args[2] == "/home/safebox/.local/bin/guest-init"
+        }));
         assert!(args
             .windows(2)
             .any(|args| args == ["--tmpfs", "/home/safebox"]));
+        assert!(args
+            .windows(2)
+            .any(|args| args == ["--dir", "/tmp/.X11-unix"]));
         assert!(args
             .windows(3)
             .any(|args| args == ["--setenv", "SAFEBOX_SHARE", "0"]));
@@ -1633,6 +1737,41 @@ mod tests {
         assert!(!args.iter().any(|arg| arg == "/dev/dri"));
         assert!(!args.iter().any(|arg| arg.starts_with("/dev/nvidia")));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn host_mounts_skip_missing_optional_etc_paths() {
+        let tmp =
+            std::env::temp_dir().join(format!("safebox_host_optional_mounts_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        for path in ["usr", "bin", "sbin", "lib", "etc"] {
+            fs::create_dir_all(tmp.join(path)).unwrap();
+        }
+        fs::write(tmp.join("etc/hosts"), "127.0.0.1 localhost\n").unwrap();
+
+        let args = build_host_mount_args(&tmp, false).unwrap();
+        assert!(args
+            .windows(3)
+            .any(|args| args == ["--ro-bind", tmp.join("usr").to_str().unwrap(), "/usr"]));
+        assert!(args.windows(3).any(|args| args
+            == [
+                "--ro-bind",
+                tmp.join("etc/hosts").to_str().unwrap(),
+                "/etc/hosts"
+            ]));
+        for missing in [
+            "/etc/gtk-4.0",
+            "/etc/gtk-3.0",
+            "/etc/alternatives",
+            "/etc/ssl",
+        ] {
+            assert!(
+                !args.iter().any(|arg| arg == missing),
+                "unexpected {missing}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[test]
