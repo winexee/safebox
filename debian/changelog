@@ -1,3 +1,11 @@
+safebox (2.1.0-1) stable; urgency=medium
+
+  * Add an emergency kill switch and an unresponsive sandbox watchdog.
+  * Add Strict, Balanced, and Dev security profiles and a live resource monitor.
+  * Add --import-file for opening files in SafeBox.
+
+ -- Mehmet Akif Şahin <mehmetakifsahin500@gmail.com>  Mon, 30 Nov 2026 23:30:00 +0300
+
 safebox (2.0.0-1) stable; urgency=medium
 
   * Add Instant Host Read-Only mode and selectable lightweight desktop sessions.

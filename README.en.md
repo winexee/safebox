@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
-[![Release](https://img.shields.io/badge/Release-v2.0.0-brightgreen.svg)](https://github.com/winexee/safebox/releases)
+[![Release](https://img.shields.io/badge/Release-v2.1.0-brightgreen.svg)](https://github.com/winexee/safebox/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.75+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
@@ -11,7 +11,7 @@
 
 SafeBox is a **Rust-powered**, **Bubblewrap**-based Linux **container (namespace)** desktop workspace designed to inspect untrusted files, browse in an ephemeral environment, and keep the host filesystem protected.
 
-**v2.0.0:** Instant Host Read-Only mode starts without a RootFS download (0 MB), with Openbox/IceWM/XFCE/Cinnamon desktop selection and a GTK4/Libadwaita control center.
+**v2.1.0:** Emergency Kill Switch, unresponsive sandbox watchdog, Strict/Balanced/Dev security profiles, live resource monitoring, and `--import-file`.
 
 > ⚠️ **WARNING - Isolation Boundaries:** SafeBox is **NOT** a Virtual Machine (VM). It shares the host Linux kernel and does not provide hardware virtualization. GPU device nodes (`/dev/dri`, NVIDIA) and the host X11 display are not passed through. Host Read-Only mode mounts selected system paths read-only and uses disposable home, `/tmp`, `/var`, and `/run` directories inside Xephyr (`-nolisten tcp`).
 
@@ -25,6 +25,11 @@ SafeBox is a **Rust-powered**, **Bubblewrap**-based Linux **container (namespace
 - **Namespace Isolation:** Separates User, PID, UTS, IPC, Cgroup (`--unshare-cgroup-try`), and optional Network namespaces via Bubblewrap (`bwrap`).
 - **Seccomp BPF Filtering:** Denies high-risk syscalls (`unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl`, `ptrace`, etc.) with `-EPERM`; filters namespace flags on `clone`, and returns `ENOSYS` for `clone3` so libc can fall back to the filtered `clone` syscall.
 - **Fail-Closed Resource Limits:** Enforces Cgroup v2 `MemoryMax`, `CPUQuota`, and CPU affinity (`taskset`) through `systemd-run --user --scope`.
+- **Emergency Kill Switch:** Immediately stops a running sandbox session.
+- **Unresponsive Sandbox Watchdog:** Detects unresponsive sessions and helps recover from hangs.
+- **One-Click Security Profiles:** Quickly select Strict, Balanced, or Dev security settings.
+- **Live Resource Monitor:** View sandbox CPU and memory usage in the interface.
+- **File Import (`--import-file`):** Import a file into a SafeBox session for inspection.
 - **Python/GTK4 + Libadwaita Desktop & Bash Guest Init:** Modern bilingual desktop UI for resource limits, sandbox permissions, and live status, paired with a minimal, `shellcheck`-clean Bash guest entrypoint (`guest-init`).
 
 ---

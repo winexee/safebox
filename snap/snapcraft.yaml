@@ -1,5 +1,5 @@
 name: safebox
-version: '2.0.0'
+version: '2.1.0'
 title: SafeBox
 summary: Read-only host sandbox desktop with GTK4 and Libadwaita controls
 description: |

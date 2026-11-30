@@ -1,3 +1,17 @@
+# SafeBox v2.1.0
+
+## Türkçe
+
+- Acil Durdurma Anahtarı ve yanıt vermeyen sanal alanlar için watchdog eklendi.
+- Strict, Balanced ve Dev tek tıklamalı güvenlik profilleri ile canlı kaynak izleme eklendi.
+- Dosyaları SafeBox'ta açmak için `--import-file` seçeneği eklendi.
+
+## English
+
+- Added an Emergency Kill Switch and a watchdog for unresponsive sandboxes.
+- Added one-click Strict, Balanced, and Dev security profiles plus live resource monitoring.
+- Added `--import-file` to open files in SafeBox.
+
 # SafeBox v2.0.0
 
 ## Türkçe

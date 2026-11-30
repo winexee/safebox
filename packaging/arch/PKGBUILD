@@ -1,6 +1,6 @@
 # Maintainer: winexee
 pkgname=safebox
-pkgver=2.0.0
+pkgver=2.1.0
 pkgrel=1
 pkgdesc='Rust-powered Bubblewrap sandbox desktop'
 arch=('x86_64')
