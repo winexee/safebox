@@ -1,0 +1,45 @@
+# Maintainer: winexee
+pkgname=safebox
+pkgver=1.7.30
+pkgrel=1
+pkgdesc='Rust-powered Bubblewrap sandbox desktop'
+arch=('x86_64')
+url='https://github.com/winexee/safebox'
+license=('MIT')
+depends=(
+  'bubblewrap'
+  'xorg-server-xephyr'
+  'python'
+  'python-gobject'
+  'gtk4'
+  'libadwaita'
+  'debootstrap'
+  'polkit'
+  'xorg-xdpyinfo'
+)
+makedepends=('rust' 'cargo')
+source=("$pkgname-$pkgver.tar.gz::https://github.com/winexee/safebox/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$srcdir/$pkgname-$pkgver"
+  cargo build --release --locked --workspace
+}
+
+package() {
+  cd "$srcdir/$pkgname-$pkgver"
+
+  install -Dm755 target/release/safebox-core "$pkgdir/usr/bin/safebox-core"
+  install -Dm755 target/release/safebox-setup "$pkgdir/usr/bin/safebox-setup"
+  install -Dm755 usr/bin/safebox "$pkgdir/usr/bin/safebox"
+
+  install -d "$pkgdir/usr/share/safebox"
+  cp -a usr/share/safebox/. "$pkgdir/usr/share/safebox/"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 usr/share/applications/safebox.desktop \
+    "$pkgdir/usr/share/applications/safebox.desktop"
+  install -Dm644 usr/share/icons/hicolor/scalable/apps/safebox.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/safebox.svg"
+  install -Dm644 usr/share/metainfo/com.winexe.safebox.metainfo.xml \
+    "$pkgdir/usr/share/metainfo/com.winexe.safebox.metainfo.xml"
+}

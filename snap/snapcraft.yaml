@@ -1,5 +1,6 @@
 name: safebox
 version: '1.7.30'
+title: SafeBox
 summary: Cinnamon 2D sandbox desktop with GTK3 controls
 description: |
   SafeBox is a Rust-powered Bubblewrap sandbox with an isolated Cinnamon 2D
@@ -8,6 +9,11 @@ description: |
   changes are ephemeral and discarded when the session exits.
 
 license: MIT
+website: https://github.com/winexee/safebox
+source-code: https://github.com/winexee/safebox
+issues: https://github.com/winexee/safebox/issues
+contact: https://github.com/winexee/safebox/issues
+icon: usr/share/icons/hicolor/scalable/apps/safebox.svg
 grade: stable
 confinement: classic
 base: core24

@@ -47,6 +47,10 @@ sudo install -D -m 0755 usr/bin/safebox /usr/bin/safebox
 sudo cp -r usr/share/safebox /usr/share/
 ```
 
+### Arch Linux
+
+Arch Linux packaging recipe: [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD).
+
 ### 3. Build the Guest RootFS
 
 ```bash
