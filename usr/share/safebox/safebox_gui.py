@@ -36,6 +36,13 @@ get_runtime_dir = runtime_dir
 _GTK = None
 
 
+def is_error_log_line(message, is_error=False):
+    """Return whether a console line should use the error color."""
+    return bool(is_error) or str(message).lstrip().startswith(
+        ("[HATA]", "[ERROR]", "[STDERR]", "✗")
+    )
+
+
 class SafeBoxGUI:
     def __init__(self, application):
         Gtk, Adw, GLib, Gdk = _GTK
@@ -350,6 +357,8 @@ class SafeBoxGUI:
         self.console_view.set_monospace(True)
         self.console_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
         self.console_view.add_css_class("console")
+        self.error_tag = self.console_view.get_buffer().create_tag("error")
+        self._update_error_tag_color()
         for side in ("top", "bottom", "start", "end"):
             getattr(self.console_view, f"set_margin_{side}")(12)
         scroll = Gtk.ScrolledWindow()
@@ -611,7 +620,9 @@ class SafeBoxGUI:
             ],
         }
         if not save_user_settings(settings):
-            self.append_log(translate(self.language, "settings_save_failed"))
+            self.append_log(
+                translate(self.language, "settings_save_failed"), is_error=True
+            )
         else:
             self.user_settings = settings
 
@@ -636,6 +647,16 @@ class SafeBoxGUI:
             self.window.remove_css_class("light")
         else:
             self.window.add_css_class("light")
+        self._update_error_tag_color()
+
+    def _update_error_tag_color(self):
+        if hasattr(self, "error_tag"):
+            color = (
+                "#ff7b63"
+                if self.Adw.StyleManager.get_default().get_dark()
+                else "#e01b24"
+            )
+            self.error_tag.set_property("foreground", color)
 
     def _on_navigation_selected(self, list_box, row):
         if row is not None:
@@ -746,9 +767,17 @@ class SafeBoxGUI:
         self.refresh_status()
         self.append_log(translate(self.language, "diagnostics_refreshed"))
 
-    def append_log(self, text):
+    def append_log(self, text, is_error=False):
         buf = self.console_view.get_buffer()
-        buf.insert(buf.get_end_iter(), text + "\n")
+        line = str(text)
+        start_offset = buf.get_char_count()
+        buf.insert(buf.get_end_iter(), line + "\n")
+        if is_error_log_line(line, is_error):
+            buf.apply_tag(
+                self.error_tag,
+                buf.get_iter_at_offset(start_offset),
+                buf.get_end_iter(),
+            )
         mark = buf.create_mark(None, buf.get_end_iter(), False)
         self.console_view.scroll_to_mark(mark, 0.05, True, 0.0, 1.0)
 
@@ -763,7 +792,7 @@ class SafeBoxGUI:
         self._last_status_diagnostic_language = self.language
         if diagnostic:
             key, values = diagnostic
-            self.append_log(translate(self.language, key, **values))
+            self.append_log(translate(self.language, key, **values), is_error=True)
 
     def query_core_status(self):
         """Query structured runtime and RootFS status from safebox-core status --json."""
@@ -1363,11 +1392,48 @@ class SafeBoxGUI:
                 net,
                 seccomp,
             ]
+
+            def forward_output(stream, is_error):
+                if stream is None:
+                    return
+                for line in stream:
+                    self.GLib.idle_add(
+                        self.append_log, line.rstrip("\r\n"), is_error
+                    )
+
             try:
-                proc = subprocess.run(cmd)
-                rc = proc.returncode
-            except Exception as e:
-                self.GLib.idle_add(self.append_log, f"[HATA] Engine başlatılamadı: {e}")
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                )
+                readers = [
+                    threading.Thread(
+                        target=forward_output,
+                        args=(proc.stdout, False),
+                        daemon=True,
+                    ),
+                    threading.Thread(
+                        target=forward_output,
+                        args=(proc.stderr, True),
+                        daemon=True,
+                    ),
+                ]
+                for reader in readers:
+                    reader.start()
+                rc = proc.wait()
+                for reader in readers:
+                    reader.join()
+            except OSError as error:
+                self.GLib.idle_add(
+                    self.append_log,
+                    f"[HATA] Engine başlatılamadı: {error}",
+                    True,
+                )
                 rc = 1
             self.GLib.idle_add(self.on_sandbox_finished, rc)
 
@@ -1431,7 +1497,7 @@ class SafeBoxGUI:
                 if error_lines:
                     self.append_log("--- Hata Detayı ---")
                     for el in error_lines[-3:]:
-                        self.append_log(el)
+                        self.append_log(el, is_error=True)
                     self.append_log("-------------------")
             except Exception:
                 pass
@@ -1454,7 +1520,8 @@ class SafeBoxGUI:
                     "rootfs_install_unavailable",
                     code=127,
                     error="pkexec not found",
-                )
+                ),
+                is_error=True,
             )
             self.refresh_status()
             return
@@ -1465,7 +1532,8 @@ class SafeBoxGUI:
                     "rootfs_install_unavailable",
                     code=127,
                     error="safebox-setup not found",
-                )
+                ),
+                is_error=True,
             )
             self.refresh_status()
             return
@@ -1511,7 +1579,10 @@ class SafeBoxGUI:
     def _finish_rootfs_install(self, returncode):
         self._busy_installing = False
         key = "rootfs_install_success" if returncode == 0 else "rootfs_install_failure"
-        self.append_log(translate(self.language, key, code=returncode))
+        self.append_log(
+            translate(self.language, key, code=returncode),
+            is_error=returncode != 0,
+        )
         self.refresh_status()
 
 

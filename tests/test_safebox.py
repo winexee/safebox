@@ -22,6 +22,7 @@ if SHARE_DIR not in sys.path:
     sys.path.insert(0, SHARE_DIR)
 
 import safebox_gui_state
+import safebox_gui
 
 
 class TestSafeBoxUserSettings(unittest.TestCase):
@@ -160,6 +161,20 @@ class TestSafeBoxStatusHelpers(unittest.TestCase):
                     self.assertEqual(
                         safebox_gui_state.resolve_bin("safebox-setup"), path_setup
                     )
+
+
+class TestSafeBoxConsoleErrorFormatting(unittest.TestCase):
+    def test_error_line_detection(self):
+        for line in (
+            "[HATA] Xephyr not found",
+            "[ERROR] Core exited",
+            "[STDERR] permission denied",
+            "✗ RootFS is missing",
+        ):
+            with self.subTest(line=line):
+                self.assertTrue(safebox_gui.is_error_log_line(line))
+        self.assertTrue(safebox_gui.is_error_log_line("command failed", is_error=True))
+        self.assertFalse(safebox_gui.is_error_log_line("Sandbox ready"))
 
 
 def find_rust_binary(name):
