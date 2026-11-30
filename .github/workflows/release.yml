@@ -49,4 +49,4 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.deb dist/SHA256SUMS --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/*.deb dist/SHA256SUMS --notes-file CHANGELOG.md
