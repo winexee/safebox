@@ -14,7 +14,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use config::{
     find_in_path, parse_args, validate_rootfs, CliAction, RuntimePaths, SandboxConfig, SandboxMode,
@@ -180,6 +180,7 @@ impl RuntimeGuard {
             let _ = fs::remove_file(&self.paths.state_json);
             let _ = fs::remove_file(&self.paths.seccomp_bpf);
             let _ = fs::remove_file(&self.paths.xephyr_closed_flag);
+            let _ = fs::remove_file(self.paths.runtime_dir.join("safebox-heartbeat"));
             let ts = sys::formatted_timestamp();
             self.log_line(&format!("=== [{ts}] Oturum Kapatıldı ==="));
         }
@@ -221,6 +222,7 @@ fn print_help() {
          Kullanım:\n\
          \x20 safebox-core [SEÇENEKLER] [RAM_GB] [CPU_CORES] [RESOLUTION] [SHARE] [AUDIO] [NET] [SECCOMP]\n\
          \x20 safebox-core status [--json] [--rootfs <YOL>]\n\n\
+         \x20 safebox-core stop     Çalışan SafeBox oturumunu durdur\n\
          Seçenekler:\n\
          \x20 --mode <host|rootfs> Varsayılan host modu veya izole RootFS modu\n\
          \x20 --desktop <ad>      auto, openbox, icewm, xfce veya cinnamon\n\
@@ -318,6 +320,15 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
     Some(inner.to_string())
 }
 
+fn heartbeat_age_secs(paths: &RuntimePaths) -> Option<u32> {
+    let modified = fs::metadata(paths.runtime_dir.join("safebox-heartbeat"))
+        .ok()?
+        .modified()
+        .ok()?;
+    let age = SystemTime::now().duration_since(modified).ok()?.as_secs();
+    Some(age.min(u32::MAX as u64) as u32)
+}
+
 fn missing_host_mode_requirements() -> Vec<&'static str> {
     ["bwrap", "Xephyr"]
         .into_iter()
@@ -375,6 +386,11 @@ fn build_status_json_payload(paths: &RuntimePaths, rootfs: &Path, proc_root: &Pa
     }
 
     let running = active_child_pid.is_some();
+    let watchdog_age_secs = if running {
+        heartbeat_age_secs(paths)
+    } else {
+        None
+    };
     let core_pid = if running {
         extract_json_u32(&state_raw, "core_pid")
     } else {
@@ -459,7 +475,8 @@ fn build_status_json_payload(paths: &RuntimePaths, rootfs: &Path, proc_root: &Pa
          \x20 \"cgroup_ok\": {cgroup_ok},\n\
          \x20 \"no_new_privs\": {},\n\
          \x20 \"seccomp_mode\": {},\n\
-         \x20 \"cpus_allowed\": {}\n\
+         \x20 \"cpus_allowed\": {},\n\
+         \x20 \"watchdog_age_secs\": {}\n\
          }}",
         json_escape(VERSION),
         json_escape(&rootfs.to_string_lossy()),
@@ -478,6 +495,7 @@ fn build_status_json_payload(paths: &RuntimePaths, rootfs: &Path, proc_root: &Pa
         opt_str(no_new_privs),
         opt_str(seccomp_mode),
         opt_str(cpus_allowed),
+        opt_u32(watchdog_age_secs),
     )
 }
 
@@ -1473,7 +1491,27 @@ fn run_engine(cfg: SandboxConfig) -> i32 {
 }
 
 fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
+    let heartbeat = guard.paths.runtime_dir.join("safebox-heartbeat");
+    let mut last_heartbeat = Instant::now();
+    let mut heartbeat_available = match fs::write(&heartbeat, b"alive\n") {
+        Ok(()) => true,
+        Err(error) => {
+            guard.log_line(&format!(
+                "[HATA] Watchdog heartbeat oluşturulamadı: {error}"
+            ));
+            false
+        }
+    };
     loop {
+        if heartbeat_available && last_heartbeat.elapsed() >= Duration::from_secs(2) {
+            if let Err(error) = fs::write(&heartbeat, b"alive\n") {
+                guard.log_line(&format!(
+                    "[HATA] Watchdog heartbeat güncellenemedi: {error}"
+                ));
+                heartbeat_available = false;
+            }
+            last_heartbeat = Instant::now();
+        }
         if let Some(sig) = sys::take_received_signal() {
             stop_user_scope();
             let pid = systemd_child.id();
@@ -1563,6 +1601,150 @@ fn wait_child_briefly(child: &mut Child, max_wait: Duration) -> bool {
     false
 }
 
+fn process_has_executable(pid: u32, expected: &str) -> bool {
+    fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .and_then(|path| path.file_name().map(|name| name.to_os_string()))
+        .is_some_and(|name| name == expected)
+}
+
+fn process_in_safebox_scope(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .is_ok_and(|cgroup| cgroup.contains("safebox-app.scope"))
+}
+
+fn process_command_contains(pid: u32, argument: &str) -> bool {
+    fs::read(format!("/proc/{pid}/cmdline"))
+        .is_ok_and(|command| String::from_utf8_lossy(&command).contains(argument))
+}
+
+fn signal_named_process(pid: u32, expected: &str, kill: bool) -> bool {
+    if !process_has_executable(pid, expected) {
+        return false;
+    }
+    if kill {
+        sys::send_sigkill(pid);
+    } else {
+        sys::send_sigterm(pid);
+    }
+    true
+}
+
+fn wait_named_process_exit(pid: u32, expected: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !process_has_executable(pid, expected) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    !process_has_executable(pid, expected)
+}
+
+fn kill_sandbox_scope(kill: bool) -> bool {
+    let Some(systemctl) = find_in_path("systemctl") else {
+        eprintln!(
+            "[ERROR] systemctl not found; cannot terminate the SafeBox process scope. / systemctl bulunamadı; SafeBox süreç kapsamı sonlandırılamıyor."
+        );
+        return false;
+    };
+    let signal = if kill { "KILL" } else { "TERM" };
+    let mut child = match Command::new(systemctl)
+        .args([
+            "--user",
+            "kill",
+            &format!("--signal={signal}"),
+            "--kill-who=all",
+            "safebox-app.scope",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!(
+                "[ERROR] Could not signal safebox-app.scope with {signal}: {error} / safebox-app.scope {signal} sinyaliyle işaretlenemedi: {error}"
+            );
+            return false;
+        }
+    };
+    if !wait_child_briefly(&mut child, Duration::from_secs(2)) {
+        let _ = child.kill();
+        let _ = child.wait();
+        eprintln!(
+            "[ERROR] Timed out signaling safebox-app.scope with {signal}. / safebox-app.scope {signal} sinyali için zaman aşımı."
+        );
+        return false;
+    }
+    child.wait().map(|status| status.success()).unwrap_or(false)
+}
+
+fn stop_active_sandbox(paths: &RuntimePaths) -> i32 {
+    let state = fs::read_to_string(&paths.state_json).unwrap_or_default();
+    let bwrap = fs::read_to_string(&paths.bwrap_json).unwrap_or_default();
+    let core_pid = extract_json_u32(&state, "core_pid");
+    let display = extract_json_string(&state, "display");
+    let xephyr_pid = extract_json_u32(&state, "xephyr_pid").filter(|pid| {
+        process_has_executable(*pid, "Xephyr")
+            && display
+                .as_deref()
+                .is_some_and(|display| process_command_contains(*pid, display))
+    });
+    let bwrap_pid = extract_json_u32(&bwrap, "child-pid")
+        .filter(|pid| process_has_executable(*pid, "bwrap") && process_in_safebox_scope(*pid));
+    let core_active = core_pid.is_some_and(|pid| process_has_executable(pid, "safebox-core"));
+    let bwrap_active = bwrap_pid.is_some();
+    let xephyr_active = xephyr_pid.is_some();
+
+    if !(core_active || bwrap_active || xephyr_active) {
+        println!("No active SafeBox session. / Aktif SafeBox oturumu yok.");
+        return sys::EXIT_OK;
+    }
+
+    let mut terminated = kill_sandbox_scope(false);
+    if let Some(pid) = core_pid.filter(|pid| process_has_executable(*pid, "safebox-core")) {
+        terminated |= signal_named_process(pid, "safebox-core", false);
+    }
+
+    let mut all_stopped = true;
+    for (pid, executable) in [
+        (bwrap_pid, "bwrap"),
+        (xephyr_pid, "Xephyr"),
+        (core_pid, "safebox-core"),
+    ] {
+        let Some(pid) = pid else { continue };
+        if !process_has_executable(pid, executable) {
+            continue;
+        }
+        if !wait_named_process_exit(pid, executable, Duration::from_secs(3)) {
+            terminated |= signal_named_process(pid, executable, true);
+            if !wait_named_process_exit(pid, executable, Duration::from_secs(1)) {
+                all_stopped = false;
+                eprintln!(
+                    "[ERROR] Could not terminate {executable} process {pid}. / {executable} süreci {pid} sonlandırılamadı."
+                );
+            }
+        }
+    }
+    let _ = kill_sandbox_scope(true);
+
+    if !all_stopped {
+        eprintln!(
+            "[ERROR] SafeBox emergency stop did not terminate every process. / SafeBox acil durdurması tüm süreçleri sonlandıramadı."
+        );
+        return 1;
+    }
+    if !terminated {
+        eprintln!(
+            "[ERROR] Active SafeBox processes were found, but termination could not be confirmed. / Etkin SafeBox süreçleri bulundu ancak sonlandırma doğrulanamadı."
+        );
+        return 1;
+    }
+    println!("SafeBox session stopped. / SafeBox oturumu durduruldu.");
+    sys::EXIT_OK
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let exit_code = match parse_args(&args) {
@@ -1575,6 +1757,7 @@ fn main() {
             sys::EXIT_OK
         }
         Ok(CliAction::Status { json, rootfs }) => run_status(json, &rootfs),
+        Ok(CliAction::Stop) => stop_active_sandbox(&RuntimePaths::from_env()),
         Ok(CliAction::ExecBwrap {
             bwrap_json,
             seccomp_bpf,
@@ -1825,6 +2008,7 @@ mod tests {
         assert!(extract_json_bool(&idle, "host_mode_ok").is_some());
 
         fs::write(&paths.bwrap_json, r#"{"child-pid": 4242}"#).unwrap();
+        fs::write(paths.runtime_dir.join("safebox-heartbeat"), b"alive\n").unwrap();
         fs::write(
             &paths.state_json,
             r#"{"core_pid": 4000, "xephyr_pid": 4001, "display": ":10", "ram_gb": 4, "cpu_cores": 2, "resolution": "1366x768", "share_folder": true, "audio": false, "net": true, "seccomp": true}"#,
@@ -1843,6 +2027,7 @@ mod tests {
 
         let active = build_status_json_payload(&paths, &rootfs, &proc_root);
         assert_eq!(extract_json_bool(&active, "running"), Some(true));
+        assert_eq!(extract_json_u32(&active, "watchdog_age_secs"), Some(0));
         assert_eq!(extract_json_u32(&active, "child_pid"), Some(4242));
         assert_eq!(extract_json_bool(&active, "cgroup_ok"), Some(true));
         assert_eq!(
@@ -1855,6 +2040,29 @@ mod tests {
         );
         assert_eq!(extract_json_string(&active, "display"), Some(":10".into()));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stop_action_is_safe_when_no_session_is_active() {
+        let tmp = std::env::temp_dir().join(format!("safebox_unit_stop_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("run")).unwrap();
+        let paths = RuntimePaths {
+            log_dir: tmp.clone(),
+            proc_mock_dir: tmp.join("mock_proc"),
+            sys_mock_dir: tmp.join("mock_sys"),
+            etc_mock_dir: tmp.join("mock_etc"),
+            engine_log: tmp.join("engine.log"),
+            runtime_dir: tmp.join("run"),
+            lock_file: tmp.join("run/safebox.lock"),
+            pid_file: tmp.join("run/safebox-core.pid"),
+            bwrap_json: tmp.join("run/safebox-bwrap.json"),
+            state_json: tmp.join("run/safebox-state.json"),
+            seccomp_bpf: tmp.join("run/safebox-seccomp.bpf"),
+            xephyr_closed_flag: tmp.join("run/xephyr-closed"),
+        };
+        assert_eq!(stop_active_sandbox(&paths), sys::EXIT_OK);
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[test]

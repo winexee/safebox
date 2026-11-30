@@ -39,6 +39,7 @@ class TestSafeBoxUserSettings(unittest.TestCase):
                     "resolution": "1920x1080",
                     "sandbox_mode": "rootfs",
                     "desktop_environment": "xfce",
+                    "watchdog_enabled": True,
                 }
                 self.assertTrue(safebox_gui_state.save_user_settings(expected))
                 self.assertEqual(safebox_gui_state.load_user_settings(), expected)
@@ -86,6 +87,7 @@ class TestSafeBoxUserSettings(unittest.TestCase):
                 "resolution": "1024x768",
                 "sandbox_mode": "host",
                 "desktop_environment": "auto",
+                "watchdog_enabled": True,
                 "network": True,
                 "audio": True,
                 "shared_folder": True,
@@ -104,6 +106,7 @@ class TestSafeBoxUserSettings(unittest.TestCase):
                     "resolution": "1024x768",
                     "sandbox_mode": "host",
                     "desktop_environment": "auto",
+                    "watchdog_enabled": True,
                 },
             )
             self.assertTrue(safebox_gui_state.save_user_settings(injected, config_home))
@@ -161,6 +164,33 @@ class TestSafeBoxStatusHelpers(unittest.TestCase):
                     self.assertEqual(
                         safebox_gui_state.resolve_bin("safebox-setup"), path_setup
                     )
+
+    def test_security_profiles_preserve_safe_audio_and_seccomp_defaults(self):
+        expected = {
+            "strict": ("rootfs", False, False),
+            "balanced": ("host", False, False),
+            "dev": ("rootfs", True, True),
+        }
+        for profile, (mode, network, share) in expected.items():
+            with self.subTest(profile=profile):
+                settings = safebox_gui_state.security_profile_settings(profile)
+                self.assertEqual(settings["sandbox_mode"], mode)
+                self.assertEqual(settings["network"], network)
+                self.assertEqual(settings["shared_folder"], share)
+                self.assertFalse(settings["audio"])
+                self.assertTrue(settings["seccomp"])
+        with self.assertRaises(ValueError):
+            safebox_gui_state.security_profile_settings("unknown")
+
+    def test_watchdog_detects_missing_or_old_heartbeat_only_while_running(self):
+        is_stale = safebox_gui_state.watchdog_is_stale
+        self.assertFalse(is_stale({"running": False, "watchdog_age_secs": 30}))
+        self.assertFalse(
+            is_stale({"running": True, "watchdog_age_secs": 2}, enabled=False)
+        )
+        self.assertFalse(is_stale({"running": True, "watchdog_age_secs": 14}))
+        self.assertTrue(is_stale({"running": True, "watchdog_age_secs": 15}))
+        self.assertTrue(is_stale({"running": True, "watchdog_age_secs": None}))
 
     def test_status_refresh_runs_query_in_background_and_applies_on_idle(self):
         gui = safebox_gui.SafeBoxGUI.__new__(safebox_gui.SafeBoxGUI)

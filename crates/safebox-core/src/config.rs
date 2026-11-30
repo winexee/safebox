@@ -82,6 +82,7 @@ pub enum CliAction {
         json: bool,
         rootfs: PathBuf,
     },
+    Stop,
     Help,
     Version,
     ExecBwrap {
@@ -200,6 +201,12 @@ where
         }
         if first == "status" {
             return parse_status(&raw[1..]);
+        }
+        if first == "stop" {
+            if raw.len() != 1 {
+                return Err("[HATA] 'stop' komutu ek argüman kabul etmez.".into());
+            }
+            return Ok(CliAction::Stop);
         }
     }
 
@@ -515,6 +522,12 @@ mod tests {
         };
         assert_eq!(cfg.mode, SandboxMode::Rootfs);
         assert_eq!(cfg.desktop, DesktopEnvironment::Icewm);
+    }
+
+    #[test]
+    fn parses_stop_action_and_rejects_extra_arguments() {
+        assert_eq!(parse_args(["stop"]), Ok(CliAction::Stop));
+        assert!(parse_args(["stop", "unexpected"]).is_err());
     }
 
     #[test]

@@ -17,6 +17,7 @@ from safebox_gui_state import (
     DESKTOP_ENVIRONMENTS,
     RAM_LIMITS,
     RESOLUTIONS,
+    SECURITY_PROFILES,
     SANDBOX_MODES,
     allowed_cpu_count,
     cpu_list_count,
@@ -25,8 +26,10 @@ from safebox_gui_state import (
     parse_host_mode_status,
     resolve_bin,
     runtime_dir,
+    security_profile_settings,
     save_user_settings,
     translate,
+    watchdog_is_stale,
 )
 
 
@@ -60,6 +63,8 @@ class SafeBoxGUI:
         self.dev_mode = False
         self._busy_starting = False
         self._busy_installing = False
+        self._busy_stopping = False
+        self.watchdog_enabled = self.user_settings["watchdog_enabled"]
         self._updating_settings = False
         self._status_data = {}
         self._status_refresh_pending = False
@@ -236,6 +241,12 @@ class SafeBoxGUI:
         self.btn_start.set_halign(Gtk.Align.START)
         self.btn_start.connect("clicked", self.on_start_sandbox)
         hero.append(self.btn_start)
+        self.btn_stop = Gtk.Button()
+        self._bind(self.btn_stop, "set_label", "stop_sandbox")
+        self.btn_stop.set_halign(Gtk.Align.START)
+        self.btn_stop.set_visible(False)
+        self.btn_stop.connect("clicked", self._stop_sandbox)
+        hero.append(self.btn_stop)
         self.btn_install_rootfs = Gtk.Button()
         self._bind(self.btn_install_rootfs, "set_label", "install_rootfs")
         self.btn_install_rootfs.set_halign(Gtk.Align.START)
@@ -473,6 +484,36 @@ class SafeBoxGUI:
         self.desktop_environment_combo.connect(
             "notify::selected", self._on_launcher_mode_changed
         )
+
+        self.profile_combo = self._combo_row(
+            preferences,
+            "security_profile",
+            [
+                translate(self.language, "security_profile_choose"),
+                *[
+                    translate(self.language, f"profile_{profile}")
+                    for profile in SECURITY_PROFILES
+                ],
+            ],
+            0,
+        )
+        self._bind(
+            self.profile_combo,
+            "set_subtitle",
+            "security_profile_description",
+        )
+        self.profile_combo.connect("notify::selected", self._on_profile_selected)
+
+        self.watchdog_switch = Adw.SwitchRow()
+        self._bind(self.watchdog_switch, "set_title", "watchdog")
+        self._bind(
+            self.watchdog_switch,
+            "set_subtitle",
+            "watchdog_description",
+        )
+        self.watchdog_switch.set_active(self.watchdog_enabled)
+        self.watchdog_switch.connect("notify::active", self._on_watchdog_changed)
+        preferences.add(self.watchdog_switch)
         self._update_permission_availability()
         self._refresh_settings_choices()
         self.pages.add_titled(page, "settings", translate(self.language, "settings"))
@@ -559,6 +600,17 @@ class SafeBoxGUI:
             self.desktop_environment_combo.set_selected(
                 DESKTOP_ENVIRONMENTS.index(self.user_settings["desktop_environment"])
             )
+            profile_model = self.Gtk.StringList.new(
+                [
+                    translate(self.language, "security_profile_choose"),
+                    *[
+                        translate(self.language, f"profile_{profile}")
+                        for profile in SECURITY_PROFILES
+                    ],
+                ]
+            )
+            self.profile_combo.set_model(profile_model)
+            self.profile_combo.set_selected(0)
         finally:
             self._updating_settings = False
 
@@ -582,6 +634,46 @@ class SafeBoxGUI:
         self._save_user_settings()
         self._update_permission_availability()
         self.refresh_status()
+
+    def _on_profile_selected(self, row, _property):
+        if self._updating_settings:
+            return
+        selected = row.get_selected()
+        if selected <= 0 or selected > len(SECURITY_PROFILES):
+            return
+        profile = SECURITY_PROFILES[selected - 1]
+        profile_values = security_profile_settings(profile)
+        self._updating_settings = True
+        try:
+            self.sandbox_mode_combo.set_selected(
+                SANDBOX_MODES.index(profile_values["sandbox_mode"])
+            )
+            self.chk_seccomp.set_active(profile_values["seccomp"])
+            self.chk_net.set_active(profile_values["network"])
+            self.chk_audio.set_active(profile_values["audio"])
+            self.chk_share.set_active(profile_values["shared_folder"])
+        finally:
+            self._updating_settings = False
+        self._update_permission_availability()
+        self._save_user_settings()
+        self.refresh_status()
+        self.append_log(
+            translate(
+                self.language,
+                "profile_applied",
+                profile=translate(self.language, f"profile_{profile}"),
+            )
+        )
+        self._updating_settings = True
+        row.set_selected(0)
+        self._updating_settings = False
+
+    def _on_watchdog_changed(self, row, _property):
+        if self._updating_settings:
+            return
+        self.watchdog_enabled = row.get_active()
+        self._save_user_settings()
+        self._update_status_labels()
 
     def _update_permission_availability(self):
         host_mode = self.sandbox_mode_combo.get_selected() == 0
@@ -620,6 +712,7 @@ class SafeBoxGUI:
             "desktop_environment": DESKTOP_ENVIRONMENTS[
                 self.desktop_environment_combo.get_selected()
             ],
+            "watchdog_enabled": self.watchdog_enabled,
         }
         if not save_user_settings(settings):
             self.append_log(
@@ -692,9 +785,22 @@ class SafeBoxGUI:
 
     def _update_status_labels(self):
         status = self._status_data
+        running = bool(status.get("running"))
+        unresponsive = watchdog_is_stale(status, self.watchdog_enabled)
         self.status_badge.set_text(
-            translate(self.language, "status_running" if status.get("running") else "status_ready")
+            translate(
+                self.language,
+                "status_unresponsive"
+                if unresponsive
+                else ("status_running" if running else "status_ready"),
+            )
         )
+        if unresponsive:
+            self.status_badge.remove_css_class("status-pill")
+            self.status_badge.add_css_class("warning-pill")
+        else:
+            self.status_badge.remove_css_class("warning-pill")
+            self.status_badge.add_css_class("status-pill")
         rootfs_ready = status.get("rootfs_ok") is True
         host_mode = self.sandbox_mode_combo.get_selected() == 0
         host_mode_ready, _missing_tools = parse_host_mode_status(status)
@@ -718,7 +824,17 @@ class SafeBoxGUI:
                 else ("rootfs_ready" if rootfs_ready else "rootfs_missing"),
             )
         )
-        busy = self._busy_starting or self._busy_installing
+        busy = self._busy_starting or self._busy_installing or self._busy_stopping
+        self.btn_stop.set_visible(running)
+        self.btn_stop.set_sensitive(running and not self._busy_stopping)
+        self.btn_stop.set_label(
+            translate(
+                self.language,
+                "stopping_sandbox"
+                if self._busy_stopping
+                else ("recover_sandbox" if unresponsive else "stop_sandbox"),
+            )
+        )
         self.btn_install_rootfs.set_visible(not host_mode and not rootfs_ready)
         self.btn_install_rootfs.set_sensitive(
             not busy and not status.get("running") and not host_mode
@@ -738,6 +854,9 @@ class SafeBoxGUI:
         elif self._busy_starting:
             self.btn_start.set_sensitive(False)
             self.btn_start.set_label(translate(self.language, "starting"))
+        elif self._busy_stopping:
+            self.btn_start.set_sensitive(False)
+            self.btn_start.set_label(translate(self.language, "stopping_sandbox"))
         elif (host_mode and not host_mode_ready) or (
             not host_mode and not rootfs_ready
         ):
@@ -746,6 +865,68 @@ class SafeBoxGUI:
         else:
             self.btn_start.set_sensitive(True)
             self.btn_start.set_label(translate(self.language, "start"))
+
+    def _stop_sandbox(self, *_args):
+        if self._busy_stopping:
+            return
+        core_bin = resolve_bin("safebox-core")
+        if not os.path.isfile(core_bin) or not os.access(core_bin, os.X_OK):
+            self.append_log(translate(self.language, "core_binary_missing"), is_error=True)
+            return
+        self._busy_stopping = True
+        self._update_status_labels()
+        self.append_log(translate(self.language, "stopping_sandbox"))
+
+        def stop_thread():
+            try:
+                result = subprocess.run(
+                    [core_bin, "stop"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.GLib.idle_add(
+                    self._finish_stop_sandbox,
+                    result.returncode,
+                    result.stdout,
+                    result.stderr,
+                )
+            except (OSError, subprocess.SubprocessError) as error:
+                self.GLib.idle_add(
+                    self._finish_stop_sandbox,
+                    1,
+                    "",
+                    str(error),
+                )
+
+        threading.Thread(target=stop_thread, daemon=True).start()
+
+    def _finish_stop_sandbox(self, exit_code, stdout, stderr):
+        self._busy_stopping = False
+        if exit_code == 0:
+            message = (
+                "sandbox_already_stopped"
+                if "No active SafeBox session." in stdout
+                else "sandbox_stopped"
+            )
+            self.append_log(translate(self.language, message))
+        else:
+            for line in stdout.splitlines():
+                self.append_log(line)
+            for line in stderr.splitlines():
+                self.append_log(line, is_error=True)
+            self.append_log(
+                translate(
+                    self.language,
+                    "sandbox_stop_failed",
+                    code=exit_code,
+                    reason=stderr.strip() or stdout.strip() or "unknown error",
+                ),
+                is_error=True,
+            )
+        self.refresh_status()
+        return False
 
     def refresh_status(self):
         self._update_status_labels()

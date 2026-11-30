@@ -14,6 +14,8 @@ RAM_LIMITS = (1, 2, 3, 4, 6, 8)
 RESOLUTIONS = ("1024x768", "1280x720", "1366x768", "1600x900", "1920x1080")
 SANDBOX_MODES = ("host", "rootfs")
 DESKTOP_ENVIRONMENTS = ("auto", "openbox", "icewm", "xfce", "cinnamon")
+SECURITY_PROFILES = ("strict", "balanced", "dev")
+WATCHDOG_STALE_SECONDS = 15
 
 
 @dataclass(frozen=True)
@@ -40,11 +42,27 @@ TRANSLATIONS = {
         "version": "Version",
         "status_ready": "Ready",
         "status_running": "Running",
+        "status_unresponsive": "Sandbox unresponsive",
         "rootfs_ready": "RootFS ready",
         "rootfs_missing": "RootFS not ready",
         "hero_description": "A disposable desktop isolated from your personal files.",
         "start": "Start Sandbox",
         "starting": "Starting sandbox…",
+        "stop_sandbox": "Stop Sandbox",
+        "stopping_sandbox": "Stopping sandbox…",
+        "sandbox_stopped": "Sandbox stopped.",
+        "sandbox_already_stopped": "No active sandbox was running.",
+        "sandbox_stop_failed": "Could not stop sandbox (exit code {code}): {reason}",
+        "recover_sandbox": "Recover / Force Stop",
+        "watchdog": "Unresponsive session watchdog",
+        "watchdog_description": "Detects a stalled SafeBox engine heartbeat and offers recovery.",
+        "security_profile": "Security profile",
+        "security_profile_choose": "Choose a profile…",
+        "security_profile_description": "Apply a session-only preset. Network, audio, and sharing are never saved.",
+        "profile_strict": "Strict (Isolated RootFS)",
+        "profile_balanced": "Balanced (Instant Host)",
+        "profile_dev": "Dev (Network + Writable Share)",
+        "profile_applied": "Applied the {profile} profile. Permission choices are session-only.",
         "sandbox_mode": "Sandbox mode",
         "sandbox_mode_description": "Choose instant read-only access to the host or an isolated RootFS.",
         "sandbox_mode_host": "Instant Host (0 MB)",
@@ -150,11 +168,27 @@ TRANSLATIONS = {
         "version": "Sürüm",
         "status_ready": "Hazır",
         "status_running": "Çalışıyor",
+        "status_unresponsive": "Sanal alan yanıt vermiyor",
         "rootfs_ready": "RootFS hazır",
         "rootfs_missing": "RootFS hazır değil",
         "hero_description": "Kişisel dosyalarınızdan yalıtılmış, geçici bir masaüstü.",
         "start": "Sanal Alanı Başlat",
         "starting": "Sanal alan başlatılıyor…",
+        "stop_sandbox": "Sanal Alanı Durdur",
+        "stopping_sandbox": "Sanal alan durduruluyor…",
+        "sandbox_stopped": "Sanal alan durduruldu.",
+        "sandbox_already_stopped": "Çalışan bir sanal alan yoktu.",
+        "sandbox_stop_failed": "Sanal alan durdurulamadı (çıkış kodu {code}): {reason}",
+        "recover_sandbox": "Kurtar / Zorla Durdur",
+        "watchdog": "Yanıtsız oturum izleyicisi",
+        "watchdog_description": "SafeBox motorunun takılı kalan kalp atışını algılar ve kurtarma seçeneği sunar.",
+        "security_profile": "Güvenlik profili",
+        "security_profile_choose": "Profil seçin…",
+        "security_profile_description": "Yalnızca bu oturum için hazır ayar uygular. Ağ, ses ve paylaşım kaydedilmez.",
+        "profile_strict": "Sıkı (Tam İzole RootFS)",
+        "profile_balanced": "Dengeli (Anında Ana Sistem)",
+        "profile_dev": "Geliştirici (Ağ + Yazılabilir Paylaşım)",
+        "profile_applied": "{profile} profili uygulandı. İzin tercihleri yalnızca bu oturum içindir.",
         "sandbox_mode": "Sanal alan modu",
         "sandbox_mode_description": "Ana sisteme anında salt okunur erişim veya izole RootFS seçin.",
         "sandbox_mode_host": "Anında Başlat (0 MB)",
@@ -261,6 +295,7 @@ def default_user_settings():
         "resolution": "1366x768",
         "sandbox_mode": "host",
         "desktop_environment": "auto",
+        "watchdog_enabled": True,
     }
 
 
@@ -284,6 +319,7 @@ def _validated_settings(settings):
     resolution = settings.get("resolution")
     sandbox_mode = settings.get("sandbox_mode")
     desktop_environment = settings.get("desktop_environment")
+    watchdog_enabled = settings.get("watchdog_enabled", defaults["watchdog_enabled"])
     if language not in ("tr", "en"):
         language = defaults["language"]
     if theme not in ("system", "dark", "light"):
@@ -302,6 +338,8 @@ def _validated_settings(settings):
         sandbox_mode = defaults["sandbox_mode"]
     if desktop_environment not in DESKTOP_ENVIRONMENTS:
         desktop_environment = defaults["desktop_environment"]
+    if not isinstance(watchdog_enabled, bool):
+        watchdog_enabled = defaults["watchdog_enabled"]
     return {
         "language": language,
         "theme": theme,
@@ -310,7 +348,46 @@ def _validated_settings(settings):
         "resolution": resolution,
         "sandbox_mode": sandbox_mode,
         "desktop_environment": desktop_environment,
+        "watchdog_enabled": watchdog_enabled,
     }
+
+
+def security_profile_settings(profile):
+    """Return transient profile flags; permission values are never persisted."""
+    profiles = {
+        "strict": {
+            "sandbox_mode": "rootfs",
+            "seccomp": True,
+            "network": False,
+            "audio": False,
+            "shared_folder": False,
+        },
+        "balanced": {
+            "sandbox_mode": "host",
+            "seccomp": True,
+            "network": False,
+            "audio": False,
+            "shared_folder": False,
+        },
+        "dev": {
+            "sandbox_mode": "rootfs",
+            "seccomp": True,
+            "network": True,
+            "audio": False,
+            "shared_folder": True,
+        },
+    }
+    if profile not in profiles:
+        raise ValueError(f"Unknown security profile: {profile}")
+    return profiles[profile].copy()
+
+
+def watchdog_is_stale(status, enabled=True):
+    """Return whether a running engine has a missing or stale heartbeat."""
+    if not enabled or not status.get("running"):
+        return False
+    age = status.get("watchdog_age_secs")
+    return type(age) is not int or age >= WATCHDOG_STALE_SECONDS
 
 
 def load_user_settings(config_home=None):
