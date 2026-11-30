@@ -17,7 +17,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use config::{
-    find_in_path, parse_args, validate_rootfs, CliAction, RuntimePaths, SandboxConfig, VERSION,
+    find_in_path, parse_args, validate_rootfs, CliAction, RuntimePaths, SandboxConfig, SandboxMode,
+    VERSION,
 };
 
 struct EngineLog {
@@ -172,6 +173,8 @@ fn print_help() {
          \x20 safebox-core [SEÇENEKLER] [RAM_GB] [CPU_CORES] [RESOLUTION] [SHARE] [AUDIO] [NET] [SECCOMP]\n\
          \x20 safebox-core status [--json] [--rootfs <YOL>]\n\n\
          Seçenekler:\n\
+         \x20 --mode <host|rootfs> Varsayılan host modu veya izole RootFS modu\n\
+         \x20 --desktop <ad>      auto, openbox, icewm, xfce veya cinnamon\n\
          \x20 --rootfs <YOL>      Varsayılan /var/lib/safebox/rootfs yerine özel RootFS yolu kullan (test amaçlı)\n\
          \x20 --share-dir <YOL>   Varsayılan paylaşım/varlık dizini yerine özel dizin kullan\n\
          \x20 -h, --help          Yardım metnini göster\n\
@@ -268,6 +271,7 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
 
 fn build_status_json_payload(paths: &RuntimePaths, rootfs: &Path, proc_root: &Path) -> String {
     let rootfs_ok = validate_rootfs(rootfs);
+    let host_mode_ok = find_in_path("bwrap").is_some() && find_in_path("Xephyr").is_some();
     let bwrap_raw = fs::read_to_string(&paths.bwrap_json).unwrap_or_default();
     let state_raw = fs::read_to_string(&paths.state_json).unwrap_or_default();
 
@@ -372,6 +376,7 @@ fn build_status_json_payload(paths: &RuntimePaths, rootfs: &Path, proc_root: &Pa
          \x20 \"desktop\": \"Cinnamon 2D\",\n\
          \x20 \"running\": {running},\n\
          \x20 \"rootfs_ok\": {rootfs_ok},\n\
+         \x20 \"host_mode_ok\": {host_mode_ok},\n\
          \x20 \"rootfs_path\": \"{}\",\n\
          \x20 \"runtime_dir\": \"{}\",\n\
          \x20 \"child_pid\": {},\n\
@@ -623,12 +628,152 @@ fn validate_share_and_etc(guard: &mut RuntimeGuard, share_dir: &Path) -> Result<
     Ok(())
 }
 
+fn append_host_system_bind(
+    args: &mut Vec<String>,
+    host_root: &Path,
+    path: &str,
+    optional: bool,
+) -> Result<(), String> {
+    let source = host_root.join(path.trim_start_matches('/'));
+    let metadata = match fs::symlink_metadata(&source) {
+        Ok(metadata) => metadata,
+        Err(_) if optional => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "Host system directory is unavailable ({}): {error}",
+                source.display()
+            ))
+        }
+    };
+
+    if metadata.file_type().is_symlink() {
+        let resolved = fs::canonicalize(&source).map_err(|error| {
+            format!(
+                "Host system symlink cannot be resolved ({}): {error}",
+                source.display()
+            )
+        })?;
+        let usr_root = fs::canonicalize(host_root.join("usr"))
+            .map_err(|error| format!("Host /usr cannot be resolved: {error}"))?;
+        if !resolved.starts_with(&usr_root) || !resolved.is_dir() {
+            return Err(format!(
+                "Host system symlink points outside /usr ({} -> {})",
+                source.display(),
+                resolved.display()
+            ));
+        }
+        let root = fs::canonicalize(host_root)
+            .map_err(|error| format!("Host root cannot be resolved: {error}"))?;
+        let target = resolved.strip_prefix(root).map_err(|_| {
+            format!(
+                "Host system symlink escapes host root: {}",
+                source.display()
+            )
+        })?;
+        args.extend([
+            "--symlink".into(),
+            target.to_string_lossy().into_owned(),
+            path.into(),
+        ]);
+    } else if metadata.is_dir() {
+        args.extend([
+            "--ro-bind".into(),
+            source.to_string_lossy().into_owned(),
+            path.into(),
+        ]);
+    } else {
+        return Err(format!(
+            "Host system path is not a directory ({}).",
+            source.display()
+        ));
+    }
+    Ok(())
+}
+
+fn build_host_mount_args(host_root: &Path, network: bool) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let usr = host_root.join("usr");
+    let usr_metadata =
+        fs::symlink_metadata(&usr).map_err(|error| format!("Host /usr is unavailable: {error}"))?;
+    if usr_metadata.file_type().is_symlink() || !usr_metadata.is_dir() {
+        return Err("Host /usr must be a real directory.".into());
+    }
+    args.extend([
+        "--ro-bind".into(),
+        usr.to_string_lossy().into_owned(),
+        "/usr".into(),
+    ]);
+
+    for (path, optional) in [
+        ("/bin", false),
+        ("/sbin", false),
+        ("/lib", false),
+        ("/lib64", true),
+    ] {
+        append_host_system_bind(&mut args, host_root, path, optional)?;
+    }
+
+    args.extend(["--tmpfs".into(), "/etc".into()]);
+    let etc_root = fs::canonicalize(host_root.join("etc"))
+        .map_err(|error| format!("Host /etc cannot be resolved: {error}"))?;
+    let usr_root =
+        fs::canonicalize(&usr).map_err(|error| format!("Host /usr cannot be resolved: {error}"))?;
+    let run_root = fs::canonicalize(host_root.join("run")).ok();
+    let safe_etc_entries = [
+        ("alternatives", true, false),
+        ("fonts", true, false),
+        ("ssl", true, false),
+        ("ca-certificates", true, false),
+        ("ld.so.cache", false, false),
+        ("ld.so.conf", false, false),
+        ("ld.so.conf.d", true, false),
+        ("xdg", true, false),
+        ("X11", true, false),
+        ("gtk-3.0", true, false),
+        ("gtk-4.0", true, false),
+        ("hosts", false, false),
+        ("resolv.conf", false, true),
+    ];
+
+    for (entry, is_dir, network_only) in safe_etc_entries {
+        if network_only && !network {
+            continue;
+        }
+        let source = host_root.join("etc").join(entry);
+        let Ok(resolved) = fs::canonicalize(&source) else {
+            continue;
+        };
+        if resolved == etc_root.join("shadow") || resolved == etc_root.join("gshadow") {
+            continue;
+        }
+        let allowed_source = resolved.starts_with(&etc_root)
+            || resolved.starts_with(&usr_root)
+            || (network_only
+                && run_root
+                    .as_ref()
+                    .is_some_and(|run| resolved.starts_with(run)));
+        let metadata = match fs::metadata(&resolved) {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        if !allowed_source || metadata.is_dir() != is_dir {
+            continue;
+        }
+        args.extend([
+            "--ro-bind".into(),
+            resolved.to_string_lossy().into_owned(),
+            format!("/etc/{entry}"),
+        ]);
+    }
+    Ok(args)
+}
+
 fn build_bwrap_args(
     cfg: &SandboxConfig,
     paths: &RuntimePaths,
     disp: &str,
     log: &mut Option<EngineLog>,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let mut emit = |msg: &str| {
         if let Some(l) = log.as_mut() {
             l.line(msg);
@@ -640,6 +785,7 @@ fn build_bwrap_args(
         args.push(src.to_string_lossy().into_owned());
         args.push(dst.to_string());
     };
+    let share_enabled = cfg.share_folder && cfg.mode == SandboxMode::Rootfs;
 
     let mut args: Vec<String> = vec![
         "--clearenv".into(),
@@ -656,7 +802,38 @@ fn build_bwrap_args(
         "safebox-sandbox".into(),
     ];
 
-    push_bind(&mut args, "--ro-bind", &cfg.rootfs, "/");
+    match cfg.mode {
+        SandboxMode::Rootfs => {
+            push_bind(&mut args, "--ro-bind", &cfg.rootfs, "/");
+            for f in [
+                "passwd",
+                "group",
+                "shadow",
+                "nsswitch.conf",
+                "hostname",
+                "hosts",
+            ] {
+                push_bind(
+                    &mut args,
+                    "--ro-bind",
+                    &cfg.share_dir.join("guest-etc").join(f),
+                    &format!("/etc/{f}"),
+                );
+            }
+        }
+        SandboxMode::Host => {
+            args.extend(build_host_mount_args(Path::new("/"), cfg.net)?);
+            for f in ["passwd", "group", "nsswitch.conf", "hostname"] {
+                push_bind(
+                    &mut args,
+                    "--ro-bind",
+                    &cfg.share_dir.join("guest-etc").join(f),
+                    &format!("/etc/{f}"),
+                );
+            }
+        }
+    }
+
     push_bind(
         &mut args,
         "--ro-bind",
@@ -669,22 +846,6 @@ fn build_bwrap_args(
         &paths.etc_mock_dir.join("os-release"),
         "/etc/os-release",
     );
-
-    for f in [
-        "passwd",
-        "group",
-        "shadow",
-        "nsswitch.conf",
-        "hostname",
-        "hosts",
-    ] {
-        push_bind(
-            &mut args,
-            "--ro-bind",
-            &cfg.share_dir.join("guest-etc").join(f),
-            &format!("/etc/{f}"),
-        );
-    }
 
     args.extend(["--dev".into(), "/dev".into()]);
     for dev in [
@@ -725,6 +886,21 @@ fn build_bwrap_args(
         "/sys/devices/system/cpu/online",
     );
 
+    if cfg.mode == SandboxMode::Host {
+        args.extend([
+            "--dir".into(),
+            "/home".into(),
+            "--tmpfs".into(),
+            "/home/safebox".into(),
+        ]);
+    } else {
+        args.extend([
+            "--tmpfs".into(),
+            "/home".into(),
+            "--dir".into(),
+            "/home/safebox".into(),
+        ]);
+    }
     args.extend([
         "--tmpfs".into(),
         "/tmp".into(),
@@ -752,16 +928,6 @@ fn build_bwrap_args(
         "--setenv".into(),
         "XDG_RUNTIME_DIR".into(),
         "/run/user/1000".into(),
-        "--tmpfs".into(),
-        "/home".into(),
-        "--ro-bind-try".into(),
-        "/usr/share/icons".into(),
-        "/usr/share/icons".into(),
-        "--ro-bind-try".into(),
-        "/usr/share/themes".into(),
-        "/usr/share/themes".into(),
-        "--dir".into(),
-        "/home/safebox".into(),
         "--dir".into(),
         "/home/safebox/.local/bin".into(),
         "--setenv".into(),
@@ -781,8 +947,23 @@ fn build_bwrap_args(
         "/home/safebox/.local/bin:/usr/local/bin:/usr/bin:/bin".into(),
         "--setenv".into(),
         "SAFEBOX_SHARE".into(),
-        if cfg.share_folder { "1" } else { "0" }.into(),
+        if share_enabled { "1" } else { "0" }.into(),
+        "--setenv".into(),
+        "SAFEBOX_DESKTOP".into(),
+        cfg.desktop.as_str().into(),
+        "--chdir".into(),
+        "/home/safebox".into(),
     ]);
+    if cfg.mode == SandboxMode::Rootfs {
+        args.extend([
+            "--ro-bind-try".into(),
+            "/usr/share/icons".into(),
+            "/usr/share/icons".into(),
+            "--ro-bind-try".into(),
+            "/usr/share/themes".into(),
+            "/usr/share/themes".into(),
+        ]);
+    }
 
     push_bind(
         &mut args,
@@ -800,13 +981,15 @@ fn build_bwrap_args(
 
     if cfg.net {
         emit("[BİLGİ] Ağ namespace'i paylaşılıyor (Ana makine internet erişimi).");
-        let resolved_dir = Path::new("/run/systemd/resolve");
-        if resolved_dir.is_dir() {
-            push_bind(&mut args, "--ro-bind", resolved_dir, "/run/systemd/resolve");
-        }
-        let resolv_conf = Path::new("/etc/resolv.conf");
-        if resolv_conf.is_file() {
-            push_bind(&mut args, "--ro-bind-try", resolv_conf, "/etc/resolv.conf");
+        if cfg.mode == SandboxMode::Rootfs {
+            let resolved_dir = Path::new("/run/systemd/resolve");
+            if resolved_dir.is_dir() {
+                push_bind(&mut args, "--ro-bind", resolved_dir, "/run/systemd/resolve");
+            }
+            let resolv_conf = Path::new("/etc/resolv.conf");
+            if resolv_conf.is_file() {
+                push_bind(&mut args, "--ro-bind-try", resolv_conf, "/etc/resolv.conf");
+            }
         }
     } else {
         emit("[BİLGİ] Ağ namespace'i tamamen izole ediliyor (İnternet yok).");
@@ -851,7 +1034,7 @@ fn build_bwrap_args(
         }
     }
 
-    if cfg.share_folder {
+    if share_enabled {
         let home = env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
@@ -862,6 +1045,8 @@ fn build_bwrap_args(
             "[BİLGİ] Paylaşım klasörü bağlandı: {} -> /home/safebox/Paylasim",
             share_host.display()
         ));
+    } else if cfg.share_folder {
+        emit("[UYARI] Yazılabilir paylaşım yalnızca RootFS modunda kullanılabilir.");
     } else {
         emit("[BİLGİ] Paylaşım klasörü kapalı.");
     }
@@ -882,7 +1067,7 @@ fn build_bwrap_args(
         "/home/safebox/.local/bin/guest-init",
     );
     args.push("/home/safebox/.local/bin/guest-init".into());
-    args
+    Ok(args)
 }
 
 fn parse_cpu_list(spec: &str) -> Result<Vec<usize>, String> {
@@ -996,7 +1181,7 @@ fn run_engine(cfg: SandboxConfig) -> i32 {
         return 1;
     }
 
-    if !validate_rootfs(&cfg.rootfs) {
+    if cfg.mode == SandboxMode::Rootfs && !validate_rootfs(&cfg.rootfs) {
         if let Some(mut log) = EngineLog::open_append(&paths.engine_log) {
             log.line(&format!(
                 "[HATA] RootFS eksik, bozuk veya temel bileşenler eksik: {}",
@@ -1104,7 +1289,15 @@ fn run_engine(cfg: SandboxConfig) -> i32 {
         guard.log_line("[UYARI] Seccomp BPF filtresi kullanıcı tercihiyle devre dışı bırakıldı.");
     }
 
-    let bwrap_args = build_bwrap_args(&cfg, &paths, &disp, &mut guard.log);
+    let bwrap_args = match build_bwrap_args(&cfg, &paths, &disp, &mut guard.log) {
+        Ok(args) => args,
+        Err(error) => {
+            guard.log_line(&format!(
+                "[HATA] Sandbox mount layout oluşturulamadı: {error}"
+            ));
+            return 1;
+        }
+    };
 
     if find_in_path("systemd-run").is_none() {
         guard.log_line("[HATA] Güvenlik politikası (Cgroup/systemd-run) uygulanamadığı için başlatma iptal edildi.");
@@ -1291,6 +1484,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DesktopEnvironment;
 
     #[test]
     fn bwrap_args_include_hardening_and_seccomp() {
@@ -1316,6 +1510,8 @@ mod tests {
             xephyr_closed_flag: tmp.join("run/xephyr-closed"),
         };
         let cfg = SandboxConfig {
+            mode: SandboxMode::Rootfs,
+            desktop: DesktopEnvironment::Cinnamon,
             ram_gb: 2,
             cpu_cores: 2,
             resolution: "1280x720".into(),
@@ -1327,7 +1523,7 @@ mod tests {
             share_dir,
         };
         let mut log = None;
-        let args = build_bwrap_args(&cfg, &paths, ":10", &mut log);
+        let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();
         assert!(args.contains(&"--unshare-cgroup-try".to_string()));
         assert!(args.contains(&"--unshare-net".to_string()));
         assert!(args.windows(2).any(|w| w == ["--seccomp", "7"]));
@@ -1335,6 +1531,90 @@ mod tests {
         assert!(args
             .iter()
             .any(|a| a == "/home/safebox/.local/bin/guest-init"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn host_mode_mounts_read_only_system_without_home_or_shadow() {
+        let tmp = std::env::temp_dir().join(format!("safebox_host_args_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let share_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../usr/share/safebox")
+            .canonicalize()
+            .unwrap();
+        let paths = RuntimePaths {
+            log_dir: tmp.clone(),
+            proc_mock_dir: tmp.join("mock_proc"),
+            sys_mock_dir: tmp.join("mock_sys"),
+            etc_mock_dir: tmp.join("mock_etc"),
+            engine_log: tmp.join("engine.log"),
+            runtime_dir: tmp.join("run"),
+            lock_file: tmp.join("run/safebox.lock"),
+            pid_file: tmp.join("run/safebox-core.pid"),
+            bwrap_json: tmp.join("run/safebox-bwrap.json"),
+            state_json: tmp.join("run/safebox-state.json"),
+            seccomp_bpf: tmp.join("run/safebox-seccomp.bpf"),
+            xephyr_closed_flag: tmp.join("run/xephyr-closed"),
+        };
+        let cfg = SandboxConfig {
+            mode: SandboxMode::Host,
+            desktop: DesktopEnvironment::Auto,
+            ram_gb: 2,
+            cpu_cores: 2,
+            resolution: "1280x720".into(),
+            share_folder: true,
+            audio: false,
+            net: false,
+            seccomp: true,
+            rootfs: tmp.join("unused-rootfs"),
+            share_dir,
+        };
+        let mut log = None;
+        let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();
+
+        assert!(args
+            .windows(3)
+            .any(|args| args == ["--ro-bind", "/usr", "/usr"]));
+        assert!(args
+            .windows(2)
+            .any(|args| args == ["--tmpfs", "/home/safebox"]));
+        assert!(args
+            .windows(3)
+            .any(|args| args == ["--setenv", "SAFEBOX_SHARE", "0"]));
+        assert!(!args.iter().any(|arg| arg.contains("SafeBox-Paylasim")));
+        for mount in args.windows(3) {
+            if matches!(
+                mount[0].as_str(),
+                "--ro-bind" | "--bind" | "--ro-bind-try" | "--bind-try" | "--dev-bind"
+            ) {
+                let source = Path::new(&mount[1]);
+                assert!(!source.starts_with("/home"), "host home bound: {mount:?}");
+                assert_ne!(source, Path::new("/root"), "host root bound: {mount:?}");
+                assert_ne!(
+                    source,
+                    Path::new("/etc/shadow"),
+                    "host shadow bound: {mount:?}"
+                );
+                assert_ne!(
+                    source,
+                    Path::new("/etc/gshadow"),
+                    "host gshadow bound: {mount:?}"
+                );
+                assert_ne!(mount[2], "/etc/shadow", "shadow path mounted: {mount:?}");
+                assert_ne!(mount[2], "/etc/gshadow", "gshadow path mounted: {mount:?}");
+            }
+        }
+        assert!(args.contains(&"--unshare-user".to_string()));
+        assert!(args.contains(&"--unshare-pid".to_string()));
+        assert!(args.contains(&"--unshare-ipc".to_string()));
+        assert!(args.contains(&"--unshare-uts".to_string()));
+        assert!(args.contains(&"--unshare-cgroup-try".to_string()));
+        assert!(args.windows(2).any(|args| args == ["--seccomp", "7"]));
+        assert!(!args.iter().any(|arg| arg == "/etc/resolv.conf"));
+        assert!(!args.iter().any(|arg| arg == "/tmp/.X11-unix/X0"));
+        assert!(!args.iter().any(|arg| arg == "/dev/dri"));
+        assert!(!args.iter().any(|arg| arg.starts_with("/dev/nvidia")));
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1383,6 +1663,7 @@ mod tests {
         let idle = build_status_json_payload(&paths, &rootfs, &proc_root);
         assert_eq!(extract_json_bool(&idle, "running"), Some(false));
         assert_eq!(extract_json_bool(&idle, "rootfs_ok"), Some(false));
+        assert!(extract_json_bool(&idle, "host_mode_ok").is_some());
 
         fs::write(&paths.bwrap_json, r#"{"child-pid": 4242}"#).unwrap();
         fs::write(

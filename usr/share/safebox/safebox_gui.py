@@ -14,8 +14,10 @@ import time
 
 from safebox_gui_state import (
     DEFAULT_PERMISSIONS,
+    DESKTOP_ENVIRONMENTS,
     RAM_LIMITS,
     RESOLUTIONS,
+    SANDBOX_MODES,
     allowed_cpu_count,
     cpu_list_count,
     get_app_version,
@@ -420,6 +422,43 @@ class SafeBoxGUI:
         self.appearance_combo.connect(
             "notify::selected", self._on_appearance_selected
         )
+
+        self.sandbox_mode_combo = self._combo_row(
+            preferences,
+            "sandbox_mode",
+            [
+                translate(self.language, "sandbox_mode_host"),
+                translate(self.language, "sandbox_mode_rootfs"),
+            ],
+            SANDBOX_MODES.index(self.user_settings["sandbox_mode"]),
+        )
+        self._bind(
+            self.sandbox_mode_combo,
+            "set_subtitle",
+            "sandbox_mode_description",
+        )
+        self.sandbox_mode_combo.connect(
+            "notify::selected", self._on_launcher_mode_changed
+        )
+
+        self.desktop_environment_combo = self._combo_row(
+            preferences,
+            "desktop_environment",
+            [
+                translate(self.language, f"desktop_{environment}")
+                for environment in DESKTOP_ENVIRONMENTS
+            ],
+            DESKTOP_ENVIRONMENTS.index(self.user_settings["desktop_environment"]),
+        )
+        self._bind(
+            self.desktop_environment_combo,
+            "set_subtitle",
+            "desktop_environment_description",
+        )
+        self.desktop_environment_combo.connect(
+            "notify::selected", self._on_launcher_mode_changed
+        )
+        self._update_permission_availability()
         self._refresh_settings_choices()
         self.pages.add_titled(page, "settings", translate(self.language, "settings"))
 
@@ -485,6 +524,26 @@ class SafeBoxGUI:
             )
             self.appearance_combo.set_model(appearance_model)
             self.appearance_combo.set_selected(self._appearance_index)
+            mode_model = self.Gtk.StringList.new(
+                [
+                    translate(self.language, "sandbox_mode_host"),
+                    translate(self.language, "sandbox_mode_rootfs"),
+                ]
+            )
+            self.sandbox_mode_combo.set_model(mode_model)
+            self.sandbox_mode_combo.set_selected(
+                SANDBOX_MODES.index(self.user_settings["sandbox_mode"])
+            )
+            desktop_model = self.Gtk.StringList.new(
+                [
+                    translate(self.language, f"desktop_{environment}")
+                    for environment in DESKTOP_ENVIRONMENTS
+                ]
+            )
+            self.desktop_environment_combo.set_model(desktop_model)
+            self.desktop_environment_combo.set_selected(
+                DESKTOP_ENVIRONMENTS.index(self.user_settings["desktop_environment"])
+            )
         finally:
             self._updating_settings = False
 
@@ -501,6 +560,27 @@ class SafeBoxGUI:
         self._appearance_index = row.get_selected()
         self._set_theme(self._appearance_index)
         self._save_user_settings()
+
+    def _on_launcher_mode_changed(self, *_args):
+        if self._updating_settings:
+            return
+        self._save_user_settings()
+        self._update_permission_availability()
+        self._update_status_labels()
+
+    def _update_permission_availability(self):
+        host_mode = self.sandbox_mode_combo.get_selected() == 0
+        if host_mode and self.chk_share.get_active():
+            self.chk_share.set_active(False)
+        self.chk_share.set_sensitive(not host_mode)
+        self.chk_share.set_subtitle(
+            translate(
+                self.language,
+                "shared_folder_host_disabled"
+                if host_mode
+                else "shared_folder_description",
+            )
+        )
 
     def _set_theme(self, selected):
         scheme = (
@@ -521,9 +601,15 @@ class SafeBoxGUI:
             "cpu_limit": int(self.cpu_combo.get_value()),
             "ram_limit": int(self._combo_value(self.ram_combo).split()[0]),
             "resolution": self._combo_value(self.res_combo),
+            "sandbox_mode": SANDBOX_MODES[self.sandbox_mode_combo.get_selected()],
+            "desktop_environment": DESKTOP_ENVIRONMENTS[
+                self.desktop_environment_combo.get_selected()
+            ],
         }
         if not save_user_settings(settings):
             self.append_log(translate(self.language, "settings_save_failed"))
+        else:
+            self.user_settings = settings
 
     def _update_language(self):
         for widget, method, key in self.translatable:
@@ -537,6 +623,7 @@ class SafeBoxGUI:
             child = self.pages.get_child_by_name(key)
             self.pages.get_page(child).set_title(translate(self.language, key))
         self._refresh_settings_choices()
+        self._update_permission_availability()
         self._update_status_labels()
 
     def _sync_theme_class(self, *_args):
@@ -582,18 +669,31 @@ class SafeBoxGUI:
             translate(self.language, "status_running" if status.get("running") else "status_ready")
         )
         rootfs_ready = status.get("rootfs_ok") is True
-        if rootfs_ready:
+        host_mode = self.sandbox_mode_combo.get_selected() == 0
+        host_mode_ready = status.get("host_mode_ok") is True
+        if host_mode and host_mode_ready or not host_mode and rootfs_ready:
             self.rootfs_badge.remove_css_class("warning-pill")
             self.rootfs_badge.add_css_class("status-pill")
         else:
             self.rootfs_badge.remove_css_class("status-pill")
             self.rootfs_badge.add_css_class("warning-pill")
         self.rootfs_badge.set_text(
-            translate(self.language, "rootfs_ready" if rootfs_ready else "rootfs_missing")
+            translate(
+                self.language,
+                (
+                    "host_mode_ready"
+                    if host_mode_ready
+                    else "host_mode_unavailable"
+                )
+                if host_mode
+                else ("rootfs_ready" if rootfs_ready else "rootfs_missing"),
+            )
         )
         busy = self._busy_starting or self._busy_installing
-        self.btn_install_rootfs.set_visible(not rootfs_ready)
-        self.btn_install_rootfs.set_sensitive(not busy and not status.get("running"))
+        self.btn_install_rootfs.set_visible(not host_mode and not rootfs_ready)
+        self.btn_install_rootfs.set_sensitive(
+            not busy and not status.get("running") and not host_mode
+        )
         self.btn_install_rootfs.set_label(
             translate(
                 self.language,
@@ -609,6 +709,11 @@ class SafeBoxGUI:
         elif self._busy_starting:
             self.btn_start.set_sensitive(False)
             self.btn_start.set_label(translate(self.language, "starting"))
+        elif (host_mode and not host_mode_ready) or (
+            not host_mode and not rootfs_ready
+        ):
+            self.btn_start.set_sensitive(False)
+            self.btn_start.set_label(translate(self.language, "start"))
         else:
             self.btn_start.set_sensitive(True)
             self.btn_start.set_label(translate(self.language, "start"))
@@ -1178,10 +1283,27 @@ class SafeBoxGUI:
         self._busy_starting = True
         self.btn_start.set_label(translate(self.language, "starting"))
         self.append_log(f"[BAŞLATILIYOR] RAM={ram}GB, CPU={cpu}, Ekran={res}, Seccomp={seccomp}...")
+        sandbox_mode = SANDBOX_MODES[self.sandbox_mode_combo.get_selected()]
+        desktop_environment = DESKTOP_ENVIRONMENTS[
+            self.desktop_environment_combo.get_selected()
+        ]
 
         def run_thread():
             engine_path = resolve_bin("safebox-core")
-            cmd = [engine_path, ram, cpu, res, share, audio, net, seccomp]
+            cmd = [
+                engine_path,
+                "--mode",
+                sandbox_mode,
+                "--desktop",
+                desktop_environment,
+                ram,
+                cpu,
+                res,
+                share,
+                audio,
+                net,
+                seccomp,
+            ]
             try:
                 proc = subprocess.run(cmd)
                 rc = proc.returncode

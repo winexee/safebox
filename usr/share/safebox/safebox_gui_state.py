@@ -11,6 +11,8 @@ from dataclasses import dataclass
 
 RAM_LIMITS = (1, 2, 3, 4, 6, 8)
 RESOLUTIONS = ("1024x768", "1280x720", "1366x768", "1600x900", "1920x1080")
+SANDBOX_MODES = ("host", "rootfs")
+DESKTOP_ENVIRONMENTS = ("auto", "openbox", "icewm", "xfce", "cinnamon")
 
 
 @dataclass(frozen=True)
@@ -42,6 +44,19 @@ TRANSLATIONS = {
         "hero_description": "A disposable desktop isolated from your personal files.",
         "start": "Start Sandbox",
         "starting": "Starting sandbox…",
+        "sandbox_mode": "Sandbox mode",
+        "sandbox_mode_description": "Choose instant read-only access to the host or an isolated RootFS.",
+        "sandbox_mode_host": "Instant Host (0 MB)",
+        "sandbox_mode_rootfs": "Isolated RootFS",
+        "desktop_environment": "Desktop environment",
+        "desktop_environment_description": "Choose a session available inside the selected sandbox.",
+        "desktop_auto": "Auto (Lightest)",
+        "desktop_openbox": "Openbox",
+        "desktop_icewm": "IceWM",
+        "desktop_xfce": "XFCE",
+        "desktop_cinnamon": "Cinnamon",
+        "host_mode_ready": "Instant Host ready",
+        "host_mode_unavailable": "Instant Host unavailable",
         "install_rootfs": "Install RootFS",
         "installing_rootfs": "Installing RootFS…",
         "rootfs_install_started": "RootFS setup started. Progress is shown in Console & Diagnostics.",
@@ -74,6 +89,7 @@ TRANSLATIONS = {
         "audio_description": "Shares the host audio socket and may expose microphone access.",
         "shared_folder": "Writable shared folder",
         "shared_folder_description": "Mounts ~/SafeBox-Paylasim as a read/write folder.",
+        "shared_folder_host_disabled": "Writable sharing is available only in Isolated RootFS mode.",
         "seccomp": "Seccomp system-call filter",
         "seccomp_description": "Blocks high-risk kernel and namespace system calls.",
         "security_impact": "Security impact",
@@ -133,6 +149,19 @@ TRANSLATIONS = {
         "hero_description": "Kişisel dosyalarınızdan yalıtılmış, geçici bir masaüstü.",
         "start": "Sanal Alanı Başlat",
         "starting": "Sanal alan başlatılıyor…",
+        "sandbox_mode": "Sanal alan modu",
+        "sandbox_mode_description": "Ana sisteme anında salt okunur erişim veya izole RootFS seçin.",
+        "sandbox_mode_host": "Anında Başlat (0 MB)",
+        "sandbox_mode_rootfs": "Tam İzole RootFS",
+        "desktop_environment": "Masaüstü ortamı",
+        "desktop_environment_description": "Seçili sanal alanda kullanılabilir oturumu seçin.",
+        "desktop_auto": "Otomatik (En Hafif)",
+        "desktop_openbox": "Openbox",
+        "desktop_icewm": "IceWM",
+        "desktop_xfce": "XFCE",
+        "desktop_cinnamon": "Cinnamon",
+        "host_mode_ready": "Anında Ana Sistem hazır",
+        "host_mode_unavailable": "Anında Ana Sistem kullanılamıyor",
         "install_rootfs": "RootFS Kur",
         "installing_rootfs": "RootFS kuruluyor…",
         "rootfs_install_started": "RootFS kurulumu başladı. İlerleme Konsol ve Tanılama bölümünde gösteriliyor.",
@@ -165,6 +194,7 @@ TRANSLATIONS = {
         "audio_description": "Ana sistem ses soketini paylaşır ve mikrofon erişimi açabilir.",
         "shared_folder": "Yazılabilir paylaşılan klasör",
         "shared_folder_description": "~/SafeBox-Paylasim dizinini okuma/yazma ile bağlar.",
+        "shared_folder_host_disabled": "Yazılabilir paylaşım yalnızca Tam İzole RootFS modunda kullanılabilir.",
         "seccomp": "Seccomp sistem çağrısı filtresi",
         "seccomp_description": "Yüksek riskli çekirdek ve ad alanı çağrılarını engeller.",
         "security_impact": "Güvenlik etkisi",
@@ -218,6 +248,8 @@ def default_user_settings():
         "cpu_limit": max(1, allowed_cpu_count() // 2),
         "ram_limit": 4,
         "resolution": "1366x768",
+        "sandbox_mode": "host",
+        "desktop_environment": "auto",
     }
 
 
@@ -239,6 +271,8 @@ def _validated_settings(settings):
     cpu_limit = settings.get("cpu_limit")
     ram_limit = settings.get("ram_limit")
     resolution = settings.get("resolution")
+    sandbox_mode = settings.get("sandbox_mode")
+    desktop_environment = settings.get("desktop_environment")
     if language not in ("tr", "en"):
         language = defaults["language"]
     if theme not in ("system", "dark", "light"):
@@ -253,12 +287,18 @@ def _validated_settings(settings):
         ram_limit = defaults["ram_limit"]
     if resolution not in RESOLUTIONS:
         resolution = defaults["resolution"]
+    if sandbox_mode not in SANDBOX_MODES:
+        sandbox_mode = defaults["sandbox_mode"]
+    if desktop_environment not in DESKTOP_ENVIRONMENTS:
+        desktop_environment = defaults["desktop_environment"]
     return {
         "language": language,
         "theme": theme,
         "cpu_limit": cpu_limit,
         "ram_limit": ram_limit,
         "resolution": resolution,
+        "sandbox_mode": sandbox_mode,
+        "desktop_environment": desktop_environment,
     }
 
 

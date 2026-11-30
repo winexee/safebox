@@ -75,6 +75,8 @@ fn cli_help_version_and_invalid_inputs() {
     let missing_rootfs = tmp.join("missing_rootfs");
     let out_rootfs = Command::new(&bin)
         .args([
+            "--mode",
+            "rootfs",
             "--rootfs",
             missing_rootfs.to_str().unwrap(),
             "4",
@@ -197,7 +199,7 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
     let bin = bin_path();
     let share = repo_share_dir();
     let base_cmd = format!(
-        "\"{}\" --rootfs \"{}\" --share-dir \"{}\" 2 2 1280x720 1 0 0 1",
+        "\"{}\" --mode rootfs --rootfs \"{}\" --share-dir \"{}\" 2 2 1280x720 1 0 0 1",
         bin.display(),
         rootfs.display(),
         share.display()

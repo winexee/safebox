@@ -8,8 +8,62 @@ use crate::sys;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_ROOTFS: &str = "/var/lib/safebox/rootfs";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxMode {
+    Host,
+    Rootfs,
+}
+
+impl SandboxMode {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "host" => Ok(Self::Host),
+            "rootfs" => Ok(Self::Rootfs),
+            _ => Err(format!(
+                "[HATA] Geçersiz sandbox modu: {value} (host veya rootfs olmalı)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopEnvironment {
+    Auto,
+    Openbox,
+    Icewm,
+    Xfce,
+    Cinnamon,
+}
+
+impl DesktopEnvironment {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "openbox" => Ok(Self::Openbox),
+            "icewm" => Ok(Self::Icewm),
+            "xfce" => Ok(Self::Xfce),
+            "cinnamon" => Ok(Self::Cinnamon),
+            _ => Err(format!(
+                "[HATA] Geçersiz masaüstü ortamı: {value} (auto, openbox, icewm, xfce veya cinnamon olmalı)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Openbox => "openbox",
+            Self::Icewm => "icewm",
+            Self::Xfce => "xfce",
+            Self::Cinnamon => "cinnamon",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxConfig {
+    pub mode: SandboxMode,
+    pub desktop: DesktopEnvironment,
     pub ram_gb: u32,
     pub cpu_cores: u32,
     pub resolution: String,
@@ -146,6 +200,10 @@ where
     let mut rootfs_override: Option<PathBuf> = env::var_os("SAFEBOX_ROOTFS")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
+    let mode_default = env::var("SAFEBOX_MODE").unwrap_or_else(|_| "host".into());
+    let desktop_default = env::var("SAFEBOX_DESKTOP").unwrap_or_else(|_| "auto".into());
+    let mut mode = SandboxMode::parse(&mode_default)?;
+    let mut desktop = DesktopEnvironment::parse(&desktop_default)?;
     let mut share_dir_override: Option<PathBuf> = None;
     let mut positionals: Vec<String> = Vec::new();
 
@@ -155,6 +213,26 @@ where
         match arg.as_str() {
             "-h" | "--help" => return Ok(CliAction::Help),
             "-V" | "--version" => return Ok(CliAction::Version),
+            "--mode" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err("[HATA] --mode için host veya rootfs gereklidir.".into());
+                }
+                mode = SandboxMode::parse(&raw[i])?;
+            }
+            "--desktop" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err("[HATA] --desktop için masaüstü adı gereklidir.".into());
+                }
+                desktop = DesktopEnvironment::parse(&raw[i])?;
+            }
+            _ if arg.starts_with("--mode=") => {
+                mode = SandboxMode::parse(&arg["--mode=".len()..])?;
+            }
+            _ if arg.starts_with("--desktop=") => {
+                desktop = DesktopEnvironment::parse(&arg["--desktop=".len()..])?;
+            }
             "--rootfs" => {
                 i += 1;
                 if i >= raw.len() || raw[i].is_empty() {
@@ -227,6 +305,8 @@ where
     let share_dir = share_dir_override.unwrap_or_else(resolve_default_share_dir);
 
     Ok(CliAction::Run(SandboxConfig {
+        mode,
+        desktop,
         ram_gb,
         cpu_cores,
         resolution: res_raw.to_string(),
@@ -369,12 +449,25 @@ mod tests {
         assert_eq!(cfg.ram_gb, 4);
         assert_eq!(cfg.cpu_cores, 4);
         assert_eq!(cfg.resolution, "1366x768");
+        assert_eq!(cfg.mode, SandboxMode::Host);
+        assert_eq!(cfg.desktop, DesktopEnvironment::Auto);
         assert!(!cfg.share_folder);
         assert!(!cfg.audio);
         assert!(!cfg.net);
         assert!(cfg.seccomp);
         assert_eq!(cfg.rootfs, PathBuf::from("/tmp/custom-rootfs"));
         assert_eq!(cfg.share_dir, PathBuf::from("/tmp/share"));
+    }
+
+    #[test]
+    fn parses_mode_and_desktop_options() {
+        let act =
+            parse_args(["--mode", "rootfs", "--desktop=icewm", "4", "2", "1280x720"]).unwrap();
+        let CliAction::Run(cfg) = act else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.mode, SandboxMode::Rootfs);
+        assert_eq!(cfg.desktop, DesktopEnvironment::Icewm);
     }
 
     #[test]
@@ -386,6 +479,8 @@ mod tests {
             vec!["4", "2", "0x768", "1", "1", "1", "1"],
             vec!["4", "2", "1366x768", "2", "1", "1", "1"],
             vec!["4", "2", "1366x768", "1", "1", "1", "9"],
+            vec!["--mode", "invalid"],
+            vec!["--desktop", "unknown"],
             vec!["--unknown-flag"],
         ];
         for args in cases {

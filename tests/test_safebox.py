@@ -35,6 +35,8 @@ class TestSafeBoxUserSettings(unittest.TestCase):
                     "cpu_limit": 1,
                     "ram_limit": 6,
                     "resolution": "1920x1080",
+                    "sandbox_mode": "rootfs",
+                    "desktop_environment": "xfce",
                 }
                 self.assertTrue(safebox_gui_state.save_user_settings(expected))
                 self.assertEqual(safebox_gui_state.load_user_settings(), expected)
@@ -62,6 +64,8 @@ class TestSafeBoxUserSettings(unittest.TestCase):
                         "cpu_limit": 0,
                         "ram_limit": 99,
                         "resolution": "not-a-resolution",
+                        "sandbox_mode": "unsafe",
+                        "desktop_environment": "unknown",
                     },
                     settings_file,
                 )
@@ -78,6 +82,8 @@ class TestSafeBoxUserSettings(unittest.TestCase):
                 "cpu_limit": 1,
                 "ram_limit": 2,
                 "resolution": "1024x768",
+                "sandbox_mode": "host",
+                "desktop_environment": "auto",
                 "network": True,
                 "audio": True,
                 "shared_folder": True,
@@ -94,6 +100,8 @@ class TestSafeBoxUserSettings(unittest.TestCase):
                     "cpu_limit": 1,
                     "ram_limit": 2,
                     "resolution": "1024x768",
+                    "sandbox_mode": "host",
+                    "desktop_environment": "auto",
                 },
             )
             self.assertTrue(safebox_gui_state.save_user_settings(injected, config_home))
@@ -319,7 +327,20 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
 
             missing_rf_path = os.path.join(td, "missing_rootfs")
             missing_rf = subprocess.run(
-                [core, "--rootfs", missing_rf_path, "4", "2", "1366x768", "1", "1", "1", "1"],
+                [
+                    core,
+                    "--mode",
+                    "rootfs",
+                    "--rootfs",
+                    missing_rf_path,
+                    "4",
+                    "2",
+                    "1366x768",
+                    "1",
+                    "1",
+                    "1",
+                    "1",
+                ],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -336,6 +357,7 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
             payload = json.loads(status_res.stdout)
             self.assertFalse(payload["running"])
             self.assertFalse(payload["rootfs_ok"])
+            self.assertIsInstance(payload["host_mode_ok"], bool)
             self.assertEqual(payload["desktop"], "Cinnamon 2D")
 
             runtime_dir = os.path.join(env["XDG_RUNTIME_DIR"], "safebox")

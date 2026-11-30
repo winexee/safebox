@@ -19,6 +19,7 @@ Depends: ${misc:Depends},
          gir1.2-adw-1,
          debootstrap,
          pkexec | policykit-1,
+         openbox,
          x11-utils,
          util-linux,
          systemd

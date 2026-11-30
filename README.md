@@ -1,4 +1,4 @@
-# 🛡️ SafeBox - İzole Konteyner Masaüstü (Cinnamon)
+# 🛡️ SafeBox - Geçici Konteyner Masaüstü (Varsayılan: Salt Okunur Ana Sistem)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
@@ -12,7 +12,7 @@
 
 SafeBox, Linux üzerinde şüpheli dosyaları incelemek, güvenli ortamda gezinmek ve ana sistem dosya yapısını korumak için geliştirilmiş, **Rust** çekirdekli ve **Bubblewrap** tabanlı bir **konteyner (namespace)** sanal alanıdır.
 
-> ⚠️ **UYARI - İzolasyon Sınırları:** SafeBox bir "Sanal Makine (VM)" DEĞİLDİR. Tam donanım izolasyonu sağlamaz. Çekirdeği (Kernel) ana sistemle paylaşır. Grafik işleme kararlılığı ve izolasyon için donanım GPU düğümleri (`/dev/dri`, NVIDIA) aktarılmaz; Xephyr (`-nolisten tcp`) içinde yazılım tabanlı render (`CINNAMON_SOFTWARE_RENDERING=1`) kullanılır.
+> ⚠️ **UYARI - İzolasyon Sınırları:** SafeBox bir "Sanal Makine (VM)" DEĞİLDİR. Tam donanım izolasyonu sağlamaz ve çekirdeği ana sistemle paylaşır. GPU düğümleri (`/dev/dri`, NVIDIA) ve ana sistem X11 ekranı aktarılmaz. Salt Okunur Ana Sistem modu seçili sistem yollarını salt okunur bağlar; ev dizini, `/tmp`, `/var` ve `/run` Xephyr (`-nolisten tcp`) içinde geçicidir.
 
 ---
 
@@ -21,13 +21,14 @@ SafeBox, Linux üzerinde şüpheli dosyaları incelemek, güvenli ortamda gezinm
 ### 🔒 Güvenlik & Yerel İkililer (Rust)
 * **Rust Çekirdek Motoru (`crates/safebox-core`):** Sıfır harici crate bağımlılığı ile derlenen yerel ikili; `flock` kilit yönetimi, sinyal tuzakları, `Xephyr` yaşam döngüsü, `--exec-bwrap` FD 7/8 köprüsü, `bwrap` yürütmesi ve `status --json` durum sözleşmesini tek süreçte güvenli şekilde yönetir.
 * **Rust RootFS Kurulumu (`crates/safebox-setup`):** RAII (`Drop`) geri alma korumalı kurulum ikilisi; hata veya kesintide bind-mount edilen `/proc`, `/dev`, `/sys` noktalarını güvenle ayırır ve `.old` yedeğini geri yükler.
+* **Sanal Alan Modları ve Masaüstleri:** Varsayılan Anında Ana Sistem modu RootFS indirmeden başlar; Tam İzole RootFS gelişmiş seçenek olarak kalır. Masaüstü seçimi Otomatik (Openbox, IceWM, XFCE, Cinnamon) veya belirli bir oturum olabilir.
 * **Namespace İzolasyonu:** Bubblewrap ile User, PID, UTS, IPC, Cgroup (`--unshare-cgroup-try`) ve isteğe bağlı Network namespace'leri ayrılır.
 * **Seccomp BPF Koruması:** Doğrudan Rust çekirdeği tarafından üretilen klasik BPF filtresi (`seccomp.rs`) varsayılan olarak aktiftir; `unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl` ve `ptrace` gibi tehlikeli çekirdek çağrılarını `-EPERM` ile engeller.
 * **Sınırlandırılmış Kaynaklar:** Cgroup v2 (`systemd-run --user --scope`) ile maksimum CPU ve RAM kullanım limiti fail-closed olarak uygulanır.
 
 ### 🖥️ Kullanıcı Deneyimi (Python/GTK4 + Libadwaita + Bash)
 * **SafeBox Masaüstü (`safebox_gui.py`):** GTK4 ve Libadwaita ile oluşturulmuş, Türkçe/İngilizce arayüzde RAM/CPU sınırlarını, Seccomp, ağ, ses ve paylaşım izinlerini yönetin; `safebox-core status --json` üzerinden canlı durumu izleyin.
-* **Cinnamon 2D Masaüstü (`guest-init`):** Hafif Bash başlatıcısı ile konteyner içi yalıtılmış `dbus` ve Cinnamon 2D yazılım render oturumu açılır.
+* **Masaüstü Oturumu (`guest-init`):** Hafif Bash başlatıcısı `dbus` içinde seçilen masaüstünü veya otomatik olarak en hafif kurulu oturumu açar.
 
 ### 📦 Standart İçerik (RootFS)
 * **Epiphany:** Web tarayıcısı
@@ -44,7 +45,7 @@ SafeBox, Linux üzerinde şüpheli dosyaları incelemek, güvenli ortamda gezinm
 
 ```bash
 sudo apt update
-sudo apt install build-essential cargo rustc bubblewrap xserver-xephyr dbus-x11 python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 debootstrap pkexec x11-utils
+sudo apt install build-essential cargo rustc bubblewrap xserver-xephyr dbus-x11 python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 debootstrap pkexec openbox x11-utils
 ```
 
 ### 2. Kaynaktan Derleme ve Kurulum
@@ -63,7 +64,9 @@ sudo cp -r usr/share/safebox /usr/share/
 
 Arch Linux packaging recipe: [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD).
 
-### 3. RootFS Hazırlanması (Önemli!)
+### 3. İsteğe Bağlı: Tam İzole RootFS Hazırlanması
+
+Varsayılan Anında Ana Sistem modu RootFS indirmez. Tam İzole RootFS modu için GUI'deki **RootFS Kur** düğmesini kullanın veya:
 
 SafeBox'ın çalışabilmesi için izole dosya sisteminin oluşturulması gerekir:
 

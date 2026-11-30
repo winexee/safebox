@@ -1,4 +1,4 @@
-# 🛡️ SafeBox - Isolated Container Desktop (Cinnamon)
+# 🛡️ SafeBox - Ephemeral Container Desktop (Host Read-Only by default)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
@@ -11,7 +11,7 @@
 
 SafeBox is a **Rust-powered**, **Bubblewrap**-based Linux **container (namespace)** desktop workspace designed to inspect untrusted files, browse in an ephemeral environment, and keep the host filesystem protected.
 
-> ⚠️ **WARNING - Isolation Boundaries:** SafeBox is **NOT** a Virtual Machine (VM). It shares the host Linux kernel and does not provide hardware virtualization. GPU device nodes (`/dev/dri`, NVIDIA) are not passed through; instead, Cinnamon 2D runs with software rendering (`CINNAMON_SOFTWARE_RENDERING=1`) inside an isolated Xephyr (`-nolisten tcp`) nested X server.
+> ⚠️ **WARNING - Isolation Boundaries:** SafeBox is **NOT** a Virtual Machine (VM). It shares the host Linux kernel and does not provide hardware virtualization. GPU device nodes (`/dev/dri`, NVIDIA) and the host X11 display are not passed through. Host Read-Only mode mounts selected system paths read-only and uses disposable home, `/tmp`, `/var`, and `/run` directories inside Xephyr (`-nolisten tcp`).
 
 ---
 
@@ -19,6 +19,7 @@ SafeBox is a **Rust-powered**, **Bubblewrap**-based Linux **container (namespace
 
 - **Rust Core Engine (`crates/safebox-core`):** Compiled native binary with zero external crate dependencies (`cargo build --offline --locked`), handling CLI validation, `flock`, signal/cleanup RAII guards, `Xephyr`, classic BPF seccomp generation (`x86_64` / `aarch64`), `--exec-bwrap` FD bridging, and the `status --json` telemetry contract.
 - **Rust RootFS Installer (`crates/safebox-setup`):** Root-only `debootstrap` / `chroot` Cinnamon RootFS builder with RAII `Drop` mount cleanup and automatic `.old` backup rollback on failure.
+- **Sandbox modes and desktops:** Instant Host Read-Only mode starts without a RootFS download; Isolated RootFS remains available as an advanced mode. Desktop selection supports Auto (Openbox, IceWM, XFCE, Cinnamon) and explicit sessions.
 - **Namespace Isolation:** Separates User, PID, UTS, IPC, Cgroup (`--unshare-cgroup-try`), and optional Network namespaces via Bubblewrap (`bwrap`).
 - **Seccomp BPF Filtering:** Denies high-risk syscalls (`unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl`, `ptrace`, etc.) with `-EPERM`; filters namespace flags on `clone`, and returns `ENOSYS` for `clone3` so libc can fall back to the filtered `clone` syscall.
 - **Fail-Closed Resource Limits:** Enforces Cgroup v2 `MemoryMax`, `CPUQuota`, and CPU affinity (`taskset`) through `systemd-run --user --scope`.
@@ -32,7 +33,7 @@ SafeBox is a **Rust-powered**, **Bubblewrap**-based Linux **container (namespace
 
 ```bash
 sudo apt update
-sudo apt install build-essential cargo rustc bubblewrap xserver-xephyr dbus-x11 python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 debootstrap pkexec x11-utils
+sudo apt install build-essential cargo rustc bubblewrap xserver-xephyr dbus-x11 python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 debootstrap pkexec openbox x11-utils
 ```
 
 ### 2. Build & Install from Source
@@ -51,7 +52,9 @@ sudo cp -r usr/share/safebox /usr/share/
 
 Arch Linux packaging recipe: [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD).
 
-### 3. Build the Guest RootFS
+### 3. Optional: Build the Isolated Guest RootFS
+
+Instant Host Read-Only mode is the default and does not download a RootFS. To use Isolated RootFS mode, install it with the GUI's **Install RootFS** button or run:
 
 ```bash
 sudo safebox-setup
