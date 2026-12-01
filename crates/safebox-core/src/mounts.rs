@@ -1,0 +1,912 @@
+//! Host Read-Only / RootFS mount construction, bubblewrap arguments, and CPU affinity helpers.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::config::{RuntimePaths, SandboxConfig, SandboxMode};
+use crate::import_file::validate_import_filename;
+use crate::lifecycle::EngineLog;
+use crate::sys;
+
+fn append_host_system_bind(
+    args: &mut Vec<String>,
+    host_root: &Path,
+    path: &str,
+    optional: bool,
+) -> Result<(), String> {
+    let source = host_root.join(path.trim_start_matches('/'));
+    let metadata = match fs::symlink_metadata(&source) {
+        Ok(metadata) => metadata,
+        Err(_) if optional => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "Host system directory is unavailable ({}): {error}",
+                source.display()
+            ))
+        }
+    };
+
+    if metadata.file_type().is_symlink() {
+        let resolved = fs::canonicalize(&source).map_err(|error| {
+            format!(
+                "Host system symlink cannot be resolved ({}): {error}",
+                source.display()
+            )
+        })?;
+        let usr_root = fs::canonicalize(host_root.join("usr"))
+            .map_err(|error| format!("Host /usr cannot be resolved: {error}"))?;
+        if !resolved.starts_with(&usr_root) || !resolved.is_dir() {
+            return Err(format!(
+                "Host system symlink points outside /usr ({} -> {})",
+                source.display(),
+                resolved.display()
+            ));
+        }
+        let root = fs::canonicalize(host_root)
+            .map_err(|error| format!("Host root cannot be resolved: {error}"))?;
+        let target = resolved.strip_prefix(root).map_err(|_| {
+            format!(
+                "Host system symlink escapes host root: {}",
+                source.display()
+            )
+        })?;
+        args.extend([
+            "--symlink".into(),
+            target.to_string_lossy().into_owned(),
+            path.into(),
+        ]);
+    } else if metadata.is_dir() {
+        args.extend([
+            "--ro-bind".into(),
+            source.to_string_lossy().into_owned(),
+            path.into(),
+        ]);
+    } else {
+        return Err(format!(
+            "Host system path is not a directory ({}).",
+            source.display()
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn build_host_mount_args(
+    host_root: &Path,
+    network: bool,
+) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let usr = host_root.join("usr");
+    let usr_metadata =
+        fs::symlink_metadata(&usr).map_err(|error| format!("Host /usr is unavailable: {error}"))?;
+    if usr_metadata.file_type().is_symlink() || !usr_metadata.is_dir() {
+        return Err("Host /usr must be a real directory.".into());
+    }
+    args.extend([
+        "--ro-bind".into(),
+        usr.to_string_lossy().into_owned(),
+        "/usr".into(),
+    ]);
+
+    for (path, optional) in [
+        ("/bin", false),
+        ("/sbin", false),
+        ("/lib", false),
+        ("/lib64", true),
+    ] {
+        append_host_system_bind(&mut args, host_root, path, optional)?;
+    }
+
+    args.extend(["--tmpfs".into(), "/etc".into()]);
+    let etc_root = fs::canonicalize(host_root.join("etc"))
+        .map_err(|error| format!("Host /etc cannot be resolved: {error}"))?;
+    let usr_root =
+        fs::canonicalize(&usr).map_err(|error| format!("Host /usr cannot be resolved: {error}"))?;
+    let run_root = fs::canonicalize(host_root.join("run")).ok();
+    let safe_etc_entries = [
+        ("alternatives", true, false),
+        ("fonts", true, false),
+        ("ssl", true, false),
+        ("ca-certificates", true, false),
+        ("ld.so.cache", false, false),
+        ("ld.so.conf", false, false),
+        ("ld.so.conf.d", true, false),
+        ("xdg", true, false),
+        ("X11", true, false),
+        ("gtk-3.0", true, false),
+        ("gtk-4.0", true, false),
+        ("hosts", false, false),
+        ("resolv.conf", false, true),
+    ];
+
+    let forbidden_etc_targets = [
+        "shadow",
+        "shadow-",
+        "gshadow",
+        "gshadow-",
+        "passwd-",
+        "group-",
+        "sudoers",
+        "sudoers.d",
+        "subuid",
+        "subuid-",
+        "subgid",
+        "subgid-",
+        "ssh",
+        "polkit-1",
+    ];
+    let allowed_resolve_run_dirs = run_root
+        .as_ref()
+        .map(|run| {
+            [
+                run.join("systemd/resolve"),
+                run.join("NetworkManager"),
+                run.join("resolvconf"),
+                run.join("connman"),
+            ]
+        })
+        .unwrap_or_default();
+
+    for (entry, is_dir, network_only) in safe_etc_entries {
+        if network_only && !network {
+            continue;
+        }
+        let source = host_root.join("etc").join(entry);
+        let Ok(resolved) = fs::canonicalize(&source) else {
+            continue;
+        };
+        if forbidden_etc_targets.iter().any(|forbidden| {
+            let path = etc_root.join(forbidden);
+            resolved == path || resolved.starts_with(&path)
+        }) {
+            continue;
+        }
+        let ssl_private = etc_root.join("ssl/private");
+        if resolved == ssl_private || resolved.starts_with(&ssl_private) {
+            continue;
+        }
+        let allowed_source = resolved.starts_with(&etc_root)
+            || resolved.starts_with(&usr_root)
+            || (network_only
+                && allowed_resolve_run_dirs
+                    .iter()
+                    .any(|dir| resolved.starts_with(dir)));
+        let metadata = match fs::metadata(&resolved) {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        if !allowed_source || metadata.is_dir() != is_dir {
+            continue;
+        }
+        args.extend([
+            "--ro-bind".into(),
+            resolved.to_string_lossy().into_owned(),
+            format!("/etc/{entry}"),
+        ]);
+        if entry == "ssl" {
+            let private_dir = resolved.join("private");
+            if private_dir.is_dir() && fs::read_dir(&private_dir).is_ok() {
+                args.extend(["--tmpfs".into(), "/etc/ssl/private".into()]);
+            }
+        }
+    }
+    Ok(args)
+}
+
+pub(crate) fn build_bwrap_args(
+    cfg: &SandboxConfig,
+    paths: &RuntimePaths,
+    disp: &str,
+    log: &mut Option<EngineLog>,
+) -> Result<Vec<String>, String> {
+    let mut emit = |msg: &str| {
+        if let Some(l) = log.as_mut() {
+            l.line(msg);
+        }
+    };
+
+    let push_bind = |args: &mut Vec<String>, flag: &str, src: &Path, dst: &str| {
+        args.push(flag.to_string());
+        args.push(src.to_string_lossy().into_owned());
+        args.push(dst.to_string());
+    };
+    let share_enabled = cfg.share_folder && cfg.mode == SandboxMode::Rootfs;
+
+    let mut args: Vec<String> = vec![
+        "--clearenv".into(),
+        "--unshare-user".into(),
+        "--unshare-ipc".into(),
+        "--unshare-pid".into(),
+        "--unshare-uts".into(),
+        "--unshare-cgroup-try".into(),
+        "--uid".into(),
+        "1000".into(),
+        "--gid".into(),
+        "1000".into(),
+        "--hostname".into(),
+        "safebox-sandbox".into(),
+    ];
+
+    match cfg.mode {
+        SandboxMode::Rootfs => {
+            push_bind(&mut args, "--ro-bind", &cfg.rootfs, "/");
+            for f in [
+                "passwd",
+                "group",
+                "shadow",
+                "nsswitch.conf",
+                "hostname",
+                "hosts",
+            ] {
+                push_bind(
+                    &mut args,
+                    "--ro-bind",
+                    &cfg.share_dir.join("guest-etc").join(f),
+                    &format!("/etc/{f}"),
+                );
+            }
+        }
+        SandboxMode::Host => {
+            args.extend(build_host_mount_args(Path::new("/"), cfg.net)?);
+            for f in ["passwd", "group", "nsswitch.conf", "hostname"] {
+                push_bind(
+                    &mut args,
+                    "--ro-bind",
+                    &cfg.share_dir.join("guest-etc").join(f),
+                    &format!("/etc/{f}"),
+                );
+            }
+        }
+    }
+
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &paths.etc_mock_dir.join("machine-id"),
+        "/etc/machine-id",
+    );
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &paths.etc_mock_dir.join("os-release"),
+        "/etc/os-release",
+    );
+
+    args.extend(["--dev".into(), "/dev".into()]);
+    for dev in [
+        "/dev/null",
+        "/dev/zero",
+        "/dev/full",
+        "/dev/random",
+        "/dev/urandom",
+    ] {
+        args.extend(["--dev-bind".into(), dev.into(), dev.into()]);
+    }
+
+    args.extend(["--proc".into(), "/proc".into()]);
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &paths.proc_mock_dir.join("meminfo"),
+        "/proc/meminfo",
+    );
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &paths.proc_mock_dir.join("cpuinfo"),
+        "/proc/cpuinfo",
+    );
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &paths.proc_mock_dir.join("stat"),
+        "/proc/stat",
+    );
+
+    args.extend(["--tmpfs".into(), "/sys".into()]);
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &paths.sys_mock_dir.join("devices/system/cpu/online"),
+        "/sys/devices/system/cpu/online",
+    );
+
+    if cfg.mode == SandboxMode::Host {
+        args.extend([
+            "--dir".into(),
+            "/home".into(),
+            "--tmpfs".into(),
+            "/home/safebox".into(),
+        ]);
+    } else {
+        args.extend([
+            "--tmpfs".into(),
+            "/home".into(),
+            "--dir".into(),
+            "/home/safebox".into(),
+        ]);
+    }
+    if let Some(import_file) = cfg.import_file.as_ref() {
+        let filename = validate_import_filename(import_file)?;
+        args.extend([
+            "--dir".into(),
+            "/home/safebox/Imported".into(),
+            "--ro-bind".into(),
+            paths.imported_file.to_string_lossy().into_owned(),
+            format!("/home/safebox/Imported/{filename}"),
+        ]);
+    }
+    args.extend([
+        "--tmpfs".into(),
+        "/tmp".into(),
+        "--dir".into(),
+        "/tmp/.X11-unix".into(),
+        "--tmpfs".into(),
+        "/var".into(),
+        "--dir".into(),
+        "/var/tmp".into(),
+        "--dir".into(),
+        "/var/lib/dbus".into(),
+    ]);
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &paths.etc_mock_dir.join("machine-id"),
+        "/var/lib/dbus/machine-id",
+    );
+
+    args.extend([
+        "--tmpfs".into(),
+        "/run".into(),
+        "--dir".into(),
+        "/run/dbus".into(),
+        "--dir".into(),
+        "/run/user/1000".into(),
+        "--setenv".into(),
+        "XDG_RUNTIME_DIR".into(),
+        "/run/user/1000".into(),
+        "--dir".into(),
+        "/home/safebox/.local/bin".into(),
+        "--setenv".into(),
+        "HOME".into(),
+        "/home/safebox".into(),
+        "--setenv".into(),
+        "USER".into(),
+        "safebox".into(),
+        "--setenv".into(),
+        "LOGNAME".into(),
+        "safebox".into(),
+        "--setenv".into(),
+        "DISPLAY".into(),
+        disp.to_string(),
+        "--setenv".into(),
+        "PATH".into(),
+        "/home/safebox/.local/bin:/usr/local/bin:/usr/bin:/bin".into(),
+        "--setenv".into(),
+        "SAFEBOX_SHARE".into(),
+        if share_enabled { "1" } else { "0" }.into(),
+        "--setenv".into(),
+        "SAFEBOX_DESKTOP".into(),
+        cfg.desktop.as_str().into(),
+        "--chdir".into(),
+        "/home/safebox".into(),
+    ]);
+    if cfg.mode == SandboxMode::Rootfs {
+        args.extend([
+            "--ro-bind-try".into(),
+            "/usr/share/icons".into(),
+            "/usr/share/icons".into(),
+            "--ro-bind-try".into(),
+            "/usr/share/themes".into(),
+            "/usr/share/themes".into(),
+        ]);
+    }
+
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &cfg.share_dir.join("guest-apps"),
+        "/tmp/guest-apps",
+    );
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &cfg.share_dir.join("safebox-guest-blocker"),
+        "/home/safebox/.local/bin/safebox",
+    );
+    args.extend(["--die-with-parent".into(), "--new-session".into()]);
+
+    if cfg.net {
+        emit("[BİLGİ] Ağ namespace'i paylaşılıyor (Ana makine internet erişimi).");
+        if cfg.mode == SandboxMode::Rootfs {
+            let resolved_dir = Path::new("/run/systemd/resolve");
+            if resolved_dir.is_dir() {
+                push_bind(&mut args, "--ro-bind", resolved_dir, "/run/systemd/resolve");
+            }
+            let resolv_conf = Path::new("/etc/resolv.conf");
+            if resolv_conf.is_file() {
+                push_bind(&mut args, "--ro-bind-try", resolv_conf, "/etc/resolv.conf");
+            }
+        }
+    } else {
+        emit("[BİLGİ] Ağ namespace'i tamamen izole ediliyor (İnternet yok).");
+        args.push("--unshare-net".into());
+    }
+
+    if cfg.audio {
+        let host_runtime = env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", sys::current_uid())));
+        let pulse_sock = host_runtime.join("pulse/native");
+        let pipewire_sock = host_runtime.join("pipewire-0");
+        if sys::is_socket_file(&pulse_sock) {
+            emit("[BİLGİ] PulseAudio soketi bulundu");
+            push_bind(
+                &mut args,
+                "--bind",
+                &pulse_sock,
+                "/run/user/1000/pulse/native",
+            );
+            args.extend([
+                "--setenv".into(),
+                "PULSE_SERVER".into(),
+                "unix:/run/user/1000/pulse/native".into(),
+            ]);
+        } else if sys::is_socket_file(&pipewire_sock) {
+            emit("[BİLGİ] PipeWire soketi bulundu");
+            push_bind(
+                &mut args,
+                "--bind",
+                &pipewire_sock,
+                "/run/user/1000/pipewire-0",
+            );
+            args.extend([
+                "--setenv".into(),
+                "PIPEWIRE_REMOTE".into(),
+                "/run/user/1000/pipewire-0".into(),
+            ]);
+        } else {
+            emit("[UYARI] Aktif bir ses soketi bulunamadı!");
+        }
+    }
+
+    if share_enabled {
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let share_host = home.join("SafeBox-Paylasim");
+        let _ = fs::create_dir_all(&share_host);
+        push_bind(&mut args, "--bind", &share_host, "/home/safebox/Paylasim");
+        emit(&format!(
+            "[BİLGİ] Paylaşım klasörü bağlandı: {} -> /home/safebox/Paylasim",
+            share_host.display()
+        ));
+    } else if cfg.share_folder {
+        emit("[UYARI] Yazılabilir paylaşım yalnızca RootFS modunda kullanılabilir.");
+    } else {
+        emit("[BİLGİ] Paylaşım klasörü kapalı.");
+    }
+
+    let disp_num = disp.strip_prefix(':').unwrap_or(disp);
+    let x11_sock = format!("/tmp/.X11-unix/X{disp_num}");
+    args.extend(["--bind".into(), x11_sock.clone(), x11_sock]);
+    args.extend(["--info-fd".into(), "8".into()]);
+
+    if cfg.seccomp {
+        args.extend(["--seccomp".into(), "7".into()]);
+    }
+
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &cfg.share_dir.join("guest-init"),
+        "/home/safebox/.local/bin/guest-init",
+    );
+    args.push("/home/safebox/.local/bin/guest-init".into());
+    Ok(args)
+}
+
+fn parse_cpu_list(spec: &str) -> Result<Vec<usize>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("empty CPU list".into());
+    }
+    let mut cpus = Vec::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err(format!("invalid empty token in CPU list: {spec}"));
+        }
+        if let Some((start_s, end_s)) = token.split_once('-') {
+            let start = start_s
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("invalid CPU range start: {token}"))?;
+            let end = end_s
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("invalid CPU range end: {token}"))?;
+            if end < start {
+                return Err(format!("reversed CPU range: {token}"));
+            }
+            cpus.extend(start..=end);
+        } else {
+            let cpu = token
+                .parse::<usize>()
+                .map_err(|_| format!("invalid CPU id: {token}"))?;
+            cpus.push(cpu);
+        }
+    }
+    cpus.sort_unstable();
+    cpus.dedup();
+    if cpus.is_empty() {
+        return Err("no CPUs parsed".into());
+    }
+    Ok(cpus)
+}
+
+fn format_cpu_list(cpus: &[usize]) -> String {
+    if cpus.is_empty() {
+        return String::from("0");
+    }
+    let mut parts = Vec::new();
+    let mut start = cpus[0];
+    let mut prev = cpus[0];
+
+    for &cpu in &cpus[1..] {
+        if cpu == prev + 1 {
+            prev = cpu;
+        } else {
+            parts.push(if start == prev {
+                start.to_string()
+            } else {
+                format!("{start}-{prev}")
+            });
+            start = cpu;
+            prev = cpu;
+        }
+    }
+    parts.push(if start == prev {
+        start.to_string()
+    } else {
+        format!("{start}-{prev}")
+    });
+    parts.join(",")
+}
+
+fn parse_cpus_allowed_from_status(proc_status_path: &Path) -> Option<Vec<usize>> {
+    let raw = fs::read_to_string(proc_status_path).ok()?;
+    for line in raw.lines() {
+        if let Some((key, val)) = line.split_once(':') {
+            if key.trim() == "Cpus_allowed_list" {
+                return parse_cpu_list(val).ok();
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_cpu_affinity(
+    proc_status_path: &Path,
+    requested_cores: u32,
+    fallback_cores: usize,
+) -> (usize, String) {
+    if let Some(allowed) = parse_cpus_allowed_from_status(proc_status_path) {
+        let host_avail = allowed.len().max(1);
+        let effective = usize::try_from(requested_cores)
+            .unwrap_or(host_avail)
+            .min(host_avail)
+            .max(1);
+        let affinity = format_cpu_list(&allowed[..effective]);
+        return (effective, affinity);
+    }
+
+    let host_fallback = fallback_cores.max(1);
+    let effective = usize::try_from(requested_cores)
+        .unwrap_or(host_fallback)
+        .min(host_fallback)
+        .max(1);
+    let fallback_list: Vec<usize> = (0..effective).collect();
+    (effective, format_cpu_list(&fallback_list))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{validate_rootfs, DesktopEnvironment};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process;
+
+    #[test]
+    fn bwrap_args_include_hardening_and_seccomp() {
+        let tmp = std::env::temp_dir().join(format!("safebox_unit_args_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let share_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../usr/share/safebox")
+            .canonicalize()
+            .unwrap();
+        let paths = RuntimePaths::for_test_base(&tmp);
+        let cfg = SandboxConfig {
+            mode: SandboxMode::Rootfs,
+            desktop: DesktopEnvironment::Cinnamon,
+            ram_gb: 2,
+            cpu_cores: 2,
+            resolution: "1280x720".into(),
+            share_folder: false,
+            audio: false,
+            net: false,
+            seccomp: true,
+            rootfs: tmp.join("rootfs"),
+            share_dir,
+            import_file: None,
+        };
+        let mut log = None;
+        let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();
+        assert!(args.contains(&"--unshare-cgroup-try".to_string()));
+        assert!(args.contains(&"--unshare-net".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--seccomp", "7"]));
+        assert!(args.windows(2).any(|w| w == ["--info-fd", "8"]));
+        assert!(args
+            .iter()
+            .any(|a| a == "/home/safebox/.local/bin/guest-init"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn host_mode_mounts_read_only_system_without_home_or_shadow() {
+        let tmp = std::env::temp_dir().join(format!("safebox_host_args_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let share_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../usr/share/safebox")
+            .canonicalize()
+            .unwrap();
+        let paths = RuntimePaths::for_test_base(&tmp);
+        let cfg = SandboxConfig {
+            mode: SandboxMode::Host,
+            desktop: DesktopEnvironment::Auto,
+            ram_gb: 2,
+            cpu_cores: 2,
+            resolution: "1280x720".into(),
+            share_folder: true,
+            audio: false,
+            net: false,
+            seccomp: true,
+            rootfs: tmp.join("unused-rootfs"),
+            share_dir: share_dir.clone(),
+            import_file: None,
+        };
+        let mut log = None;
+        let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();
+
+        assert!(args
+            .windows(3)
+            .any(|args| args == ["--ro-bind", "/usr", "/usr"]));
+        assert!(args.windows(3).any(|args| {
+            args[0] == "--ro-bind"
+                && args[1] == share_dir.join("guest-init").to_string_lossy()
+                && args[2] == "/home/safebox/.local/bin/guest-init"
+        }));
+        assert!(args
+            .windows(2)
+            .any(|args| args == ["--tmpfs", "/home/safebox"]));
+        assert!(args
+            .windows(2)
+            .any(|args| args == ["--dir", "/tmp/.X11-unix"]));
+        assert!(args
+            .windows(3)
+            .any(|args| args == ["--setenv", "SAFEBOX_SHARE", "0"]));
+        assert!(!args.iter().any(|arg| arg.contains("SafeBox-Paylasim")));
+        for mount in args.windows(3) {
+            if matches!(
+                mount[0].as_str(),
+                "--ro-bind" | "--bind" | "--ro-bind-try" | "--bind-try" | "--dev-bind"
+            ) {
+                let source = Path::new(&mount[1]);
+                assert!(
+                    !source.starts_with("/home") || source.starts_with(&share_dir),
+                    "host home bound: {mount:?}"
+                );
+                assert_ne!(source, Path::new("/root"), "host root bound: {mount:?}");
+                assert_ne!(
+                    source,
+                    Path::new("/etc/shadow"),
+                    "host shadow bound: {mount:?}"
+                );
+                assert_ne!(
+                    source,
+                    Path::new("/etc/gshadow"),
+                    "host gshadow bound: {mount:?}"
+                );
+                assert_ne!(mount[2], "/etc/shadow", "shadow path mounted: {mount:?}");
+                assert_ne!(mount[2], "/etc/gshadow", "gshadow path mounted: {mount:?}");
+            }
+        }
+        assert!(args.contains(&"--unshare-user".to_string()));
+        assert!(args.contains(&"--unshare-pid".to_string()));
+        assert!(args.contains(&"--unshare-ipc".to_string()));
+        assert!(args.contains(&"--unshare-uts".to_string()));
+        assert!(args.contains(&"--unshare-cgroup-try".to_string()));
+        assert!(args.windows(2).any(|args| args == ["--seccomp", "7"]));
+        assert!(!args.iter().any(|arg| arg == "/etc/resolv.conf"));
+        assert!(!args.iter().any(|arg| arg == "/tmp/.X11-unix/X0"));
+        assert!(!args.iter().any(|arg| arg == "/dev/dri"));
+        assert!(!args.iter().any(|arg| arg.starts_with("/dev/nvidia")));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn host_mounts_skip_missing_optional_etc_paths() {
+        let tmp =
+            std::env::temp_dir().join(format!("safebox_host_optional_mounts_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        for path in ["usr", "bin", "sbin", "lib", "etc"] {
+            fs::create_dir_all(tmp.join(path)).unwrap();
+        }
+        fs::write(tmp.join("etc/hosts"), "127.0.0.1 localhost\n").unwrap();
+
+        let args = build_host_mount_args(&tmp, false).unwrap();
+        assert!(args
+            .windows(3)
+            .any(|args| args == ["--ro-bind", tmp.join("usr").to_str().unwrap(), "/usr"]));
+        assert!(args.windows(3).any(|args| args
+            == [
+                "--ro-bind",
+                tmp.join("etc/hosts").to_str().unwrap(),
+                "/etc/hosts"
+            ]));
+        for missing in [
+            "/etc/gtk-4.0",
+            "/etc/gtk-3.0",
+            "/etc/alternatives",
+            "/etc/ssl",
+        ] {
+            assert!(
+                !args.iter().any(|arg| arg == missing),
+                "unexpected {missing}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn validate_rootfs_requires_marker_bash_and_cinnamon() {
+        let tmp = std::env::temp_dir().join(format!("safebox_unit_rootfs_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("bin")).unwrap();
+        fs::create_dir_all(tmp.join("usr/bin")).unwrap();
+
+        assert!(!validate_rootfs(&tmp));
+        fs::write(tmp.join(".safebox-rootfs-complete"), b"").unwrap();
+        assert!(!validate_rootfs(&tmp));
+
+        for p in [tmp.join("bin/bash"), tmp.join("usr/bin/cinnamon")] {
+            fs::write(&p, b"#!/bin/sh\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(validate_rootfs(&tmp));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cpu_list_parser_and_dynamic_affinity_selection() {
+        assert_eq!(parse_cpu_list("0-3"), Ok(vec![0, 1, 2, 3]));
+        assert_eq!(parse_cpu_list("2-5,8"), Ok(vec![2, 3, 4, 5, 8]));
+        assert_eq!(parse_cpu_list("1,3,5"), Ok(vec![1, 3, 5]));
+        assert_eq!(parse_cpu_list("2-3,6,8-9"), Ok(vec![2, 3, 6, 8, 9]));
+        assert!(parse_cpu_list("").is_err());
+        assert!(parse_cpu_list("5-2").is_err());
+
+        let tmp = std::env::temp_dir().join(format!("safebox_unit_cpulist_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let status_ranges = tmp.join("status_ranges");
+        fs::write(
+            &status_ranges,
+            "Name:\tbash\nCpus_allowed_list:\t2-3,6,8-9\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_cpu_affinity(&status_ranges, 3, 8),
+            (3, "2-3,6".to_string())
+        );
+        assert_eq!(
+            resolve_cpu_affinity(&status_ranges, 8, 8),
+            (5, "2-3,6,8-9".to_string())
+        );
+
+        let status_sparse = tmp.join("status_sparse");
+        fs::write(&status_sparse, "Cpus_allowed_list:\t1,3,5\n").unwrap();
+        assert_eq!(
+            resolve_cpu_affinity(&status_sparse, 2, 8),
+            (2, "1,3".to_string())
+        );
+
+        let status_contiguous = tmp.join("status_contig");
+        fs::write(&status_contiguous, "Cpus_allowed_list:\t0-3\n").unwrap();
+        assert_eq!(
+            resolve_cpu_affinity(&status_contiguous, 1, 4),
+            (1, "0".to_string())
+        );
+        assert_eq!(
+            resolve_cpu_affinity(&status_contiguous, 4, 4),
+            (4, "0-3".to_string())
+        );
+
+        let missing_status = tmp.join("does_not_exist");
+        assert_eq!(
+            resolve_cpu_affinity(&missing_status, 2, 4),
+            (2, "0-1".to_string())
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn host_mounts_reject_sensitive_etc_and_run_symlink_escapes() {
+        let tmp = std::env::temp_dir().join(format!("safebox_host_escape_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        for path in [
+            "usr",
+            "bin",
+            "sbin",
+            "lib",
+            "etc/ssl/certs",
+            "etc/ssl/private",
+            "etc/sudoers.d",
+            "etc/ssh",
+            "home/victim",
+            "run/user/1000",
+            "run/systemd/resolve",
+        ] {
+            fs::create_dir_all(tmp.join(path)).unwrap();
+        }
+        fs::write(tmp.join("home/victim/secret"), "SECRET").unwrap();
+        fs::write(tmp.join("etc/shadow-"), "root:*:19000:0:99999:7:::\n").unwrap();
+        fs::write(tmp.join("run/user/1000/secret"), "TOKEN").unwrap();
+        fs::write(
+            tmp.join("run/systemd/resolve/stub-resolv.conf"),
+            "nameserver 127.0.0.53\n",
+        )
+        .unwrap();
+
+        // Symlink /etc/hosts -> /etc/shadow- and /etc/xdg -> /home/victim and /etc/resolv.conf -> /run/user/1000/secret
+        std::os::unix::fs::symlink(tmp.join("etc/shadow-"), tmp.join("etc/hosts")).unwrap();
+        std::os::unix::fs::symlink(tmp.join("home/victim"), tmp.join("etc/xdg")).unwrap();
+        std::os::unix::fs::symlink(
+            tmp.join("run/user/1000/secret"),
+            tmp.join("etc/resolv.conf"),
+        )
+        .unwrap();
+
+        let args = build_host_mount_args(&tmp, true).unwrap();
+        for forbidden in ["/etc/hosts", "/etc/xdg", "/etc/resolv.conf"] {
+            assert!(
+                !args.windows(3).any(|w| w[2] == forbidden),
+                "escaped symlink was mounted at {forbidden}: {args:?}"
+            );
+        }
+        // Readable /etc/ssl/private on host is masked with --tmpfs
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--tmpfs", "/etc/ssl/private"]));
+
+        // Valid /etc/resolv.conf -> /run/systemd/resolve/stub-resolv.conf is mounted only when network=true
+        let _ = fs::remove_file(tmp.join("etc/resolv.conf"));
+        std::os::unix::fs::symlink(
+            tmp.join("run/systemd/resolve/stub-resolv.conf"),
+            tmp.join("etc/resolv.conf"),
+        )
+        .unwrap();
+        let net_off = build_host_mount_args(&tmp, false).unwrap();
+        assert!(!net_off.iter().any(|a| a == "/etc/resolv.conf"));
+        let net_on = build_host_mount_args(&tmp, true).unwrap();
+        assert!(net_on.windows(3).any(|w| w[2] == "/etc/resolv.conf"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

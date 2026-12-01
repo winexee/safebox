@@ -18,6 +18,7 @@ SECURITY_PROFILES = ("strict", "balanced", "dev")
 WATCHDOG_STALE_SECONDS = 15
 WATCHDOG_DESKTOP_STALE_SECONDS = 20
 WATCHDOG_STRIKE_THRESHOLD = 2
+MIN_CPU_SAMPLE_WINDOW_SECONDS = 0.75
 MAX_IMPORT_FILE_BYTES = 256 * 1024 * 1024
 
 
@@ -61,7 +62,9 @@ TRANSLATIONS = {
         "import_file_invalid_error": "Only existing regular files can be imported into SafeBox.",
         "import_file_too_large": "{name} exceeds the 256 MiB import size limit.",
         "import_file_running_error": "Stop the active sandbox session before importing another file.",
+        "import_file_importing": "Importing file…",
         "import_file_starting": "Copying {name} into a private, read-only sandbox mount and starting a session.",
+        "status_importing": "Preparing import…",
         "watchdog_state_unresponsive": "Watchdog alert: {detail}. Use Recover / Force Stop if needed.",
         "watchdog_state_recovered": "Watchdog: sandbox session is healthy again.",
         "stop_sandbox": "Stop Sandbox",
@@ -78,9 +81,17 @@ TRANSLATIONS = {
         "profile_strict": "Strict (Isolated RootFS)",
         "profile_balanced": "Balanced (Instant Host)",
         "profile_dev": "Dev (Network + Writable Share)",
+        "profile_custom": "Custom",
+        "active_profile_badge": "Profile: {profile}",
+        "active_profile_strict": "Strict",
+        "active_profile_balanced": "Balanced",
+        "active_profile_dev": "Dev",
+        "active_profile_custom": "Custom",
         "profile_applied": "Applied the {profile} profile. Permission choices are session-only.",
         "sandbox_mode": "Sandbox mode",
-        "sandbox_mode_description": "Choose instant read-only access to the host or an isolated RootFS.",
+        "sandbox_mode_description": "Instant Host mounts host system libraries read-only (0 MB); Isolated RootFS uses a separate root filesystem.",
+        "sandbox_mode_host_detail": "Instant Host: 0 MB disk setup, read-only system libs, no /home access, no writable share.",
+        "sandbox_mode_rootfs_detail": "Isolated RootFS: separate Debian/Ubuntu root filesystem, supports optional writable ~/SafeBox-Paylasim.",
         "sandbox_mode_host": "Instant Host (0 MB)",
         "sandbox_mode_rootfs": "Isolated RootFS",
         "desktop_environment": "Desktop environment",
@@ -123,6 +134,8 @@ TRANSLATIONS = {
         "memory_usage": "Sandbox memory usage",
         "resource_sampling": "Sampling…",
         "resource_unavailable": "Unavailable",
+        "resource_cgroup_unavailable": "Cgroup v2 unavailable",
+        "cgroup_telemetry_error": "Live resource telemetry unavailable (cgroup v2): {reason}",
         "resolution": "Screen resolution",
         "display_settings": "Display",
         "hardware_acceleration": "Hardware acceleration",
@@ -137,6 +150,8 @@ TRANSLATIONS = {
         "shared_folder_host_disabled": "Writable sharing is available only in Isolated RootFS mode.",
         "seccomp": "Seccomp system-call filter",
         "seccomp_description": "Blocks high-risk kernel and namespace system calls.",
+        "seccomp_disabled_warning": "Warning: syscall filtering is disabled; kernel attack surface is significantly larger.",
+        "reduced_protection": "Reduced defense",
         "security_impact": "Security impact",
         "high_impact": "Expands access",
         "logs": "Session log",
@@ -205,7 +220,9 @@ TRANSLATIONS = {
         "import_file_invalid_error": "SafeBox içine yalnızca mevcut normal dosyalar aktarılabilir.",
         "import_file_too_large": "{name} dosyası 256 MiB içe aktarma sınırını aşıyor.",
         "import_file_running_error": "Başka bir dosya aktarmadan önce etkin sanal alan oturumunu durdurun.",
+        "import_file_importing": "Dosya aktarılıyor…",
         "import_file_starting": "{name} özel, salt okunur sanal alan bağlamasına kopyalanıyor ve oturum başlatılıyor.",
+        "status_importing": "İçe aktarma hazırlanıyor…",
         "watchdog_state_unresponsive": "Watchdog uyarısı: {detail}. Gerekirse Kurtar / Zorla Durdur kullanın.",
         "watchdog_state_recovered": "Watchdog: sanal alan oturumu yeniden sağlıklı.",
         "stop_sandbox": "Sanal Alanı Durdur",
@@ -222,9 +239,17 @@ TRANSLATIONS = {
         "profile_strict": "Sıkı (Tam İzole RootFS)",
         "profile_balanced": "Dengeli (Anında Ana Sistem)",
         "profile_dev": "Geliştirici (Ağ + Yazılabilir Paylaşım)",
+        "profile_custom": "Özel",
+        "active_profile_badge": "Profil: {profile}",
+        "active_profile_strict": "Sıkı",
+        "active_profile_balanced": "Dengeli",
+        "active_profile_dev": "Geliştirici",
+        "active_profile_custom": "Özel",
         "profile_applied": "{profile} profili uygulandı. İzin tercihleri yalnızca bu oturum içindir.",
         "sandbox_mode": "Sanal alan modu",
-        "sandbox_mode_description": "Ana sisteme anında salt okunur erişim veya izole RootFS seçin.",
+        "sandbox_mode_description": "Anında Ana Sistem sistem kütüphanelerini salt okunur bağlar (0 MB); Tam İzole RootFS ayrı kök dosya sistemi kullanır.",
+        "sandbox_mode_host_detail": "Anında Ana Sistem: 0 MB ek kurulum, salt okunur sistem dizinleri, /home erişimi ve yazılabilir paylaşım yok.",
+        "sandbox_mode_rootfs_detail": "Tam İzole RootFS: ayrı Debian/Ubuntu kök dosya sistemi, isteğe bağlı yazılabilir ~/SafeBox-Paylasim desteği.",
         "sandbox_mode_host": "Anında Başlat (0 MB)",
         "sandbox_mode_rootfs": "Tam İzole RootFS",
         "desktop_environment": "Masaüstü ortamı",
@@ -267,6 +292,8 @@ TRANSLATIONS = {
         "memory_usage": "Sanal alan bellek kullanımı",
         "resource_sampling": "Ölçülüyor…",
         "resource_unavailable": "Kullanılamıyor",
+        "resource_cgroup_unavailable": "Cgroup v2 kullanılamıyor",
+        "cgroup_telemetry_error": "Canlı kaynak izleme kullanılamıyor (cgroup v2): {reason}",
         "resolution": "Ekran çözünürlüğü",
         "display_settings": "Ekran",
         "hardware_acceleration": "Donanım hızlandırması",
@@ -281,6 +308,8 @@ TRANSLATIONS = {
         "shared_folder_host_disabled": "Yazılabilir paylaşım yalnızca Tam İzole RootFS modunda kullanılabilir.",
         "seccomp": "Seccomp sistem çağrısı filtresi",
         "seccomp_description": "Yüksek riskli çekirdek ve ad alanı çağrılarını engeller.",
+        "seccomp_disabled_warning": "Uyarı: sistem çağrısı filtresi devre dışı; çekirdek saldırı yüzeyi önemli ölçüde genişler.",
+        "reduced_protection": "Koruma azaltıldı",
         "security_impact": "Güvenlik etkisi",
         "high_impact": "Erişim alanı genişler",
         "logs": "Oturum günlüğü",
@@ -421,6 +450,21 @@ def security_profile_settings(profile):
     return profiles[profile].copy()
 
 
+def detect_active_security_profile(*, sandbox_mode, seccomp, network, audio, shared_folder):
+    """Identify whether current runtime toggles match Strict, Balanced, Dev, or Custom."""
+    current = {
+        "sandbox_mode": sandbox_mode,
+        "seccomp": bool(seccomp),
+        "network": bool(network),
+        "audio": bool(audio),
+        "shared_folder": bool(shared_folder),
+    }
+    for profile in SECURITY_PROFILES:
+        if current == security_profile_settings(profile):
+            return profile
+    return "custom"
+
+
 def _watchdog_thresholds(status):
     engine_limit = status.get("watchdog_engine_stale_secs")
     desktop_limit = status.get("watchdog_desktop_stale_secs")
@@ -536,6 +580,29 @@ def calculate_cpu_usage_percent(current_usec, previous_usec, elapsed_seconds, cp
         return None
     percent = (current_usec - previous_usec) / (elapsed_seconds * 1_000_000 * cpu_limit) * 100
     return round(min(100.0, max(0.0, percent)), 1)
+
+
+def next_cpu_sample_state(
+    current_usec,
+    now,
+    last_sample,
+    cpu_limit,
+    min_window_seconds=MIN_CPU_SAMPLE_WINDOW_SECONDS,
+):
+    """Compute smoothed CPU% only once elapsed >= min_window_seconds to avoid manual-refresh spikes.
+
+    Returns `(percent, new_last_sample, hold_previous_display)`.
+    """
+    if type(current_usec) is not int:
+        return None, None, False
+    if last_sample is None:
+        return None, (current_usec, now), False
+    previous_usec, previous_time = last_sample
+    elapsed = now - previous_time
+    if elapsed < min_window_seconds:
+        return None, last_sample, True
+    percent = calculate_cpu_usage_percent(current_usec, previous_usec, elapsed, cpu_limit)
+    return percent, (current_usec, now), False
 
 
 def load_user_settings(config_home=None):

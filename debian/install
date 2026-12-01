@@ -1,6 +1,7 @@
 usr/bin/safebox /usr/bin/
 usr/share/safebox/safebox_gui.py /usr/share/safebox/
 usr/share/safebox/safebox_gui_state.py /usr/share/safebox/
+usr/share/safebox/safebox_diagnostics.py /usr/share/safebox/
 usr/share/safebox/guest-init /usr/share/safebox/
 usr/share/safebox/safebox-guest-blocker /usr/share/safebox/
 usr/share/safebox/guest-etc /usr/share/safebox/

@@ -181,6 +181,46 @@ class TestSafeBoxStatusHelpers(unittest.TestCase):
                 self.assertTrue(settings["seccomp"])
         with self.assertRaises(ValueError):
             safebox_gui_state.security_profile_settings("unknown")
+        self.assertEqual(
+            safebox_gui_state.detect_active_security_profile(
+                sandbox_mode="rootfs",
+                seccomp=True,
+                network=False,
+                audio=False,
+                shared_folder=False,
+            ),
+            "strict",
+        )
+        self.assertEqual(
+            safebox_gui_state.detect_active_security_profile(
+                sandbox_mode="host",
+                seccomp=True,
+                network=False,
+                audio=False,
+                shared_folder=False,
+            ),
+            "balanced",
+        )
+        self.assertEqual(
+            safebox_gui_state.detect_active_security_profile(
+                sandbox_mode="rootfs",
+                seccomp=True,
+                network=True,
+                audio=False,
+                shared_folder=True,
+            ),
+            "dev",
+        )
+        self.assertEqual(
+            safebox_gui_state.detect_active_security_profile(
+                sandbox_mode="host",
+                seccomp=False,
+                network=False,
+                audio=False,
+                shared_folder=False,
+            ),
+            "custom",
+        )
 
     def test_resource_monitor_formatting_and_cpu_sampling(self):
         self.assertEqual(safebox_gui_state.format_memory_usage(1024 * 1024), "1 MiB")
@@ -199,6 +239,25 @@ class TestSafeBoxStatusHelpers(unittest.TestCase):
         self.assertIsNone(
             safebox_gui_state.calculate_cpu_usage_percent(10, 20, 1, 1)
         )
+        # Smoothing window holds prior sample for rapid sub-second refreshes
+        pct0, sample0, hold0 = safebox_gui_state.next_cpu_sample_state(1_000_000, 10.0, None, 2)
+        self.assertIsNone(pct0)
+        self.assertEqual(sample0, (1_000_000, 10.0))
+        self.assertFalse(hold0)
+
+        pct_fast, sample_fast, hold_fast = safebox_gui_state.next_cpu_sample_state(
+            1_200_000, 10.2, sample0, 2
+        )
+        self.assertIsNone(pct_fast)
+        self.assertEqual(sample_fast, sample0)
+        self.assertTrue(hold_fast)
+
+        pct_next, sample_next, hold_next = safebox_gui_state.next_cpu_sample_state(
+            3_000_000, 12.0, sample_fast, 2
+        )
+        self.assertEqual(pct_next, 50.0)
+        self.assertEqual(sample_next, (3_000_000, 12.0))
+        self.assertFalse(hold_next)
 
     def test_watchdog_detects_missing_or_old_heartbeat_only_while_running(self):
         is_stale = safebox_gui_state.watchdog_is_stale
@@ -354,6 +413,47 @@ class TestSafeBoxStatusHelpers(unittest.TestCase):
         self.assertEqual(gui._status_data, {"running": False})
         self.assertFalse(gui._status_refresh_pending)
 
+        # Overlapping refresh call while pending does not start a second background query
+        gui._status_refresh_pending = True
+        with mock.patch.object(safebox_gui.threading, "Thread") as thread_class:
+            gui.refresh_status()
+        thread_class.assert_not_called()
+
+    def test_resource_monitor_surfaces_cgroup_v2_errors_and_logs_once(self):
+        class FakeLabel:
+            def __init__(self):
+                self.text = ""
+
+            def set_text(self, value):
+                self.text = value
+
+        gui = safebox_gui.SafeBoxGUI.__new__(safebox_gui.SafeBoxGUI)
+        gui.language = "en"
+        gui.cpu_usage_value = FakeLabel()
+        gui.memory_usage_value = FakeLabel()
+        gui.console_view = object()
+        gui._last_cpu_sample = None
+        gui._last_cpu_display = None
+        gui._last_cgroup_error = None
+        gui._last_cgroup_error_language = None
+        logs = []
+        gui.append_log = lambda text, is_error=False: logs.append((text, is_error))
+
+        err_status = {
+            "running": True,
+            "cgroup_ok": False,
+            "cgroup_error": "Cgroup v2 unified hierarchy (0::) is unavailable",
+            "memory_usage_bytes": None,
+            "cpu_usage_usec": None,
+        }
+        gui._update_resource_monitor(err_status)
+        gui._update_resource_monitor(err_status)
+        self.assertEqual(gui.memory_usage_value.text, "Cgroup v2 unavailable")
+        self.assertEqual(gui.cpu_usage_value.text, "Cgroup v2 unavailable")
+        self.assertEqual(len(logs), 1)
+        self.assertTrue(logs[0][1])
+        self.assertIn("0::", logs[0][0])
+
 
 class TestSafeBoxConsoleErrorFormatting(unittest.TestCase):
     def test_error_line_detection(self):
@@ -393,6 +493,7 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         for rel in (
             "usr/share/safebox/safebox_gui.py",
             "usr/share/safebox/safebox_gui_state.py",
+            "usr/share/safebox/safebox_diagnostics.py",
             "tests/test_safebox.py",
             "tests/check_version_consistency.py",
             "tests/gui_smoke.py",
@@ -460,6 +561,7 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, "debian", "install"), encoding="utf-8") as fh:
             install_text = fh.read()
         self.assertIn("usr/share/safebox/safebox_gui_state.py /usr/share/safebox/", install_text)
+        self.assertIn("usr/share/safebox/safebox_diagnostics.py /usr/share/safebox/", install_text)
 
         with open(os.path.join(REPO_ROOT, "debian", "rules"), encoding="utf-8") as fh:
             rules = fh.read()
@@ -639,8 +741,13 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
                 head = fh.read(512)
             self.assertIn("set -euo pipefail", head, f"{rel} missing set -euo pipefail")
 
-        with open(os.path.join(REPO_ROOT, "crates", "safebox-core", "src", "main.rs"), encoding="utf-8") as fh:
-            core_text = fh.read()
+        core_src_dir = os.path.join(REPO_ROOT, "crates", "safebox-core", "src")
+        core_texts = []
+        for entry in sorted(os.listdir(core_src_dir)):
+            if entry.endswith(".rs"):
+                with open(os.path.join(core_src_dir, entry), encoding="utf-8") as fh:
+                    core_texts.append(fh.read())
+        core_text = "\n".join(core_texts)
         self.assertIn("--unshare-cgroup-try", core_text)
         self.assertIn("-nolisten", core_text)
 
@@ -794,6 +901,7 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
             f"sys.path.insert(0, {SHARE_DIR!r})\n"
             "import safebox_gui\n"
             "import safebox_gui_state\n"
+            "import safebox_diagnostics\n"
             "assert 'gi' not in sys.modules\n"
             "assert os.path.basename(safebox_gui.resolve_bin('safebox-core')) == 'safebox-core'\n"
             "assert os.path.basename(safebox_gui.resolve_bin('safebox-setup')) == 'safebox-setup'\n"

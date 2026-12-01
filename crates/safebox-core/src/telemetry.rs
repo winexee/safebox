@@ -1,0 +1,821 @@
+//! Runtime status, cgroup resource telemetry, /proc inspection, and JSON helpers.
+
+use std::fs;
+use std::path::Path;
+use std::process;
+use std::time::SystemTime;
+
+use crate::config::{find_in_path, validate_rootfs, RuntimePaths, SandboxConfig, VERSION};
+use crate::sys;
+
+pub(crate) const WATCHDOG_ENGINE_STALE_SECS: u32 = 15;
+pub(crate) const WATCHDOG_DESKTOP_STALE_SECS: u32 = 20;
+
+fn json_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub(crate) fn write_state_json(
+    path: &Path,
+    cfg: &SandboxConfig,
+    effective_cores: usize,
+    disp: &str,
+    xephyr_pid: Option<u32>,
+) {
+    let core_pid = process::id();
+    let proc_root = Path::new("/proc");
+    let core_starttime = read_proc_starttime(proc_root, core_pid);
+    let xephyr_starttime = xephyr_pid.and_then(|pid| read_proc_starttime(proc_root, pid));
+    let payload = format!(
+        "{{\n\
+         \x20 \"version\": \"{}\",\n\
+         \x20 \"core_pid\": {},\n\
+         \x20 \"core_starttime\": {},\n\
+         \x20 \"xephyr_pid\": {},\n\
+         \x20 \"xephyr_starttime\": {},\n\
+         \x20 \"display\": \"{}\",\n\
+         \x20 \"ram_gb\": {},\n\
+         \x20 \"cpu_cores\": {},\n\
+         \x20 \"resolution\": \"{}\",\n\
+         \x20 \"share_folder\": {},\n\
+         \x20 \"audio\": {},\n\
+         \x20 \"net\": {},\n\
+         \x20 \"seccomp\": {}\n\
+         }}\n",
+        json_escape(VERSION),
+        core_pid,
+        core_starttime.map_or_else(|| "null".to_string(), |t| t.to_string()),
+        xephyr_pid.map_or_else(|| "null".to_string(), |p| p.to_string()),
+        xephyr_starttime.map_or_else(|| "null".to_string(), |t| t.to_string()),
+        json_escape(disp),
+        cfg.ram_gb,
+        effective_cores,
+        json_escape(&cfg.resolution),
+        cfg.share_folder,
+        cfg.audio,
+        cfg.net,
+        cfg.seccomp
+    );
+    let _ = fs::write(path, payload);
+}
+
+fn extract_json_raw_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let after_key = &json[pos + needle.len()..];
+    let colon = after_key.find(':')?;
+    let val = after_key[colon + 1..].trim_start();
+    if let Some(rest) = val.strip_prefix('"') {
+        let end = rest.find('"')?;
+        Some(&val[..end + 2])
+    } else {
+        let end = val.find([',', '}', '\n', '\r']).unwrap_or(val.len());
+        Some(val[..end].trim())
+    }
+}
+
+pub(crate) fn extract_json_u32(json: &str, key: &str) -> Option<u32> {
+    extract_json_raw_value(json, key)?.parse::<u32>().ok()
+}
+
+pub(crate) fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
+    extract_json_raw_value(json, key)?.parse::<u64>().ok()
+}
+
+pub(crate) fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
+    match extract_json_raw_value(json, key)? {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+pub(crate) fn extract_json_string(json: &str, key: &str) -> Option<String> {
+    let raw = extract_json_raw_value(json, key)?;
+    let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
+    Some(inner.to_string())
+}
+
+pub(crate) fn file_age_secs(path: &Path) -> Option<u32> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    let age = SystemTime::now().duration_since(modified).ok()?.as_secs();
+    Some(age.min(u32::MAX as u64) as u32)
+}
+
+fn read_proc_stat_fields(proc_root: &Path, pid: u32) -> Option<Vec<String>> {
+    let raw = fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    let rparen = raw.rfind(')')?;
+    let rest = raw.get(rparen + 2..)?;
+    Some(rest.split_whitespace().map(str::to_string).collect())
+}
+
+fn read_proc_state(proc_root: &Path, pid: u32) -> Option<char> {
+    let fields = read_proc_stat_fields(proc_root, pid)?;
+    fields.first()?.chars().next()
+}
+
+pub(crate) fn read_proc_starttime(proc_root: &Path, pid: u32) -> Option<u64> {
+    let fields = read_proc_stat_fields(proc_root, pid)?;
+    fields.get(19)?.parse::<u64>().ok()
+}
+
+fn process_has_executable_at(proc_root: &Path, pid: u32, expected: &str) -> bool {
+    fs::read_link(proc_root.join(pid.to_string()).join("exe"))
+        .ok()
+        .and_then(|path| path.file_name().map(|name| name.to_os_string()))
+        .is_some_and(|name| name == expected)
+}
+
+pub(crate) fn process_in_safebox_scope_at(proc_root: &Path, pid: u32) -> bool {
+    fs::read_to_string(proc_root.join(pid.to_string()).join("cgroup"))
+        .is_ok_and(|cgroup| cgroup.contains("safebox-app.scope"))
+}
+
+fn process_command_contains_at(proc_root: &Path, pid: u32, argument: &str) -> bool {
+    fs::read(proc_root.join(pid.to_string()).join("cmdline")).is_ok_and(|command| {
+        String::from_utf8_lossy(&command)
+            .split('\0')
+            .any(|arg| arg == argument || arg.contains(argument))
+    })
+}
+
+pub(crate) fn verify_target_identity(
+    proc_root: &Path,
+    pid: u32,
+    expected_exe: &str,
+    expected_starttime: Option<u64>,
+    required_arg: Option<&str>,
+    forbidden_arg: Option<&str>,
+    require_scope: bool,
+) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let pdir = proc_root.join(pid.to_string());
+    if !pdir.is_dir() {
+        return false;
+    }
+    if read_proc_state(proc_root, pid) == Some('Z') {
+        return false;
+    }
+    if !process_has_executable_at(proc_root, pid, expected_exe) {
+        return false;
+    }
+    if let Some(exp_start) = expected_starttime {
+        if read_proc_starttime(proc_root, pid) != Some(exp_start) {
+            return false;
+        }
+    }
+    if let Some(arg) = required_arg {
+        if !process_command_contains_at(proc_root, pid, arg) {
+            return false;
+        }
+    }
+    if let Some(bad) = forbidden_arg {
+        if process_command_contains_at(proc_root, pid, bad) {
+            return false;
+        }
+    }
+    !require_scope || process_in_safebox_scope_at(proc_root, pid)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CgroupUsage {
+    memory_bytes: Option<u64>,
+    cpu_usage_usec: Option<u64>,
+    error: Option<String>,
+}
+
+fn cgroup_resource_usage(pid: u32, proc_root: &Path, cgroup_root: &Path) -> CgroupUsage {
+    let cgroup_path = proc_root.join(pid.to_string()).join("cgroup");
+    let cgroup = match fs::read_to_string(&cgroup_path) {
+        Ok(contents) => contents,
+        Err(error) => {
+            return CgroupUsage {
+                error: Some(format!("Cannot read {}: {error}", cgroup_path.display())),
+                ..Default::default()
+            };
+        }
+    };
+    let Some(v2_entry) = cgroup.lines().find_map(|line| line.strip_prefix("0::")) else {
+        return CgroupUsage {
+            error: Some(
+                "Cgroup v2 unified hierarchy (0::) is unavailable for sandbox process".into(),
+            ),
+            ..Default::default()
+        };
+    };
+    let Some(relative_str) = v2_entry.trim().strip_prefix('/') else {
+        return CgroupUsage {
+            error: Some("Malformed cgroup v2 hierarchy entry".into()),
+            ..Default::default()
+        };
+    };
+    let relative = Path::new(relative_str);
+    if relative.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return CgroupUsage {
+            error: Some("Unsafe cgroup v2 path entry".into()),
+            ..Default::default()
+        };
+    }
+
+    let directory = cgroup_root.join(relative);
+    if !directory.is_dir() {
+        return CgroupUsage {
+            error: Some(format!(
+                "Cgroup v2 telemetry directory unavailable: {}",
+                directory.display()
+            )),
+            ..Default::default()
+        };
+    }
+
+    let mut errors = Vec::new();
+    let memory_bytes = match fs::read_to_string(directory.join("memory.current")) {
+        Ok(value) => match value.trim().parse::<u64>() {
+            Ok(parsed) => Some(parsed),
+            Err(error) => {
+                errors.push(format!("memory.current invalid: {error}"));
+                None
+            }
+        },
+        Err(error) => {
+            errors.push(format!("memory.current unreadable: {error}"));
+            None
+        }
+    };
+
+    let cpu_usage_usec = match fs::read_to_string(directory.join("cpu.stat")) {
+        Ok(stats) => match stats.lines().find_map(|line| {
+            let mut fields = line.split_whitespace();
+            (fields.next()? == "usage_usec").then(|| fields.next()?.parse::<u64>().ok())?
+        }) {
+            Some(parsed) => Some(parsed),
+            None => {
+                errors.push("cpu.stat missing usage_usec".into());
+                None
+            }
+        },
+        Err(error) => {
+            errors.push(format!("cpu.stat unreadable: {error}"));
+            None
+        }
+    };
+
+    CgroupUsage {
+        memory_bytes,
+        cpu_usage_usec,
+        error: if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("; "))
+        },
+    }
+}
+
+fn missing_host_mode_requirements() -> Vec<&'static str> {
+    ["bwrap", "Xephyr"]
+        .into_iter()
+        .filter(|name| find_in_path(name).is_none())
+        .collect()
+}
+
+fn build_status_json_payload(
+    paths: &RuntimePaths,
+    rootfs: &Path,
+    proc_root: &Path,
+    cgroup_root: &Path,
+) -> String {
+    let rootfs_ok = validate_rootfs(rootfs);
+    let host_mode_missing = missing_host_mode_requirements();
+    let host_mode_ok = host_mode_missing.is_empty();
+    let host_mode_missing_json = format!(
+        "[{}]",
+        host_mode_missing
+            .iter()
+            .map(|name| format!("\"{}\"", json_escape(name)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let bwrap_raw = fs::read_to_string(&paths.bwrap_json).unwrap_or_default();
+    let state_raw = fs::read_to_string(&paths.state_json).unwrap_or_default();
+
+    let state_core_pid = extract_json_u32(&state_raw, "core_pid");
+    let state_core_starttime = extract_json_u64(&state_raw, "core_starttime");
+    let state_xephyr_pid = extract_json_u32(&state_raw, "xephyr_pid");
+    let state_xephyr_starttime = extract_json_u64(&state_raw, "xephyr_starttime");
+    let state_display = extract_json_string(&state_raw, "display");
+
+    let candidate_pid = extract_json_u32(&bwrap_raw, "child-pid").filter(|&p| p > 0);
+    let mut active_child_pid: Option<u32> = None;
+    let mut cgroup_ok = false;
+    let mut no_new_privs: Option<String> = None;
+    let mut seccomp_mode: Option<String> = None;
+    let mut cpus_allowed: Option<String> = None;
+
+    if let Some(pid) = candidate_pid {
+        let pdir = proc_root.join(pid.to_string());
+        let starttime_ok = match (state_core_starttime, read_proc_starttime(proc_root, pid)) {
+            (Some(core_ts), Some(bwrap_ts)) => bwrap_ts >= core_ts,
+            _ => true,
+        };
+        let exe_ok = if pdir.join("exe").exists() {
+            process_has_executable_at(proc_root, pid, "bwrap")
+        } else {
+            true
+        };
+        let cgroup_ok_now = process_in_safebox_scope_at(proc_root, pid);
+        let cmdline_ok = process_command_contains_at(proc_root, pid, "safebox-sandbox");
+        if pdir.is_dir()
+            && read_proc_state(proc_root, pid) != Some('Z')
+            && exe_ok
+            && starttime_ok
+            && (cgroup_ok_now || cmdline_ok)
+        {
+            active_child_pid = Some(pid);
+            cgroup_ok = cgroup_ok_now;
+            if let Ok(st) = fs::read_to_string(pdir.join("status")) {
+                for line in st.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let val = v.trim().to_string();
+                        match k.trim() {
+                            "NoNewPrivs" => no_new_privs = Some(val),
+                            "Seccomp" => seccomp_mode = Some(val),
+                            "Cpus_allowed_list" => cpus_allowed = Some(val),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let check_proc_component =
+        |pid_opt: Option<u32>, exe: &str, exp_start: Option<u64>, req_arg: Option<&str>| -> bool {
+            let Some(pid) = pid_opt else {
+                return false;
+            };
+            let pdir = proc_root.join(pid.to_string());
+            if !pdir.is_dir() || read_proc_state(proc_root, pid) == Some('Z') {
+                return false;
+            }
+            if pdir.join("exe").exists() && !process_has_executable_at(proc_root, pid, exe) {
+                return false;
+            }
+            if let Some(exp) = exp_start {
+                if let Some(cur) = read_proc_starttime(proc_root, pid) {
+                    if cur != exp {
+                        return false;
+                    }
+                } else if pdir.join("stat").exists() {
+                    return false;
+                }
+            }
+            if let Some(arg) = req_arg {
+                if pdir.join("cmdline").exists()
+                    && !process_command_contains_at(proc_root, pid, arg)
+                {
+                    return false;
+                }
+            }
+            true
+        };
+
+    let engine_alive =
+        check_proc_component(state_core_pid, "safebox-core", state_core_starttime, None);
+    let xephyr_alive = check_proc_component(
+        state_xephyr_pid,
+        "Xephyr",
+        state_xephyr_starttime,
+        state_display.as_deref(),
+    );
+    let xephyr_stopped = state_xephyr_pid
+        .is_some_and(|pid| matches!(read_proc_state(proc_root, pid), Some('T' | 't')));
+    let bwrap_alive = active_child_pid.is_some();
+    let running = bwrap_alive || engine_alive || xephyr_alive;
+
+    let watchdog_age_secs = if running {
+        file_age_secs(&paths.engine_heartbeat)
+    } else {
+        None
+    };
+    let desktop_age_secs = if running {
+        file_age_secs(&paths.desktop_heartbeat)
+    } else {
+        None
+    };
+    let desktop_responsive = if !running {
+        None
+    } else if !xephyr_alive || xephyr_stopped {
+        Some(false)
+    } else if let Some(age) = desktop_age_secs {
+        Some(age < WATCHDOG_DESKTOP_STALE_SECS)
+    } else if watchdog_age_secs.is_some_and(|age| age >= WATCHDOG_DESKTOP_STALE_SECS) {
+        Some(false)
+    } else {
+        None
+    };
+
+    let health_state = if !running {
+        "idle"
+    } else if state_xephyr_pid.is_some() && !xephyr_alive {
+        "xephyr_dead"
+    } else if state_core_pid.is_some() && (!bwrap_alive || !engine_alive) {
+        "degraded"
+    } else if watchdog_age_secs.is_none_or(|age| age >= WATCHDOG_ENGINE_STALE_SECS) {
+        "engine_unresponsive"
+    } else if desktop_responsive == Some(false) {
+        "desktop_unresponsive"
+    } else {
+        "healthy"
+    };
+
+    let cgroup_usage = active_child_pid.map_or_else(
+        || CgroupUsage {
+            error: running.then(|| "Sandbox container process exited or unreadable".into()),
+            ..Default::default()
+        },
+        |pid| cgroup_resource_usage(pid, proc_root, cgroup_root),
+    );
+    let memory_usage_bytes = cgroup_usage.memory_bytes;
+    let cpu_usage_usec = cgroup_usage.cpu_usage_usec;
+    let cgroup_error = cgroup_usage.error;
+    let core_pid = if running { state_core_pid } else { None };
+    let xephyr_pid = if running { state_xephyr_pid } else { None };
+    let display = if running { state_display } else { None };
+    let resolution = if running {
+        extract_json_string(&state_raw, "resolution")
+    } else {
+        None
+    };
+    let ram_gb = if running {
+        extract_json_u32(&state_raw, "ram_gb")
+    } else {
+        None
+    };
+    let cpu_cores = if running {
+        extract_json_u32(&state_raw, "cpu_cores")
+    } else {
+        None
+    };
+    let net = if running {
+        extract_json_bool(&state_raw, "net")
+    } else {
+        None
+    };
+    let seccomp_cfg = if running {
+        extract_json_bool(&state_raw, "seccomp")
+    } else {
+        None
+    };
+    let audio = if running {
+        extract_json_bool(&state_raw, "audio")
+    } else {
+        None
+    };
+    let share_folder = if running {
+        extract_json_bool(&state_raw, "share_folder")
+    } else {
+        None
+    };
+
+    let opt_u32 = |v: Option<u32>| v.map_or_else(|| "null".to_string(), |n| n.to_string());
+    let opt_u64 = |v: Option<u64>| v.map_or_else(|| "null".to_string(), |n| n.to_string());
+    let opt_bool = |v: Option<bool>| v.map_or_else(|| "null".to_string(), |b| b.to_string());
+    let opt_str = |v: Option<String>| {
+        v.map_or_else(
+            || "null".to_string(),
+            |s| format!("\"{}\"", json_escape(&s)),
+        )
+    };
+
+    format!(
+        "{{\n\
+         \x20 \"version\": \"{}\",\n\
+         \x20 \"desktop\": \"Cinnamon 2D\",\n\
+         \x20 \"running\": {running},\n\
+         \x20 \"engine_alive\": {engine_alive},\n\
+         \x20 \"bwrap_alive\": {bwrap_alive},\n\
+         \x20 \"xephyr_alive\": {xephyr_alive},\n\
+         \x20 \"health_state\": \"{health_state}\",\n\
+         \x20 \"rootfs_ok\": {rootfs_ok},\n\
+         \x20 \"host_mode_ok\": {host_mode_ok},\n\
+         \x20 \"host_mode_missing\": {host_mode_missing_json},\n\
+         \x20 \"rootfs_path\": \"{}\",\n\
+         \x20 \"runtime_dir\": \"{}\",\n\
+         \x20 \"child_pid\": {},\n\
+         \x20 \"core_pid\": {},\n\
+         \x20 \"xephyr_pid\": {},\n\
+         \x20 \"display\": {},\n\
+         \x20 \"resolution\": {},\n\
+         \x20 \"ram_gb\": {},\n\
+         \x20 \"cpu_cores\": {},\n\
+         \x20 \"net\": {},\n\
+         \x20 \"seccomp\": {},\n\
+         \x20 \"audio\": {},\n\
+         \x20 \"share_folder\": {},\n\
+         \x20 \"cgroup_ok\": {cgroup_ok},\n\
+         \x20 \"no_new_privs\": {},\n\
+         \x20 \"seccomp_mode\": {},\n\
+         \x20 \"cpus_allowed\": {},\n\
+         \x20 \"watchdog_age_secs\": {},\n\
+         \x20 \"desktop_age_secs\": {},\n\
+         \x20 \"desktop_responsive\": {},\n\
+         \x20 \"watchdog_engine_stale_secs\": {WATCHDOG_ENGINE_STALE_SECS},\n\
+         \x20 \"watchdog_desktop_stale_secs\": {WATCHDOG_DESKTOP_STALE_SECS},\n\
+         \x20 \"memory_usage_bytes\": {},\n\
+         \x20 \"cpu_usage_usec\": {},\n\
+         \x20 \"cgroup_error\": {}\n\
+         }}",
+        json_escape(VERSION),
+        json_escape(&rootfs.to_string_lossy()),
+        json_escape(&paths.runtime_dir.to_string_lossy()),
+        opt_u32(active_child_pid),
+        opt_u32(core_pid),
+        opt_u32(xephyr_pid),
+        opt_str(display),
+        opt_str(resolution),
+        opt_u32(ram_gb),
+        opt_u32(cpu_cores),
+        opt_bool(net),
+        opt_bool(seccomp_cfg),
+        opt_bool(audio),
+        opt_bool(share_folder),
+        opt_str(no_new_privs),
+        opt_str(seccomp_mode),
+        opt_str(cpus_allowed),
+        opt_u32(watchdog_age_secs),
+        opt_u32(desktop_age_secs),
+        opt_bool(desktop_responsive),
+        opt_u64(memory_usage_bytes),
+        opt_u64(cpu_usage_usec),
+        opt_str(cgroup_error),
+    )
+}
+
+pub(crate) fn run_status(json: bool, rootfs: &Path) -> i32 {
+    let paths = RuntimePaths::from_env();
+    let payload = build_status_json_payload(
+        &paths,
+        rootfs,
+        Path::new("/proc"),
+        Path::new("/sys/fs/cgroup"),
+    );
+    if json {
+        println!("{payload}");
+    } else if let Some(pid) = extract_json_u32(&payload, "child_pid") {
+        println!("SafeBox Durumu: Çalışıyor (PID: {pid})\nMasaüstü: Cinnamon 2D");
+    } else {
+        println!("SafeBox Durumu: Hazır (Çalışan oturum yok)\nMasaüstü: Cinnamon 2D");
+    }
+    sys::EXIT_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_json_reports_idle_and_active_state() {
+        let tmp = std::env::temp_dir().join(format!("safebox_unit_status_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("run")).unwrap();
+        let proc_root = tmp.join("proc");
+        let cgroup_root = tmp.join("cgroup");
+        fs::create_dir_all(proc_root.join("4242")).unwrap();
+        let paths = RuntimePaths::for_test_base(&tmp);
+
+        let rootfs = tmp.join("rootfs");
+        let idle = build_status_json_payload(&paths, &rootfs, &proc_root, &cgroup_root);
+        assert_eq!(extract_json_bool(&idle, "running"), Some(false));
+        assert_eq!(extract_json_bool(&idle, "rootfs_ok"), Some(false));
+        assert!(extract_json_bool(&idle, "host_mode_ok").is_some());
+
+        fs::write(&paths.bwrap_json, r#"{"child-pid": 4242}"#).unwrap();
+        fs::write(paths.runtime_dir.join("safebox-heartbeat"), b"alive\n").unwrap();
+        fs::write(
+            &paths.state_json,
+            r#"{"core_pid": 4000, "xephyr_pid": 4001, "display": ":10", "ram_gb": 4, "cpu_cores": 2, "resolution": "1366x768", "share_folder": true, "audio": false, "net": true, "seccomp": true}"#,
+        )
+        .unwrap();
+        fs::write(
+            proc_root.join("4242/cgroup"),
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/safebox-app.scope\n",
+        )
+        .unwrap();
+        fs::write(
+            proc_root.join("4242/status"),
+            "NoNewPrivs:\t1\nSeccomp:\t2\nCpus_allowed_list:\t0-1\n",
+        )
+        .unwrap();
+        let active_cgroup = cgroup_root
+            .join("user.slice/user-1000.slice/user@1000.service/app.slice/safebox-app.scope");
+        fs::create_dir_all(&active_cgroup).unwrap();
+        fs::write(active_cgroup.join("memory.current"), "9437184\n").unwrap();
+        fs::write(active_cgroup.join("cpu.stat"), "usage_usec 7654321\n").unwrap();
+
+        let active = build_status_json_payload(&paths, &rootfs, &proc_root, &cgroup_root);
+        assert_eq!(extract_json_bool(&active, "running"), Some(true));
+        assert_eq!(extract_json_u32(&active, "watchdog_age_secs"), Some(0));
+        assert_eq!(
+            extract_json_u64(&active, "memory_usage_bytes"),
+            Some(9_437_184)
+        );
+        assert_eq!(extract_json_u64(&active, "cpu_usage_usec"), Some(7_654_321));
+        assert_eq!(extract_json_u32(&active, "child_pid"), Some(4242));
+        assert_eq!(extract_json_bool(&active, "cgroup_ok"), Some(true));
+        assert_eq!(
+            extract_json_string(&active, "no_new_privs"),
+            Some("1".into())
+        );
+        assert_eq!(
+            extract_json_string(&active, "seccomp_mode"),
+            Some("2".into())
+        );
+        assert_eq!(extract_json_string(&active, "display"), Some(":10".into()));
+        assert_eq!(extract_json_string(&idle, "cgroup_error"), None);
+        assert_eq!(extract_json_string(&active, "cgroup_error"), None);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cgroup_resource_usage_reports_explicit_errors_when_unavailable() {
+        let tmp = std::env::temp_dir().join(format!("safebox_unit_cgroup_err_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let proc_root = tmp.join("proc");
+        let cgroup_root = tmp.join("cgroup");
+        fs::create_dir_all(proc_root.join("5555")).unwrap();
+        fs::create_dir_all(proc_root.join("5556")).unwrap();
+
+        // Missing cgroup v2 unified hierarchy (e.g. legacy v1 only)
+        fs::write(
+            proc_root.join("5555/cgroup"),
+            "1:name=systemd:/user.slice/safebox-app.scope\n",
+        )
+        .unwrap();
+        let v1_usage = cgroup_resource_usage(5555, &proc_root, &cgroup_root);
+        assert_eq!(v1_usage.memory_bytes, None);
+        assert_eq!(v1_usage.cpu_usage_usec, None);
+        assert!(v1_usage.error.as_deref().unwrap_or("").contains("0::"));
+
+        // Present cgroup v2 path but missing memory.current while cpu.stat is readable
+        let partial_cg = cgroup_root.join("user.slice/safebox-app.scope");
+        fs::create_dir_all(&partial_cg).unwrap();
+        fs::write(
+            proc_root.join("5556/cgroup"),
+            "0::/user.slice/safebox-app.scope\n",
+        )
+        .unwrap();
+        fs::write(partial_cg.join("cpu.stat"), "usage_usec 12345\n").unwrap();
+        let partial = cgroup_resource_usage(5556, &proc_root, &cgroup_root);
+        assert_eq!(partial.memory_bytes, None);
+        assert_eq!(partial.cpu_usage_usec, Some(12345));
+        assert!(partial
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("memory.current"));
+
+        // End-to-end status payload surfaces explicit cgroup_error
+        let paths = RuntimePaths::for_test_base(&tmp);
+        fs::create_dir_all(&paths.runtime_dir).unwrap();
+        fs::write(&paths.bwrap_json, r#"{"child-pid": 5555}"#).unwrap();
+        fs::write(
+            &paths.state_json,
+            r#"{"core_pid": 5000, "xephyr_pid": 5001, "display": ":11"}"#,
+        )
+        .unwrap();
+        fs::write(
+            proc_root.join("5555/cmdline"),
+            b"bwrap\0--hostname\0safebox-sandbox\0",
+        )
+        .unwrap();
+        let payload = build_status_json_payload(&paths, &tmp.join("rf"), &proc_root, &cgroup_root);
+        assert_eq!(extract_json_bool(&payload, "running"), Some(true));
+        assert_eq!(extract_json_u64(&payload, "memory_usage_bytes"), None);
+        assert!(extract_json_string(&payload, "cgroup_error")
+            .unwrap_or_default()
+            .contains("0::"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn watchdog_distinguishes_engine_xephyr_and_frozen_desktop_and_rejects_pid_reuse() {
+        let tmp = std::env::temp_dir().join(format!("safebox_unit_watchdog_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = RuntimePaths::for_test_base(&tmp);
+        fs::create_dir_all(&paths.runtime_dir).unwrap();
+        let proc_root = tmp.join("proc");
+        let cgroup_root = tmp.join("cgroup");
+        fs::create_dir_all(proc_root.join("4242")).unwrap();
+        fs::create_dir_all(proc_root.join("4000")).unwrap();
+        fs::create_dir_all(proc_root.join("4001")).unwrap();
+
+        std::os::unix::fs::symlink("/usr/bin/bwrap", proc_root.join("4242/exe")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/safebox-core", proc_root.join("4000/exe")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/Xephyr", proc_root.join("4001/exe")).unwrap();
+        let mkstat = |comm: &str, state: char, starttime: u64| {
+            let mut line = format!("1 ({comm}) {state} ");
+            for _ in 1..19 {
+                line.push_str("0 ");
+            }
+            line.push_str(&format!("{starttime} 0 0\n"));
+            line
+        };
+        fs::write(
+            proc_root.join("4000/stat"),
+            mkstat("safebox-core", 'S', 100),
+        )
+        .unwrap();
+        fs::write(proc_root.join("4001/stat"), mkstat("Xephyr", 'S', 110)).unwrap();
+        fs::write(proc_root.join("4001/cmdline"), b"/usr/bin/Xephyr\0:10\0").unwrap();
+        fs::write(proc_root.join("4242/stat"), mkstat("bwrap", 'S', 120)).unwrap();
+        fs::write(
+            proc_root.join("4242/cgroup"),
+            "0::/user.slice/safebox-app.scope\n",
+        )
+        .unwrap();
+
+        fs::write(&paths.bwrap_json, r#"{"child-pid": 4242}"#).unwrap();
+        fs::write(
+            &paths.state_json,
+            r#"{"core_pid": 4000, "core_starttime": 100, "xephyr_pid": 4001, "xephyr_starttime": 110, "display": ":10", "ram_gb": 4, "cpu_cores": 2, "resolution": "1366x768", "share_folder": false, "audio": false, "net": false, "seccomp": true}"#,
+        )
+        .unwrap();
+        fs::write(&paths.engine_heartbeat, b"alive\n").unwrap();
+        fs::write(&paths.desktop_heartbeat, b"alive\n").unwrap();
+
+        let rootfs = tmp.join("rootfs");
+        let healthy = build_status_json_payload(&paths, &rootfs, &proc_root, &cgroup_root);
+        assert_eq!(
+            extract_json_string(&healthy, "health_state"),
+            Some("healthy".into())
+        );
+        assert_eq!(extract_json_bool(&healthy, "engine_alive"), Some(true));
+        assert_eq!(extract_json_bool(&healthy, "xephyr_alive"), Some(true));
+        assert_eq!(extract_json_bool(&healthy, "bwrap_alive"), Some(true));
+        assert_eq!(
+            extract_json_bool(&healthy, "desktop_responsive"),
+            Some(true)
+        );
+
+        // Engine alive while Xephyr stopped ('T') -> frozen desktop (distinct from dead Xephyr)
+        fs::write(proc_root.join("4001/stat"), mkstat("Xephyr", 'T', 110)).unwrap();
+        let frozen = build_status_json_payload(&paths, &rootfs, &proc_root, &cgroup_root);
+        assert_eq!(
+            extract_json_string(&frozen, "health_state"),
+            Some("desktop_unresponsive".into())
+        );
+        assert_eq!(extract_json_bool(&frozen, "engine_alive"), Some(true));
+        assert_eq!(extract_json_bool(&frozen, "xephyr_alive"), Some(true));
+        assert_eq!(
+            extract_json_bool(&frozen, "desktop_responsive"),
+            Some(false)
+        );
+
+        // Reused Xephyr PID (different starttime) -> Xephyr dead
+        fs::write(proc_root.join("4001/stat"), mkstat("Xephyr", 'S', 999)).unwrap();
+        let reused_x = build_status_json_payload(&paths, &rootfs, &proc_root, &cgroup_root);
+        assert_eq!(extract_json_bool(&reused_x, "xephyr_alive"), Some(false));
+        assert_eq!(
+            extract_json_string(&reused_x, "health_state"),
+            Some("xephyr_dead".into())
+        );
+
+        // bwrap dead while engine & Xephyr alive -> degraded
+        fs::write(proc_root.join("4001/stat"), mkstat("Xephyr", 'S', 110)).unwrap();
+        fs::remove_dir_all(proc_root.join("4242")).unwrap();
+        let bwrap_dead = build_status_json_payload(&paths, &rootfs, &proc_root, &cgroup_root);
+        assert_eq!(extract_json_bool(&bwrap_dead, "running"), Some(true));
+        assert_eq!(extract_json_bool(&bwrap_dead, "bwrap_alive"), Some(false));
+        assert_eq!(extract_json_bool(&bwrap_dead, "engine_alive"), Some(true));
+        assert_eq!(
+            extract_json_string(&bwrap_dead, "health_state"),
+            Some("degraded".into())
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

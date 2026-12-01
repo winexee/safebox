@@ -104,9 +104,21 @@ def main():
                 gui.language_combo.set_selected(0)
                 assert gui.language == "tr"
                 assert gui.btn_start.get_label() == safebox_gui_state.translate("tr", "start")
+                assert gui.active_profile_name == "balanced"
+                assert safebox_gui_state.translate("tr", "active_profile_balanced") in gui.profile_badge.get_text()
 
-                for idx in (1, 2, 0):
-                    gui.appearance_combo.set_selected(idx)
+                gui.chk_seccomp.set_active(False)
+                assert gui.active_profile_name == "custom"
+                assert gui.seccomp_warning_badge.get_visible()
+                gui.chk_seccomp.set_active(True)
+                assert not gui.seccomp_warning_badge.get_visible()
+                assert gui.active_profile_name == "balanced"
+
+                gui.appearance_combo.set_selected(1)
+                assert not gui.window.has_css_class("light")
+                gui.appearance_combo.set_selected(2)
+                assert gui.window.has_css_class("light")
+                gui.appearance_combo.set_selected(0)
                 for row in gui.nav_rows:
                     gui.nav_list.select_row(row)
             except BaseException as exc:  # pragma: no cover - surfaced below

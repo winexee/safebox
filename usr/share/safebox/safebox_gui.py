@@ -2,7 +2,6 @@
 # -*- coding: utf-8 -*-
 """SafeBox GTK4 and Libadwaita desktop application."""
 
-import getpass
 import glob
 import json
 import os
@@ -12,6 +11,7 @@ import subprocess
 import threading
 import time
 
+from safebox_diagnostics import run_diagnostics
 from safebox_gui_state import (
     DEFAULT_PERMISSIONS,
     DESKTOP_ENVIRONMENTS,
@@ -21,11 +21,12 @@ from safebox_gui_state import (
     SANDBOX_MODES,
     allowed_cpu_count,
     assess_watchdog_health,
-    calculate_cpu_usage_percent,
     cpu_list_count,
+    detect_active_security_profile,
     format_memory_usage,
     get_app_version,
     load_user_settings,
+    next_cpu_sample_state,
     parse_host_mode_status,
     resolve_bin,
     runtime_dir,
@@ -65,10 +66,12 @@ class SafeBoxGUI:
         self.version = get_app_version()
         self.dev_mode = False
         self._busy_starting = False
+        self._busy_importing = False
         self._busy_installing = False
         self._busy_stopping = False
         self.watchdog_enabled = self.user_settings["watchdog_enabled"]
         self._last_cpu_sample = None
+        self._last_cpu_display = None
         self._import_file_dialog = None
         self._updating_settings = False
         self._status_data = {}
@@ -80,6 +83,8 @@ class SafeBoxGUI:
         self._status_diagnostic = None
         self._last_status_diagnostic = None
         self._last_status_diagnostic_language = None
+        self._last_cgroup_error = None
+        self._last_cgroup_error_language = None
         self.translatable = []
         self.window = Adw.ApplicationWindow(application=application)
         self.window.set_default_size(1040, 720)
@@ -131,6 +136,9 @@ class SafeBoxGUI:
         .light .hero { background-color: #FAFBFC; border-color: #D9DDE3; }
         .light .console-frame { background-color: #F7F8FA; border-color: #D9DDE3; }
         .light .console { background-color: #F7F8FA; color: #25272B; }
+        .light .muted { color: #4B5563; }
+        .light .status-pill { background-color: alpha(#16A34A, 0.14); color: #15803D; }
+        .light .warning-pill, .light .permission-warning-pill { background-color: alpha(#D97706, 0.14); color: #B45309; }
         """
         provider = self.Gtk.CssProvider()
         provider.load_from_data(css)
@@ -241,8 +249,11 @@ class SafeBoxGUI:
         self.status_badge.add_css_class("status-pill")
         self.rootfs_badge = Gtk.Label()
         self.rootfs_badge.add_css_class("warning-pill")
+        self.profile_badge = Gtk.Label()
+        self.profile_badge.add_css_class("status-pill")
         status_line.append(self.status_badge)
         status_line.append(self.rootfs_badge)
+        status_line.append(self.profile_badge)
         hero.append(status_line)
         self.btn_start = Gtk.Button()
         self._bind(self.btn_start, "set_label", "start")
@@ -367,6 +378,12 @@ class SafeBoxGUI:
             group, "chk_seccomp", "seccomp", "seccomp_description",
             DEFAULT_PERMISSIONS.seccomp, False,
         )
+        self.seccomp_warning_badge = self.Gtk.Label()
+        self.seccomp_warning_badge.add_css_class("permission-warning-pill")
+        self.seccomp_warning_badge.set_valign(self.Gtk.Align.CENTER)
+        self._bind(self.seccomp_warning_badge, "set_text", "reduced_protection")
+        self.seccomp_warning_badge.set_visible(not DEFAULT_PERMISSIONS.seccomp)
+        self.chk_seccomp.add_suffix(self.seccomp_warning_badge)
         self.chk_net = self._permission_row(
             group, "chk_net", "network", "network_description",
             DEFAULT_PERMISSIONS.network, True,
@@ -379,6 +396,8 @@ class SafeBoxGUI:
             group, "chk_share", "shared_folder", "shared_folder_description",
             DEFAULT_PERMISSIONS.shared_folder, True,
         )
+        for row in (self.chk_seccomp, self.chk_net, self.chk_audio, self.chk_share):
+            row.connect("notify::active", self._on_permission_toggled)
         self.pages.add_titled(page, "permissions", translate(self.language, "permissions"))
 
     def _build_console(self):
@@ -699,10 +718,47 @@ class SafeBoxGUI:
         self._advance_watchdog_state(self._status_data)
         self._update_status_labels()
 
+    def _on_permission_toggled(self, *_args):
+        if self._updating_settings:
+            return
+        self._update_permission_availability()
+
+    def _update_active_profile_display(self):
+        if not hasattr(self, "profile_badge"):
+            return
+        mode = SANDBOX_MODES[self.sandbox_mode_combo.get_selected()]
+        seccomp = self.chk_seccomp.get_active()
+        network = self.chk_net.get_active()
+        audio = self.chk_audio.get_active()
+        shared_folder = self.chk_share.get_active()
+        profile = detect_active_security_profile(
+            sandbox_mode=mode,
+            seccomp=seccomp,
+            network=network,
+            audio=audio,
+            shared_folder=shared_folder,
+        )
+        profile_name = translate(self.language, f"active_profile_{profile}")
+        self.profile_badge.set_text(
+            translate(self.language, "active_profile_badge", profile=profile_name)
+        )
+        self.active_profile_name = profile
+        elevated_risk = (not seccomp) or network or audio or shared_folder
+        if elevated_risk:
+            self.profile_badge.remove_css_class("status-pill")
+            self.profile_badge.add_css_class("warning-pill")
+        else:
+            self.profile_badge.remove_css_class("warning-pill")
+            self.profile_badge.add_css_class("status-pill")
+
     def _update_permission_availability(self):
         host_mode = self.sandbox_mode_combo.get_selected() == 0
-        if host_mode and self.chk_share.get_active():
-            self.chk_share.set_active(False)
+        self._updating_settings = True
+        try:
+            if host_mode and self.chk_share.get_active():
+                self.chk_share.set_active(False)
+        finally:
+            self._updating_settings = False
         self.chk_share.set_sensitive(not host_mode)
         self.chk_share.set_subtitle(
             translate(
@@ -712,6 +768,24 @@ class SafeBoxGUI:
                 else "shared_folder_description",
             )
         )
+        self.sandbox_mode_combo.set_subtitle(
+            translate(
+                self.language,
+                "sandbox_mode_host_detail"
+                if host_mode
+                else "sandbox_mode_rootfs_detail",
+            )
+        )
+        seccomp_active = self.chk_seccomp.get_active()
+        if hasattr(self, "seccomp_warning_badge"):
+            self.seccomp_warning_badge.set_visible(not seccomp_active)
+        self.chk_seccomp.set_subtitle(
+            translate(
+                self.language,
+                "seccomp_description" if seccomp_active else "seccomp_disabled_warning",
+            )
+        )
+        self._update_active_profile_display()
 
     def _set_theme(self, selected):
         scheme = (
@@ -812,16 +886,25 @@ class SafeBoxGUI:
         status = self._status_data
         running = bool(status.get("running"))
         unresponsive = bool(getattr(self, "_watchdog_unresponsive", False)) and running
+        busy_importing = bool(getattr(self, "_busy_importing", False))
         reason_key = getattr(self, "_watchdog_reason_key", None) or "status_unresponsive"
-        self.status_badge.set_text(
-            translate(
-                self.language,
-                reason_key
-                if unresponsive
-                else ("status_running" if running else "status_ready"),
-            )
-        )
-        if unresponsive:
+        if self._busy_stopping:
+            badge_key = "stopping_sandbox"
+            badge_warn = True
+        elif busy_importing and not running:
+            badge_key = "status_importing"
+            badge_warn = False
+        elif self._busy_starting and not running:
+            badge_key = "starting"
+            badge_warn = False
+        elif unresponsive:
+            badge_key = reason_key
+            badge_warn = True
+        else:
+            badge_key = "status_running" if running else "status_ready"
+            badge_warn = False
+        self.status_badge.set_text(translate(self.language, badge_key))
+        if badge_warn:
             self.status_badge.remove_css_class("status-pill")
             self.status_badge.add_css_class("warning-pill")
         else:
@@ -850,7 +933,12 @@ class SafeBoxGUI:
                 else ("rootfs_ready" if rootfs_ready else "rootfs_missing"),
             )
         )
-        busy = self._busy_starting or self._busy_installing or self._busy_stopping
+        busy = (
+            self._busy_starting
+            or busy_importing
+            or self._busy_installing
+            or self._busy_stopping
+        )
         self.btn_stop.set_visible(running)
         self.btn_stop.set_sensitive(running and not self._busy_stopping)
         self.btn_stop.set_label(
@@ -891,11 +979,31 @@ class SafeBoxGUI:
         else:
             self.btn_start.set_sensitive(True)
             self.btn_start.set_label(translate(self.language, "start"))
+        self.btn_import_file.set_label(
+            translate(
+                self.language,
+                "import_file_importing" if busy_importing else "import_file",
+            )
+        )
         self.btn_import_file.set_sensitive(
             not busy
             and not running
             and ((host_mode and host_mode_ready) or (not host_mode and rootfs_ready))
         )
+
+    def _log_cgroup_diagnostic(self, cgroup_error):
+        if (
+            cgroup_error == self._last_cgroup_error
+            and self.language == self._last_cgroup_error_language
+        ):
+            return
+        self._last_cgroup_error = cgroup_error
+        self._last_cgroup_error_language = self.language
+        if cgroup_error and hasattr(self, "console_view"):
+            self.append_log(
+                translate(self.language, "cgroup_telemetry_error", reason=cgroup_error),
+                is_error=True,
+            )
 
     def _update_resource_monitor(self, status):
         unavailable = translate(self.language, "resource_unavailable")
@@ -903,31 +1011,45 @@ class SafeBoxGUI:
             self.cpu_usage_value.set_text(unavailable)
             self.memory_usage_value.set_text(unavailable)
             self._last_cpu_sample = None
+            self._last_cpu_display = None
+            self._last_cgroup_error = None
+            self._last_cgroup_error_language = None
             return
+
+        cgroup_error = status.get("cgroup_error")
+        cgroup_failed = bool(cgroup_error) or status.get("cgroup_ok") is False
+        cgroup_unavailable = translate(self.language, "resource_cgroup_unavailable")
+        self._log_cgroup_diagnostic(cgroup_error)
 
         memory_text = format_memory_usage(status.get("memory_usage_bytes"))
-        self.memory_usage_value.set_text(memory_text or unavailable)
+        self.memory_usage_value.set_text(
+            memory_text or (cgroup_unavailable if cgroup_failed else unavailable)
+        )
 
         current_usec = status.get("cpu_usage_usec")
-        now = time.monotonic()
         if type(current_usec) is not int:
-            self.cpu_usage_value.set_text(unavailable)
-            self._last_cpu_sample = None
-            return
-        if self._last_cpu_sample is None:
-            self.cpu_usage_value.set_text(translate(self.language, "resource_sampling"))
-        else:
-            previous_usec, previous_time = self._last_cpu_sample
-            percent = calculate_cpu_usage_percent(
-                current_usec,
-                previous_usec,
-                now - previous_time,
-                status.get("cpu_cores"),
-            )
             self.cpu_usage_value.set_text(
-                f"{percent:.1f}%" if percent is not None else unavailable
+                cgroup_unavailable if cgroup_failed else unavailable
             )
-        self._last_cpu_sample = (current_usec, now)
+            self._last_cpu_sample = None
+            self._last_cpu_display = None
+            return
+
+        percent, next_sample, hold_previous = next_cpu_sample_state(
+            current_usec,
+            time.monotonic(),
+            getattr(self, "_last_cpu_sample", None),
+            status.get("cpu_cores"),
+        )
+        self._last_cpu_sample = next_sample
+        if hold_previous and getattr(self, "_last_cpu_display", None):
+            self.cpu_usage_value.set_text(self._last_cpu_display)
+        elif percent is not None:
+            display = f"{percent:.1f}%"
+            self._last_cpu_display = display
+            self.cpu_usage_value.set_text(display)
+        else:
+            self.cpu_usage_value.set_text(translate(self.language, "resource_sampling"))
 
     def _stop_sandbox(self, *_args):
         if self._busy_stopping:
@@ -1229,39 +1351,57 @@ class SafeBoxGUI:
             self.append_log(f"Geliştirici Modu: {st}")
             if self.dev_mode:
                 self.append_log("Geliştirici komutları aktif. (test, test ultra ve sistem komutları: uname, vb.)")
-        elif cmd == "status":
-            status_data = {}
-            pid = self._find_running_sandbox_pid(retries=1, status_out=status_data)
-            if pid:
-                extra = ""
-                if status_data.get("running"):
-                    disp = status_data.get("display") or "?"
-                    ram = status_data.get("ram_gb") or "?"
-                    cpu = status_data.get("cpu_cores") or "?"
-                    seccomp_st = "Etkin" if status_data.get("seccomp") else "Kapalı"
-                    net_st = "Paylaşımlı" if status_data.get("net") else "İzole"
-                    extra = f"\nEkran: {disp} | RAM: {ram}GB | CPU: {cpu} | Ağ: {net_st} | Seccomp: {seccomp_st}"
-                self.append_log(f"SafeBox Durumu: Çalışıyor (PID: {pid})\nMasaüstü: Cinnamon 2D{extra}")
-            else:
-                self.append_log("SafeBox Durumu: Hazır (Çalışan oturum yok)\nMasaüstü: Cinnamon 2D")
-        elif cmd == "sysinfo":
-            status_data = self.query_core_status()
-            rootfs_state = "Hazır" if (status_data and status_data.get("rootfs_ok")) else "Bilinmiyor/Eksik"
-            self.append_log(f"SafeBox Sürüm: {self.version}\nÇekirdek: Rust (safebox-core)\nMasaüstü: Cinnamon 2D\nRootFS: {rootfs_state}")
-        elif cmd == "purge":
-            if self._find_running_sandbox_pid(retries=1):
-                self.append_log("[UYARI] SafeBox aktifken önbellek temizlenemez. Önce oturumu kapatın.")
-                return
-            try:
-                targets = glob.glob(os.path.expanduser("~/.local/share/safebox/mock_*"))
-                for target in targets:
-                    if os.path.isdir(target):
-                        shutil.rmtree(target)
+        elif cmd in ("status", "sysinfo", "purge"):
+            def run_console_builtin():
+                if cmd == "status":
+                    status_data = {}
+                    pid = self._find_running_sandbox_pid(retries=1, status_out=status_data)
+                    if pid:
+                        extra = ""
+                        if status_data.get("running"):
+                            disp = status_data.get("display") or "?"
+                            ram = status_data.get("ram_gb") or "?"
+                            cpu = status_data.get("cpu_cores") or "?"
+                            seccomp_st = "Etkin" if status_data.get("seccomp") else "Kapalı"
+                            net_st = "Paylaşımlı" if status_data.get("net") else "İzole"
+                            extra = f"\nEkran: {disp} | RAM: {ram}GB | CPU: {cpu} | Ağ: {net_st} | Seccomp: {seccomp_st}"
+                        msg = (
+                            f"SafeBox Durumu: Çalışıyor (PID: {pid})\nMasaüstü: Cinnamon 2D{extra}",
+                            False,
+                        )
                     else:
-                        os.remove(target)
-                self.append_log(f"Önbellek temizlendi. Öğeler: {len(targets)}")
-            except Exception as e:
-                self.append_log(f"[HATA] Purge başarısız: {e}")
+                        msg = ("SafeBox Durumu: Hazır (Çalışan oturum yok)\nMasaüstü: Cinnamon 2D", False)
+                elif cmd == "sysinfo":
+                    status_data = self.query_core_status()
+                    rootfs_state = (
+                        "Hazır"
+                        if (status_data and status_data.get("rootfs_ok"))
+                        else "Bilinmiyor/Eksik"
+                    )
+                    msg = (
+                        f"SafeBox Sürüm: {self.version}\nÇekirdek: Rust (safebox-core)\nMasaüstü: Cinnamon 2D\nRootFS: {rootfs_state}",
+                        False,
+                    )
+                else:
+                    if self._find_running_sandbox_pid(retries=1):
+                        msg = (
+                            "[UYARI] SafeBox aktifken önbellek temizlenemez. Önce oturumu kapatın.",
+                            False,
+                        )
+                    else:
+                        try:
+                            targets = glob.glob(os.path.expanduser("~/.local/share/safebox/mock_*"))
+                            for target in targets:
+                                if os.path.isdir(target):
+                                    shutil.rmtree(target)
+                                else:
+                                    os.remove(target)
+                            msg = (f"Önbellek temizlendi. Öğeler: {len(targets)}", False)
+                        except Exception as e:
+                            msg = (f"[HATA] Purge başarısız: {e}", True)
+                self.GLib.idle_add(self.append_log, msg[0], msg[1])
+
+            threading.Thread(target=run_console_builtin, daemon=True).start()
         elif cmd in ("test", "test ultra"):
             if not self.dev_mode:
                 self.append_log("Bu komutu kullanabilmek için Geliştirici Modu (developer) aktif olmalıdır.")
@@ -1289,393 +1429,52 @@ class SafeBoxGUI:
                 try:
                     cmd_parts = shlex.split(raw_cmd)
                 except ValueError as e:
-                    self.append_log(f"[HATA] Geçersiz komut sözdizimi: {e}")
+                    self.append_log(f"[HATA] Geçersiz komut sözdizimi: {e}", is_error=True)
                     return
 
                 base_cmd = cmd_parts[0] if cmd_parts else ""
                 if base_cmd not in ALLOWED_DEV_CMDS:
-                    self.append_log(f"[HATA] '{base_cmd}' komutuna izin yok!")
+                    self.append_log(f"[HATA] '{base_cmd}' komutuna izin yok!", is_error=True)
                     self.append_log(f"İzin verilen sistem komutları: {', '.join(sorted(ALLOWED_DEV_CMDS))}")
                     return
 
-                try:
-                    res = subprocess.run(cmd_parts, capture_output=True, text=True, timeout=5)
-                    if res.stdout:
-                        self.append_log(res.stdout.strip())
-                    if res.stderr:
-                        self.append_log(f"[STDERR] {res.stderr.strip()}")
-                    if res.returncode != 0:
-                        self.append_log(f"[UYARI] Çıkış kodu: {res.returncode}")
-                except Exception as e:
-                    self.append_log(f"[HATA] {e}")
+                def run_dev_cmd():
+                    try:
+                        res = subprocess.run(cmd_parts, capture_output=True, text=True, timeout=5)
+                        if res.stdout:
+                            self.GLib.idle_add(self.append_log, res.stdout.strip(), False)
+                        if res.stderr:
+                            self.GLib.idle_add(self.append_log, f"[STDERR] {res.stderr.strip()}", True)
+                        if res.returncode != 0:
+                            self.GLib.idle_add(self.append_log, f"[UYARI] Çıkış kodu: {res.returncode}", False)
+                    except Exception as e:
+                        self.GLib.idle_add(self.append_log, f"[HATA] {e}", True)
+
+                threading.Thread(target=run_dev_cmd, daemon=True).start()
             else:
                 self.append_log("Geçersiz komut. Komutları görmek için 'help' yazın.")
 
     def _run_diagnostics_thread(self, is_ultra, expected_ram_gb, expected_cpu_cores, net_shared, seccomp_enabled=True):
         def log(msg):
-            GLib.idle_add(self.append_log, msg)
+            self.GLib.idle_add(self.append_log, msg)
 
         def reenable_console():
             self.cmd_entry.set_sensitive(True)
             self.btn_run.set_sensitive(True)
 
-        tests_passed = 0
-        tests_total = 0
-        tests_unknown = 0
-        errors = []
-
-        try:
-            # Test 1: RootFS kontrolü
-            tests_total += 1
-            status_data = self.query_core_status()
-            rootfs_path = (
-                status_data.get("rootfs_path")
-                if isinstance(status_data, dict)
-                else None
-            ) or "/var/lib/safebox/rootfs"
-            rootfs_ok = (
-                status_data.get("rootfs_ok") is True
-                if isinstance(status_data, dict)
-                else (
-                    os.path.isfile(os.path.join(rootfs_path, ".safebox-rootfs-complete"))
-                    and os.path.isfile(os.path.join(rootfs_path, "usr/bin/cinnamon"))
-                    and os.path.isfile(os.path.join(rootfs_path, "usr/bin/nemo"))
-                )
-            )
-            if rootfs_ok:
-                log("✓ RootFS: Tam ve eksiksiz kurulu.")
-                tests_passed += 1
-            else:
-                msg = "✗ RootFS: Eksik veya hatalı kurulum (sudo safebox-setup gerekli)"
-                log(msg)
-                errors.append(msg)
-
-            # Test 2: SafeBox-Core Çalışıyor mu?
-            tests_total += 1
-            try:
-                current_user = getpass.getuser()
-                status_data = {}
-                sandbox_pid = self._find_running_sandbox_pid(retries=10, status_out=status_data)
-
-                if sandbox_pid:
-                    if status_data.get("running"):
-                        if isinstance(status_data.get("ram_gb"), int):
-                            expected_ram_gb = status_data["ram_gb"]
-                        if isinstance(status_data.get("cpu_cores"), int):
-                            expected_cpu_cores = status_data["cpu_cores"]
-                        if isinstance(status_data.get("net"), bool):
-                            net_shared = status_data["net"]
-                        if isinstance(status_data.get("seccomp"), bool):
-                            seccomp_enabled = status_data["seccomp"]
-                        log(
-                            f"✓ Arka Plan Süreci: Aktif (PID: {sandbox_pid}, "
-                            f"Ekran: {status_data.get('display') or '?'}, "
-                            f"RAM: {expected_ram_gb}GB, CPU: {expected_cpu_cores})"
-                        )
-                    else:
-                        log(f"✓ Arka Plan Süreci: Aktif (PID: {sandbox_pid})")
-                    tests_passed += 1
-
-                    # Test 3: Cgroup Limiti
-                    tests_total += 1
-                    try:
-                        with open(f"/proc/{sandbox_pid}/cgroup", "r", encoding="utf-8") as cgf:
-                            cgroup_path = cgf.read()
-
-                        if "safebox-app.scope" in cgroup_path:
-                            log("✓ Kaynak Sınırları: Süreç izole edilmiş Cgroup içinde.")
-                            tests_passed += 1
-
-                            if is_ultra:
-                                tests_total += 2
-                                try:
-                                    cgroup_lines = [line.strip() for line in cgroup_path.splitlines() if line.strip()]
-                                    v2_lines = [line for line in cgroup_lines if line.startswith("0::")]
-                                    if v2_lines:
-                                        real_cgroup = "/sys/fs/cgroup" + v2_lines[0][3:]
-                                    else:
-                                        real_cgroup = "/sys/fs/cgroup/unified" + cgroup_lines[0].split(":", 2)[-1]
-
-                                    with open(f"{real_cgroup}/memory.max", "r", encoding="utf-8") as mf:
-                                        actual_mem = mf.read().strip()
-
-                                    with open(f"{real_cgroup}/cpu.max", "r", encoding="utf-8") as cf:
-                                        actual_cpu = cf.read().strip().split()[0]
-
-                                    expected_ram = str(expected_ram_gb * 1024**3)
-                                    host_cores = _allowed_cpu_count()
-                                    capped_cores = min(expected_cpu_cores, host_cores)
-                                    expected_cpu = str(capped_cores * 100000)
-
-                                    if actual_mem == expected_ram or (actual_mem == "max" and expected_ram == "0"):
-                                        log(f"  ✓ Cgroup RAM: Seçilen değer uygulandı (memory.max={actual_mem})")
-                                        tests_passed += 1
-                                    else:
-                                        log(f"  ✗ Cgroup RAM: HATALI! Beklenen: {expected_ram}, Uygulanan: {actual_mem}")
-                                        errors.append("Cgroup RAM limiti hatalı.")
-
-                                    if actual_cpu == expected_cpu or (actual_cpu == "max" and expected_cpu == "0"):
-                                        log(f"  ✓ Cgroup CPU: Seçilen değer uygulandı (cpu.max={actual_cpu})")
-                                        tests_passed += 1
-                                    else:
-                                        log(f"  ✗ Cgroup CPU: HATALI! Beklenen: {expected_cpu}, Uygulanan: {actual_cpu}")
-                                        errors.append("Cgroup CPU limiti hatalı.")
-
-                                except Exception as e:
-                                    log(f"  ⚠ Cgroup Limitleri doğrulanamadı: {e}")
-                                    tests_unknown += 2
-                                    errors.append("Cgroup doğrulama hatası.")
-
-                                tests_total += 1
-                                try:
-                                    with open(f"/proc/{sandbox_pid}/status", "r", encoding="utf-8") as sf:
-                                        status_lines = sf.readlines()
-                                    cpus_allowed = [
-                                        line.split(":")[1].strip()
-                                        for line in status_lines
-                                        if line.startswith("Cpus_allowed_list")
-                                    ]
-                                    if cpus_allowed:
-                                        host_cores = _allowed_cpu_count()
-                                        capped_cores = min(expected_cpu_cores, host_cores)
-                                        actual_cpu_count = _cpu_list_count(cpus_allowed[0])
-                                        if actual_cpu_count == capped_cores:
-                                            log(f"  ✓ CPU Affinity: {actual_cpu_count} çekirdek sınırı doğrulandı ({cpus_allowed[0]})")
-                                            tests_passed += 1
-                                        else:
-                                            log(f"  ✗ CPU Affinity: Beklenen {capped_cores} çekirdek, bulunan {actual_cpu_count} ({cpus_allowed[0]})")
-                                            errors.append(f"CPU Affinity yanlış: Beklenen {capped_cores} çekirdek, bulunan {actual_cpu_count}")
-                                    else:
-                                        log("  ⚠ CPU Affinity: Cpus_allowed_list bulunamadı.")
-                                        tests_unknown += 1
-                                except Exception as e:
-                                    log(f"  ⚠ CPU Affinity okunamadı: {e}")
-                                    tests_unknown += 1
-                        else:
-                            msg = f"✗ Kaynak Sınırları: Süreç varsayılan Cgroup'ta! ({cgroup_path.strip()})"
-                            log(msg)
-                            errors.append(msg)
-                    except Exception as e:
-                        msg = f"⚠ Kaynak Sınırları: Cgroup doğrulanamadı ({e})"
-                        log(msg)
-                        errors.append(msg)
-                        tests_unknown += 1
-
-                    # Namespace ve Filesystem Testleri (Sadece Ultra)
-                    if is_ultra:
-                        # 1. Namespaces
-                        for ns, name in [("mnt", "Mount"), ("pid", "PID"), ("uts", "UTS"), ("ipc", "IPC"), ("user", "USER"), ("net", "Network")]:
-                            tests_total += 1
-                            try:
-                                h = os.readlink(f"/proc/self/ns/{ns}")
-                                g_proc = subprocess.run(["readlink", f"/proc/{sandbox_pid}/ns/{ns}"], capture_output=True, text=True, timeout=2)
-                                g = g_proc.stdout.strip() if g_proc.returncode == 0 else ""
-
-                                if not g:
-                                    log(f"  ⚠ {name} Namespace: Okunamadı!")
-                                    tests_unknown += 1
-                                    errors.append(f"{name} Namespace okunamadı.")
-                                    continue
-
-                                if ns == "net" and net_shared:
-                                    log(f"  ✓ {name} Namespace: PASS - Ağ bilerek paylaşıldı (NET=1).")
-                                    tests_passed += 1
-                                elif h != g:
-                                    log(f"  ✓ {name} Namespace: İzole (Guest: {g.split(':')[-1][:-1]})")
-                                    tests_passed += 1
-                                else:
-                                    suffix = " (KAPALI OLMASINA RAĞMEN)" if ns == "net" else ""
-                                    log(f"  ✗ {name} Namespace: HOST İLE PAYLAŞILMIŞ!{suffix}")
-                                    errors.append(f"{name} Namespace izole edilmemiş!")
-                            except Exception as e:
-                                log(f"  ⚠ {name} Namespace: Kontrol Hatası! ({e})")
-                                tests_unknown += 1
-                                errors.append(f"{name} Namespace hata: {e}")
-
-                        # 2. Filesystem Mountinfo (RootFS ve sızıntı kontrolü)
-                        tests_total += 1
-                        try:
-                            with open(f"/proc/{sandbox_pid}/mountinfo", "r", encoding="utf-8") as mf:
-                                mountinfo = mf.read()
-
-                            leaks = [f"/home/{current_user}", "/root", "/mnt", "/media"]
-                            leak_found = False
-                            for line in mountinfo.splitlines():
-                                parts = line.split()
-                                if len(parts) >= 5:
-                                    root_path = parts[3]
-                                    mount_point = parts[4]
-                                    for leak in leaks:
-                                        if root_path in (leak, f"{leak}/") or mount_point in (leak, f"{leak}/"):
-                                            leak_found = True
-                                            log(f"  ✗ Mountinfo: Host {leak} dizini SIZMIŞ! ({root_path} -> {mount_point})")
-                                            errors.append(f"Host {leak} sızıntısı!")
-
-                            if not leak_found:
-                                log("  ✓ Mountinfo: Host özel dizinleri (/home, /root, vb.) izole.")
-                                tests_passed += 1
-                        except Exception as e:
-                            log(f"  ⚠ Mountinfo İzolasyon: Kontrol edilemedi ({e})")
-                            tests_unknown += 1
-                            errors.append(f"Mountinfo testi hata: {e}")
-
-                        tests_total += 1
-                        try:
-                            with open(f"/proc/{sandbox_pid}/mountinfo", "r", encoding="utf-8") as mf:
-                                mounts = mf.readlines()
-
-                            root_mounts = [m.split() for m in mounts if len(m.split()) >= 5 and m.split()[4] == "/"]
-                            if root_mounts and rootfs_path in root_mounts[0][3]:
-                                log("  ✓ RootFS Mount: Root (/) mount tablosu doğrulandı.")
-                                tests_passed += 1
-                            else:
-                                log("  ✗ RootFS Mount: Hatalı izolasyon veya sızıntı var!")
-                                errors.append("Root mount izolasyonu başarısız.")
-                        except Exception as e:
-                            log(f"  ⚠ RootFS Mount: Kontrol edilemedi ({e})")
-                            tests_unknown += 1
-                            errors.append(f"Root mount testi hata: {e}")
-
-                        # 3. Gerçek Dosya Erişimi (Host /home ve Cihaz sızıntı testi)
-                        tests_total += 1
-                        try:
-                            home_access = subprocess.run(
-                                ["nsenter", "-m", "-U", "-t", str(sandbox_pid), "ls", f"/home/{current_user}"],
-                                capture_output=True,
-                                text=True,
-                                timeout=3,
-                            )
-                            if "nsenter:" in home_access.stderr:
-                                log(f"  ⚠ Filesystem /home: nsenter çalıştırılamadı ({home_access.stderr.strip()})")
-                                tests_unknown += 1
-                            elif home_access.returncode != 0:
-                                log(f"  ✓ Filesystem: Guest içinden /home/{current_user} erişilemez durumda.")
-                                tests_passed += 1
-                            else:
-                                log(f"  ✗ Filesystem: Guest içinden /home/{current_user} okunabiliyor!")
-                                errors.append("Gerçek /home erişim sızıntısı!")
-                        except Exception as e:
-                            log(f"  ⚠ Filesystem /home: Gerçek erişim testi yapılamadı ({e})")
-                            tests_unknown += 1
-
-                        tests_total += 1
-                        try:
-                            dev_proc = subprocess.run(
-                                ["nsenter", "-m", "-U", "-t", str(sandbox_pid), "ls", "/dev"],
-                                capture_output=True,
-                                text=True,
-                                timeout=3,
-                            )
-                            if dev_proc.returncode != 0:
-                                log(f"  ⚠ Filesystem /dev: okunamadı ({dev_proc.stderr.strip()})")
-                                tests_unknown += 1
-                            else:
-                                dev_access = dev_proc.stdout
-                                host_devs = []
-                                for bd in glob.glob("/sys/block/*"):
-                                    bd_name = os.path.basename(bd)
-                                    if not bd_name.startswith("loop") and not bd_name.startswith("ram"):
-                                        host_devs.append(bd_name)
-                                if os.path.exists("/dev/dri"):
-                                    host_devs.append("dri")
-
-                                dev_leak = any(hd in dev_access.split() for hd in host_devs)
-                                if dev_leak:
-                                    log("  ✗ Filesystem: /dev altında host donanımları (disk/gpu) okunabiliyor!")
-                                    errors.append("/dev gerçek erişim izolasyonu başarısız!")
-                                else:
-                                    log("  ✓ Filesystem: /dev izole; host disk/gpu cihazları görünmüyor.")
-                                    tests_passed += 1
-                        except Exception as e:
-                            log(f"  ⚠ Filesystem /dev: Gerçek erişim testi yapılamadı ({e})")
-                            tests_unknown += 1
-
-                        # 4. Hostname
-                        tests_total += 1
-                        try:
-                            host_proc = subprocess.run(
-                                ["nsenter", "-m", "-u", "-U", "-t", str(sandbox_pid), "cat", "/proc/sys/kernel/hostname"],
-                                capture_output=True,
-                                text=True,
-                                timeout=3,
-                            )
-                            if host_proc.returncode != 0:
-                                log(f"  ⚠ UTS: Hostname okunamadı ({host_proc.stderr.strip()})")
-                                tests_unknown += 1
-                            else:
-                                hostname_check = host_proc.stdout.strip()
-                                if hostname_check == "safebox-sandbox":
-                                    log("  ✓ UTS: Hostname 'safebox-sandbox' olarak doğrulandı.")
-                                    tests_passed += 1
-                                else:
-                                    log(f"  ✗ UTS: Hostname sızıntısı! Beklenen: safebox-sandbox, Bulunan: '{hostname_check}'")
-                                    errors.append(f"Hostname sızıntısı: {hostname_check}")
-                        except Exception as e:
-                            log(f"  ⚠ UTS: Hostname kontrol edilemedi ({e})")
-                            tests_unknown += 1
-
-                        # 5. Seccomp BPF & NoNewPrivs
-                        tests_total += 2
-                        try:
-                            with open(f"/proc/{sandbox_pid}/status", "r", encoding="utf-8") as sf:
-                                status_map = {}
-                                for line in sf:
-                                    if ":" in line:
-                                        k, v = line.split(":", 1)
-                                        status_map[k.strip()] = v.strip()
-
-                            no_new_privs = status_map.get("NoNewPrivs")
-                            if no_new_privs == "1":
-                                log("  ✓ Güvenlik Bayrağı: NoNewPrivs=1 etkin.")
-                                tests_passed += 1
-                            else:
-                                log(f"  ✗ Güvenlik Bayrağı: NoNewPrivs beklenmedik değer ({no_new_privs})")
-                                errors.append(f"NoNewPrivs={no_new_privs}")
-
-                            seccomp_mode = status_map.get("Seccomp")
-                            if not seccomp_enabled:
-                                log(f"  ✓ Seccomp BPF: PASS - Kullanıcı tercihiyle devre dışı (Seccomp={seccomp_mode}).")
-                                tests_passed += 1
-                            elif seccomp_mode == "2":
-                                log("  ✓ Seccomp BPF: Filtre etkin (Seccomp=2 / FILTER).")
-                                tests_passed += 1
-                            else:
-                                log(f"  ✗ Seccomp BPF: Filtre etkin değil! (Seccomp={seccomp_mode})")
-                                errors.append(f"Seccomp etkin değil (Seccomp={seccomp_mode})")
-                        except Exception as e:
-                            log(f"  ⚠ Seccomp / NoNewPrivs doğrulanamadı ({e})")
-                            tests_unknown += 2
-                else:
-                    log("✗ Sandbox Runtime: FAIL (Çalışan bir oturum yok)")
-                    errors.append("Sandbox başlatılamadı.")
-                    if is_ultra:
-                        log("  ⚠ Cgroup: UNKNOWN")
-                        log("  ⚠ Namespace: UNKNOWN")
-                        log("  ⚠ Filesystem: UNKNOWN")
-                        log("  ⚠ Hostname: UNKNOWN")
-                        log("  ⚠ Seccomp / NoNewPrivs: UNKNOWN")
-                        tests_total += 17
-                        tests_unknown += 17
-            except Exception as e:
-                msg = f"✗ Arka Plan Kontrolü hatası: {e}"
-                log(msg)
-                errors.append(msg)
-                tests_unknown += 1
-
-            # Sonuç
-            if tests_total > 0:
-                tests_failed = tests_total - tests_passed - tests_unknown
-                log(f"\n[SONUÇ] PASS: {tests_passed} | FAIL: {tests_failed} | UNKNOWN: {tests_unknown} (Toplam: {tests_total} Test)")
-                if is_ultra and errors:
-                    log("--- Ultra Detaylı Hata Listesi ---")
-                    for err in errors:
-                        log(err)
-                    log("----------------------------------")
-            else:
-                log("\n[SONUÇ] Test yapılamadı.")
-
-        finally:
-            GLib.idle_add(reenable_console)
+        run_diagnostics(
+            is_ultra=is_ultra,
+            expected_ram_gb=expected_ram_gb,
+            expected_cpu_cores=expected_cpu_cores,
+            net_shared=net_shared,
+            seccomp_enabled=seccomp_enabled,
+            query_status_fn=self.query_core_status,
+            find_pid_fn=self._find_running_sandbox_pid,
+            log_fn=log,
+            on_complete_fn=lambda: self.GLib.idle_add(reenable_console),
+            cpu_count_fn=_allowed_cpu_count,
+            parse_cpu_list_fn=_cpu_list_count,
+        )
 
     def on_start_sandbox(self, widget, import_file=None):
         if self._busy_starting or self._busy_installing or self._busy_stopping:
@@ -1697,7 +1496,8 @@ class SafeBoxGUI:
         self.btn_start.set_sensitive(False)
         self.btn_import_file.set_sensitive(False)
         self._busy_starting = True
-        self.btn_start.set_label(translate(self.language, "starting"))
+        self._busy_importing = bool(import_file)
+        self._update_status_labels()
         self.append_log(f"[BAŞLATILIYOR] RAM={ram}GB, CPU={cpu}, Ekran={res}, Seccomp={seccomp}...")
         sandbox_mode = SANDBOX_MODES[self.sandbox_mode_combo.get_selected()]
         desktop_environment = DESKTOP_ENVIRONMENTS[
@@ -1772,6 +1572,7 @@ class SafeBoxGUI:
     def on_sandbox_finished(self, returncode):
         if returncode == 0:
             self._busy_starting = False
+            self._busy_importing = False
             self.btn_start.set_sensitive(True)
             self.btn_start.set_label(translate(self.language, "start"))
             self.append_log("[KAPANDI] Sanal alan sonlandırıldı.")
@@ -1780,6 +1581,7 @@ class SafeBoxGUI:
 
         if returncode == 106:
             self._busy_starting = False
+            self._busy_importing = False
             self.btn_start.set_sensitive(True)
             self.btn_start.set_label(translate(self.language, "start"))
             self.append_log("[UYARI] SafeBox zaten çalışıyor. Aynı anda birden fazla oturum açılamaz.")
@@ -1787,6 +1589,8 @@ class SafeBoxGUI:
             return
 
         if returncode == 105:
+            self._busy_importing = False
+            self._update_status_labels()
             self.append_log("[HATA] RootFS eksik. Kurulum gerekiyor.")
             dialog = self.Adw.MessageDialog.new(
                 self.window,
@@ -1804,6 +1608,7 @@ class SafeBoxGUI:
 
         self.btn_start.set_sensitive(True)
         self._busy_starting = False
+        self._busy_importing = False
         self.btn_start.set_label(translate(self.language, "start"))
         self.refresh_status()
         self.append_log(f"[HATA] Beklenmeyen kapanış (Hata kodu: {returncode})")
@@ -1835,9 +1640,11 @@ class SafeBoxGUI:
     def _on_rootfs_dialog_response(self, dialog, response):
         if response != "setup":
             self._busy_starting = False
+            self._busy_importing = False
             self.refresh_status()
             return
         self._busy_starting = False
+        self._busy_importing = False
         self._start_rootfs_install()
 
     def _start_rootfs_install(self, *_args):

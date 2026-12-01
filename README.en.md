@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
 
-🇹🇷 **[Türkçe Dokümantasyon (README.md)](README.md)** | 🏗️ **[Architecture & Developer Guide (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)**
+🇹🇷 **[Türkçe Dokümantasyon (README.md)](README.md)** | 🏗️ **[Architecture & Developer Guide (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)** | 🛡️ **[Security Policy (SECURITY.md)](SECURITY.md)**
 
 SafeBox is a **Rust-powered**, **Bubblewrap**-based Linux **container (namespace)** desktop workspace designed to inspect untrusted files, browse in an ephemeral environment, and keep the host filesystem protected.
 
@@ -19,18 +19,18 @@ SafeBox is a **Rust-powered**, **Bubblewrap**-based Linux **container (namespace
 
 ## ✨ Key Features & Polyglot Architecture
 
-- **Rust Core Engine (`crates/safebox-core`):** Compiled native binary with zero external crate dependencies (`cargo build --offline --locked`), handling CLI validation, `flock`, signal/cleanup RAII guards, `Xephyr`, classic BPF seccomp generation (`x86_64` / `aarch64`), `--exec-bwrap` FD bridging, and the `status --json` telemetry contract.
-- **Rust RootFS Installer (`crates/safebox-setup`):** Root-only `debootstrap` / `chroot` Cinnamon RootFS builder with RAII `Drop` mount cleanup and automatic `.old` backup rollback on failure.
+- **Rust Core Engine (`crates/safebox-core`):** Compiled native binary with zero external crate dependencies (`cargo build --offline --locked`), modularized across `config`, `mounts`, `seccomp`, `import_file`, `lifecycle`, and `telemetry` to manage CLI validation, `flock`, signal/cleanup RAII guards, `Xephyr`, classic BPF seccomp generation (`x86_64` / `aarch64`), `--exec-bwrap` FD bridging, and `status --json`.
+- **Rust RootFS Installer (`crates/safebox-setup`):** Root-only `debootstrap` / `chroot` Cinnamon RootFS builder with critical path/unmarked-directory safety checks, RAII `Drop` mount cleanup, and `.old` backup rollback on failure.
 - **Sandbox modes and desktops:** Instant Host Read-Only mode starts without a RootFS download; Isolated RootFS remains available as an advanced mode. Desktop selection supports Auto (Openbox, IceWM, XFCE, Cinnamon) and explicit sessions.
 - **Namespace Isolation:** Separates User, PID, UTS, IPC, Cgroup (`--unshare-cgroup-try`), and optional Network namespaces via Bubblewrap (`bwrap`).
 - **Seccomp BPF Filtering:** Denies high-risk syscalls (`unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl`, `ptrace`, etc.) with `-EPERM`; filters namespace flags on `clone`, and returns `ENOSYS` for `clone3` so libc can fall back to the filtered `clone` syscall.
-- **Fail-Closed Resource Limits:** Enforces Cgroup v2 `MemoryMax`, `CPUQuota`, and CPU affinity (`taskset`) through `systemd-run --user --scope`.
-- **Emergency Kill Switch:** Immediately stops a running sandbox session.
-- **Unresponsive Sandbox Watchdog:** Detects unresponsive sessions and helps recover from hangs.
-- **One-Click Security Profiles:** Quickly select Strict, Balanced, or Dev security settings.
-- **Live Resource Monitor:** View sandbox CPU and memory usage in the interface.
-- **File Import (`--import-file`):** Import a file into a SafeBox session for inspection.
-- **Python/GTK4 + Libadwaita Desktop & Bash Guest Init:** Modern bilingual desktop UI for resource limits, sandbox permissions, and live status, paired with a minimal, `shellcheck`-clean Bash guest entrypoint (`guest-init`).
+- **Fail-Closed Resource Limits:** Enforces Cgroup v2 `MemoryMax`, `CPUQuota`, and dynamic CPU affinity (`taskset`) through `systemd-run --user --scope`.
+- **Emergency Kill Switch:** `safebox-core stop` acquires an exclusive lock, validates PID identity (`/proc/<pid>/stat` starttime/exe/scope), and terminates the sandbox cleanly (`SIGTERM` -> `SIGKILL`).
+- **Unresponsive Sandbox Watchdog:** Tracks engine and Xephyr desktop heartbeats separately with 2-strike GUI hysteresis and offers recovery without silent auto-kills.
+- **One-Click Security Profiles:** Quickly apply session-only **Strict**, **Balanced**, or **Dev** settings (with live profile badge and explicit Seccomp-off warning).
+- **Live Resource Monitor:** Displays cgroup v2 CPU% and memory usage in the interface with explicit `cgroup_error` diagnostics if cgroup v2 telemetry is unavailable.
+- **File Import (`--import-file`):** Stages a single regular file (up to `256 MiB`) privately (`0600`) and mounts it read-only inside SafeBox (`/home/safebox/SafeBox-Import/<filename>`).
+- **Python/GTK4 + Libadwaita Desktop & Bash Guest Init:** Modular bilingual UI (`safebox_gui.py`, `safebox_gui_state.py`, `safebox_diagnostics.py`) with Dark/Light/System themes and non-blocking telemetry polling, paired with a `shellcheck`-clean Bash guest entrypoint (`guest-init`).
 
 ---
 
@@ -83,12 +83,16 @@ Run Rust, ShellCheck, and Python verification suites locally:
 
 ```bash
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+SAFEBOX_REQUIRE_SECCOMP_BWRAP=1 cargo test --workspace
 cargo build --release --offline --locked --workspace
-shellcheck --severity=style usr/bin/safebox usr/share/safebox/guest-init usr/share/safebox/safebox-guest-blocker
-python3 -m unittest discover -s tests -v
+shellcheck --severity=style usr/bin/safebox usr/share/safebox/guest-init usr/share/safebox/safebox-guest-blocker packaging/arch/update-checksum.sh
+python3 tests/check_version_consistency.py
+env -u DISPLAY -u WAYLAND_DISPLAY python3 -m unittest discover -s tests -v
+NO_AT_BRIDGE=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- python3 tests/gui_smoke.py
 ```
+
+For full security guarantees, threat model details, and vulnerability reporting, see [`SECURITY.md`](SECURITY.md).
 
 ---
 

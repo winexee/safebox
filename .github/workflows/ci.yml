@@ -68,6 +68,7 @@ jobs:
           python3 -m py_compile \
             usr/share/safebox/safebox_gui.py \
             usr/share/safebox/safebox_gui_state.py \
+            usr/share/safebox/safebox_diagnostics.py \
             tests/test_safebox.py \
             tests/check_version_consistency.py \
             tests/gui_smoke.py
