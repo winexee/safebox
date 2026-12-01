@@ -205,7 +205,7 @@ pub fn build_bpf_for_arch(arch: TargetArch) -> Result<Vec<u8>, String> {
     ];
 
     let mut checks: Vec<(u16, u32)> = Vec::with_capacity(denied.len() + 1);
-    let special_policy_len = 6;
+    let special_policy_len = 7;
     if arch == TargetArch::X86_64 {
         // Allow the syscall-skip sentinel and block the x32 ABI.
         let skip_to_allow = u8::try_from(special_policy_len + denied.len() + 1)
@@ -220,13 +220,16 @@ pub fn build_bpf_for_arch(arch: TargetArch) -> Result<Vec<u8>, String> {
     }
 
     // Inspect clone's flags so ordinary fork/thread creation remains available.
+    // Return ALLOW immediately for non-namespace clone so A = args[0] never
+    // leaks into subsequent syscall-number checks (clone3, x32, denied table).
     // clone3's flags are behind a userspace pointer, so ENOSYS deliberately
     // asks libc to use the inspectable clone fallback.
     insns.extend_from_slice(&[
-        SockFilter::new(BPF_JMP_JEQ_K, 0, 3, arch.clone_syscall()),
+        SockFilter::new(BPF_JMP_JEQ_K, 0, 4, arch.clone_syscall()),
         SockFilter::new(BPF_LD_W_ABS, 0, 0, SECCOMP_DATA_ARGS_OFFSET),
         SockFilter::new(BPF_JMP_JSET_K, 0, 1, CLONE_NAMESPACE_FLAGS),
         SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ERRNO_EPERM),
+        SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ALLOW),
         SockFilter::new(BPF_JMP_JEQ_K, 0, 1, 435), // clone3 on x86_64 and aarch64
         SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ERRNO_ENOSYS),
     ]);
@@ -285,6 +288,44 @@ mod tests {
             .collect()
     }
 
+    fn eval_bpf(insns: &[SockFilter], arch_val: u32, nr: u32, arg0: u32) -> u32 {
+        let mut pc = 0usize;
+        let mut acc = 0u32;
+        for _step in 0..512 {
+            let insn = insns[pc];
+            match insn.code {
+                BPF_LD_W_ABS => {
+                    acc = match insn.k {
+                        0 => nr,
+                        4 => arch_val,
+                        SECCOMP_DATA_ARGS_OFFSET => arg0,
+                        other => panic!("unexpected seccomp_data offset {other}"),
+                    };
+                    pc += 1;
+                }
+                BPF_JMP_JEQ_K => {
+                    let jump = if acc == insn.k { insn.jt } else { insn.jf };
+                    pc += 1 + usize::from(jump);
+                }
+                BPF_JMP_JGE_K => {
+                    let jump = if acc >= insn.k { insn.jt } else { insn.jf };
+                    pc += 1 + usize::from(jump);
+                }
+                BPF_JMP_JSET_K => {
+                    let jump = if (acc & insn.k) != 0 {
+                        insn.jt
+                    } else {
+                        insn.jf
+                    };
+                    pc += 1 + usize::from(jump);
+                }
+                BPF_RET_K => return insn.k,
+                other => panic!("unexpected BPF opcode {other:#x}"),
+            }
+        }
+        panic!("BPF program exceeded step budget");
+    }
+
     #[test]
     fn builds_valid_bpf_for_both_arches() {
         for arch in [TargetArch::X86_64, TargetArch::Aarch64] {
@@ -305,6 +346,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bpf_simulator_enforces_arch_clone_and_denylist_invariants() {
+        const AUDIT_ARCH_I386: u32 = 0x4000_0003;
+        const CLONE_IO_FLAG: u32 = 0x8000_0000;
+        const CLONE_VM_THREAD_FLAGS: u32 = 0x003D_0F00;
+
+        for (target, opposite_arch) in [
+            (TargetArch::X86_64, AUDIT_ARCH_AARCH64),
+            (TargetArch::Aarch64, AUDIT_ARCH_X86_64),
+        ] {
+            let insns = decode_insns(&build_bpf_for_arch(target).unwrap());
+            let audit = target.audit_arch();
+            let clone_nr = target.clone_syscall();
+
+            // Fail-closed on mismatched architecture or 32-bit compat ABI
+            assert_eq!(eval_bpf(&insns, opposite_arch, 0, 0), SCMP_ACT_KILL);
+            assert_eq!(eval_bpf(&insns, AUDIT_ARCH_I386, 1, 0), SCMP_ACT_KILL);
+
+            // clone with ordinary fork/thread flags or CLONE_IO (0x8000_0000) or flag values equal to denied nrs stays allowed
+            assert_eq!(eval_bpf(&insns, audit, clone_nr, 17), SCMP_ACT_ALLOW);
+            assert_eq!(
+                eval_bpf(&insns, audit, clone_nr, CLONE_VM_THREAD_FLAGS),
+                SCMP_ACT_ALLOW
+            );
+            assert_eq!(
+                eval_bpf(&insns, audit, clone_nr, CLONE_IO_FLAG),
+                SCMP_ACT_ALLOW
+            );
+            assert_eq!(eval_bpf(&insns, audit, clone_nr, 272), SCMP_ACT_ALLOW);
+
+            // clone with any namespace flag fails with EPERM
+            for shift in [7u32, 17, 25, 26, 27, 28, 29, 30] {
+                assert_eq!(
+                    eval_bpf(&insns, audit, clone_nr, 1u32 << shift),
+                    SCMP_ACT_ERRNO_EPERM
+                );
+            }
+
+            // clone3 returns ENOSYS so libc falls back to inspectable clone()
+            assert_eq!(eval_bpf(&insns, audit, 435, 0), SCMP_ACT_ERRNO_ENOSYS);
+
+            // Every denied syscall fails with EPERM; regular syscalls succeed
+            for &denied_nr in target.denied_syscalls() {
+                assert_eq!(eval_bpf(&insns, audit, denied_nr, 0), SCMP_ACT_ERRNO_EPERM);
+            }
+            for normal_nr in [0u32, 1, 3, 9, 39, 60] {
+                if !target.denied_syscalls().contains(&normal_nr) {
+                    assert_eq!(eval_bpf(&insns, audit, normal_nr, 0), SCMP_ACT_ALLOW);
+                }
+            }
+        }
+
+        let x86_insns = decode_insns(&build_bpf_for_arch(TargetArch::X86_64).unwrap());
+        assert_eq!(
+            eval_bpf(&x86_insns, AUDIT_ARCH_X86_64, SYSCALL_SKIP_NR, 0),
+            SCMP_ACT_ALLOW
+        );
+        assert_eq!(
+            eval_bpf(&x86_insns, AUDIT_ARCH_X86_64, X32_SYSCALL_BIT | 1, 0),
+            SCMP_ACT_ERRNO_EPERM
+        );
     }
 
     #[test]
@@ -390,6 +494,9 @@ mod tests {
             "ctypes.set_errno(0)\n",
             "r = libc.syscall(435, 0, 0)\n",
             "assert r == -1 and ctypes.get_errno() == errno.ENOSYS, ('clone3 fallback', r, ctypes.get_errno())\n",
+            "ctypes.set_errno(0)\n",
+            "r = libc.syscall(clone_nr, 0x80010100, 0, 0, 0, 0, 0)\n",
+            "assert r == -1 and ctypes.get_errno() == errno.EINVAL, ('CLONE_IO non-ns clone reached kernel', r, ctypes.get_errno())\n",
             "nrs = {'x86_64': [272, 321, 323, 246, 250, 425, 101], 'aarch64': [97, 280, 282, 104, 219, 425, 117]}[platform.machine().lower()]\n",
             "for nr in nrs:\n",
             "    ctypes.set_errno(0)\n",

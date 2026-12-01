@@ -16,6 +16,9 @@ SANDBOX_MODES = ("host", "rootfs")
 DESKTOP_ENVIRONMENTS = ("auto", "openbox", "icewm", "xfce", "cinnamon")
 SECURITY_PROFILES = ("strict", "balanced", "dev")
 WATCHDOG_STALE_SECONDS = 15
+WATCHDOG_DESKTOP_STALE_SECONDS = 20
+WATCHDOG_STRIKE_THRESHOLD = 2
+MAX_IMPORT_FILE_BYTES = 256 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -43,6 +46,9 @@ TRANSLATIONS = {
         "status_ready": "Ready",
         "status_running": "Running",
         "status_unresponsive": "Sandbox unresponsive",
+        "status_xephyr_dead": "Display offline (Xephyr ended)",
+        "status_desktop_unresponsive": "Desktop session unresponsive",
+        "status_degraded": "Sandbox partially stopped",
         "rootfs_ready": "RootFS ready",
         "rootfs_missing": "RootFS not ready",
         "hero_description": "A disposable desktop isolated from your personal files.",
@@ -52,7 +58,12 @@ TRANSLATIONS = {
         "import_file_title": "Choose a file to import",
         "import_file_accept": "Import",
         "import_file_local_error": "Select a file stored on this device.",
+        "import_file_invalid_error": "Only existing regular files can be imported into SafeBox.",
+        "import_file_too_large": "{name} exceeds the 256 MiB import size limit.",
+        "import_file_running_error": "Stop the active sandbox session before importing another file.",
         "import_file_starting": "Copying {name} into a private, read-only sandbox mount and starting a session.",
+        "watchdog_state_unresponsive": "Watchdog alert: {detail}. Use Recover / Force Stop if needed.",
+        "watchdog_state_recovered": "Watchdog: sandbox session is healthy again.",
         "stop_sandbox": "Stop Sandbox",
         "stopping_sandbox": "Stopping sandbox…",
         "sandbox_stopped": "Sandbox stopped.",
@@ -179,6 +190,9 @@ TRANSLATIONS = {
         "status_ready": "Hazır",
         "status_running": "Çalışıyor",
         "status_unresponsive": "Sanal alan yanıt vermiyor",
+        "status_xephyr_dead": "Ekran kapandı (Xephyr sonlandı)",
+        "status_desktop_unresponsive": "Masaüstü oturumu yanıt vermiyor",
+        "status_degraded": "Sanal alan kısmen durdu",
         "rootfs_ready": "RootFS hazır",
         "rootfs_missing": "RootFS hazır değil",
         "hero_description": "Kişisel dosyalarınızdan yalıtılmış, geçici bir masaüstü.",
@@ -188,7 +202,12 @@ TRANSLATIONS = {
         "import_file_title": "Aktarılacak dosyayı seçin",
         "import_file_accept": "Aktar",
         "import_file_local_error": "Bu cihazda kayıtlı bir dosya seçin.",
+        "import_file_invalid_error": "SafeBox içine yalnızca mevcut normal dosyalar aktarılabilir.",
+        "import_file_too_large": "{name} dosyası 256 MiB içe aktarma sınırını aşıyor.",
+        "import_file_running_error": "Başka bir dosya aktarmadan önce etkin sanal alan oturumunu durdurun.",
         "import_file_starting": "{name} özel, salt okunur sanal alan bağlamasına kopyalanıyor ve oturum başlatılıyor.",
+        "watchdog_state_unresponsive": "Watchdog uyarısı: {detail}. Gerekirse Kurtar / Zorla Durdur kullanın.",
+        "watchdog_state_recovered": "Watchdog: sanal alan oturumu yeniden sağlıklı.",
         "stop_sandbox": "Sanal Alanı Durdur",
         "stopping_sandbox": "Sanal alan durduruluyor…",
         "sandbox_stopped": "Sanal alan durduruldu.",
@@ -402,12 +421,98 @@ def security_profile_settings(profile):
     return profiles[profile].copy()
 
 
-def watchdog_is_stale(status, enabled=True):
-    """Return whether a running engine has a missing or stale heartbeat."""
-    if not enabled or not status.get("running"):
-        return False
+def _watchdog_thresholds(status):
+    engine_limit = status.get("watchdog_engine_stale_secs")
+    desktop_limit = status.get("watchdog_desktop_stale_secs")
+    if type(engine_limit) is not int or engine_limit < 1:
+        engine_limit = WATCHDOG_STALE_SECONDS
+    if type(desktop_limit) is not int or desktop_limit < 1:
+        desktop_limit = WATCHDOG_DESKTOP_STALE_SECONDS
+    return engine_limit, desktop_limit
+
+
+def assess_watchdog_health(status, enabled=True, previous_strikes=0):
+    """Evaluate engine, Xephyr, and desktop health with hysteresis against spikes."""
+    if not isinstance(status, dict) or not enabled or not status.get("running"):
+        return "idle", 0, False, None
+
+    engine_limit, desktop_limit = _watchdog_thresholds(status)
     age = status.get("watchdog_age_secs")
-    return type(age) is not int or age >= WATCHDOG_STALE_SECONDS
+    desktop_age = status.get("desktop_age_secs")
+    xephyr_alive = status.get("xephyr_alive")
+    bwrap_alive = status.get("bwrap_alive")
+    engine_alive = status.get("engine_alive")
+    desktop_responsive = status.get("desktop_responsive")
+
+    suspect_state = None
+    reason_key = None
+    immediate = False
+
+    if xephyr_alive is False:
+        suspect_state = "xephyr_dead"
+        reason_key = "status_xephyr_dead"
+        immediate = True
+    elif bwrap_alive is False and engine_alive is True:
+        suspect_state = "degraded"
+        reason_key = "status_degraded"
+    elif type(age) is not int or age >= engine_limit:
+        suspect_state = "engine_unresponsive"
+        reason_key = "status_unresponsive"
+        immediate = type(age) is int and age >= engine_limit * 2
+    elif desktop_responsive is False or (
+        type(desktop_age) is int and desktop_age >= desktop_limit
+    ):
+        suspect_state = "desktop_unresponsive"
+        reason_key = "status_desktop_unresponsive"
+        immediate = type(desktop_age) is int and desktop_age >= desktop_limit * 2
+
+    if suspect_state is None:
+        return "healthy", 0, False, None
+
+    strikes = max(0, previous_strikes) + 1
+    if immediate or strikes >= WATCHDOG_STRIKE_THRESHOLD:
+        return suspect_state, strikes, True, reason_key
+    return "checking", strikes, False, None
+
+
+def watchdog_is_stale(status, enabled=True):
+    """Return whether a running sandbox has a stale engine heartbeat or unresponsive desktop."""
+    if not isinstance(status, dict) or not enabled or not status.get("running"):
+        return False
+    engine_limit, desktop_limit = _watchdog_thresholds(status)
+    age = status.get("watchdog_age_secs")
+    desktop_age = status.get("desktop_age_secs")
+    if status.get("xephyr_alive") is False or status.get("desktop_responsive") is False:
+        return True
+    if status.get("bwrap_alive") is False and status.get("engine_alive") is True:
+        return True
+    if type(age) is not int or age >= engine_limit:
+        return True
+    return type(desktop_age) is int and desktop_age >= desktop_limit
+
+
+def validate_import_file_candidate(
+    file_path, running=False, max_bytes=MAX_IMPORT_FILE_BYTES
+):
+    """Validate an import-file selection before spawning safebox-core."""
+    if running:
+        return False, "import_file_running_error", {}
+    if not file_path or not isinstance(file_path, str):
+        return False, "import_file_local_error", {}
+    try:
+        resolved = os.path.realpath(file_path)
+        if not os.path.isfile(resolved):
+            return False, "import_file_invalid_error", {}
+        size = os.path.getsize(resolved)
+    except OSError:
+        return False, "import_file_invalid_error", {}
+    if size > max_bytes:
+        return (
+            False,
+            "import_file_too_large",
+            {"name": os.path.basename(file_path) or file_path},
+        )
+    return True, None, {}
 
 
 def format_memory_usage(memory_bytes):

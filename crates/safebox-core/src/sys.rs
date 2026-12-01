@@ -52,6 +52,23 @@ struct Tm {
     tm_zone: *const u8,
 }
 
+#[cfg(target_pointer_width = "64")]
+#[repr(C)]
+struct Statvfs {
+    f_bsize: usize,
+    f_frsize: usize,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+    f_files: u64,
+    f_ffree: u64,
+    f_favail: u64,
+    f_fsid: usize,
+    f_flag: usize,
+    f_namemax: usize,
+    __f_spare: [i32; 6],
+}
+
 extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
     fn access(pathname: *const u8, mode: i32) -> i32;
@@ -63,6 +80,27 @@ extern "C" {
     fn signal(signum: i32, handler: usize) -> usize;
     fn time(tloc: *mut isize) -> isize;
     fn localtime_r(timep: *const isize, result: *mut Tm) -> *mut Tm;
+    #[cfg(target_pointer_width = "64")]
+    fn statvfs(path: *const u8, buf: *mut Statvfs) -> i32;
+}
+
+/// Returns free unprivileged disk space in bytes on the filesystem containing `path`.
+#[cfg(target_pointer_width = "64")]
+pub fn available_disk_space_bytes(path: &Path) -> io::Result<u64> {
+    let cstr = CString::new(path.as_os_str().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let mut buf = std::mem::MaybeUninit::<Statvfs>::zeroed();
+    let rc = unsafe { statvfs(cstr.as_ptr().cast::<u8>(), buf.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let buf = unsafe { buf.assume_init() };
+    let block_size = if buf.f_frsize > 0 {
+        buf.f_frsize as u64
+    } else {
+        buf.f_bsize as u64
+    };
+    Ok(buf.f_bavail.saturating_mul(block_size))
 }
 
 extern "C" fn on_c_signal(sig: i32) {
@@ -234,5 +272,16 @@ pub fn formatted_timestamp() -> String {
             tm.tm_min,
             tm.tm_sec
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_nonzero_disk_space_for_temp_dir() {
+        let free = available_disk_space_bytes(&std::env::temp_dir()).expect("statvfs succeeds");
+        assert!(free > 0);
     }
 }

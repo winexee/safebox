@@ -7,6 +7,8 @@ use crate::sys;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_ROOTFS: &str = "/var/lib/safebox/rootfs";
+pub const MAX_IMPORT_FILE_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
+pub const IMPORT_FREE_SPACE_HEADROOM_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxMode {
@@ -102,11 +104,16 @@ pub struct RuntimePaths {
     pub engine_log: PathBuf,
     pub runtime_dir: PathBuf,
     pub lock_file: PathBuf,
+    pub stop_lock_file: PathBuf,
     pub pid_file: PathBuf,
     pub bwrap_json: PathBuf,
     pub state_json: PathBuf,
     pub seccomp_bpf: PathBuf,
     pub xephyr_closed_flag: PathBuf,
+    pub engine_heartbeat: PathBuf,
+    pub desktop_heartbeat: PathBuf,
+    pub imported_file: PathBuf,
+    pub imported_file_tmp: PathBuf,
 }
 
 impl RuntimePaths {
@@ -133,11 +140,16 @@ impl RuntimePaths {
         };
 
         let lock_file = runtime_dir.join("safebox.lock");
+        let stop_lock_file = runtime_dir.join("safebox-stop.lock");
         let pid_file = runtime_dir.join("safebox-core.pid");
         let bwrap_json = runtime_dir.join("safebox-bwrap.json");
         let state_json = runtime_dir.join("safebox-state.json");
         let seccomp_bpf = runtime_dir.join("safebox-seccomp.bpf");
         let xephyr_closed_flag = runtime_dir.join("xephyr-closed");
+        let engine_heartbeat = runtime_dir.join("safebox-heartbeat");
+        let desktop_heartbeat = runtime_dir.join("safebox-desktop-heartbeat");
+        let imported_file = runtime_dir.join("safebox-imported-file");
+        let imported_file_tmp = runtime_dir.join(".safebox-imported-file.tmp");
 
         Self {
             log_dir,
@@ -147,11 +159,40 @@ impl RuntimePaths {
             engine_log,
             runtime_dir,
             lock_file,
+            stop_lock_file,
             pid_file,
             bwrap_json,
             state_json,
             seccomp_bpf,
             xephyr_closed_flag,
+            engine_heartbeat,
+            desktop_heartbeat,
+            imported_file,
+            imported_file_tmp,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn for_test_base(base: &Path) -> Self {
+        let runtime_dir = base.join("run");
+        Self {
+            log_dir: base.to_path_buf(),
+            proc_mock_dir: base.join("mock_proc"),
+            sys_mock_dir: base.join("mock_sys"),
+            etc_mock_dir: base.join("mock_etc"),
+            engine_log: base.join("engine.log"),
+            lock_file: runtime_dir.join("safebox.lock"),
+            stop_lock_file: runtime_dir.join("safebox-stop.lock"),
+            pid_file: runtime_dir.join("safebox-core.pid"),
+            bwrap_json: runtime_dir.join("safebox-bwrap.json"),
+            state_json: runtime_dir.join("safebox-state.json"),
+            seccomp_bpf: runtime_dir.join("safebox-seccomp.bpf"),
+            xephyr_closed_flag: runtime_dir.join("xephyr-closed"),
+            engine_heartbeat: runtime_dir.join("safebox-heartbeat"),
+            desktop_heartbeat: runtime_dir.join("safebox-desktop-heartbeat"),
+            imported_file: runtime_dir.join("safebox-imported-file"),
+            imported_file_tmp: runtime_dir.join(".safebox-imported-file.tmp"),
+            runtime_dir,
         }
     }
 }

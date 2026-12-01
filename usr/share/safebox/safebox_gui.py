@@ -20,6 +20,7 @@ from safebox_gui_state import (
     SECURITY_PROFILES,
     SANDBOX_MODES,
     allowed_cpu_count,
+    assess_watchdog_health,
     calculate_cpu_usage_percent,
     cpu_list_count,
     format_memory_usage,
@@ -31,7 +32,7 @@ from safebox_gui_state import (
     security_profile_settings,
     save_user_settings,
     translate,
-    watchdog_is_stale,
+    validate_import_file_candidate,
 )
 
 
@@ -72,6 +73,10 @@ class SafeBoxGUI:
         self._updating_settings = False
         self._status_data = {}
         self._status_refresh_pending = False
+        self._watchdog_strikes = 0
+        self._watchdog_state = "idle"
+        self._watchdog_unresponsive = False
+        self._watchdog_reason_key = None
         self._status_diagnostic = None
         self._last_status_diagnostic = None
         self._last_status_diagnostic_language = None
@@ -691,6 +696,7 @@ class SafeBoxGUI:
             return
         self.watchdog_enabled = row.get_active()
         self._save_user_settings()
+        self._advance_watchdog_state(self._status_data)
         self._update_status_labels()
 
     def _update_permission_availability(self):
@@ -805,11 +811,12 @@ class SafeBoxGUI:
     def _update_status_labels(self):
         status = self._status_data
         running = bool(status.get("running"))
-        unresponsive = watchdog_is_stale(status, self.watchdog_enabled)
+        unresponsive = bool(getattr(self, "_watchdog_unresponsive", False)) and running
+        reason_key = getattr(self, "_watchdog_reason_key", None) or "status_unresponsive"
         self.status_badge.set_text(
             translate(
                 self.language,
-                "status_unresponsive"
+                reason_key
                 if unresponsive
                 else ("status_running" if running else "status_ready"),
             )
@@ -1004,9 +1011,12 @@ class SafeBoxGUI:
             return
         selected = dialog.get_file()
         file_path = selected.get_path() if selected is not None else None
-        if not file_path:
+        ok, err_key, err_values = validate_import_file_candidate(
+            file_path, running=bool(self._status_data.get("running"))
+        )
+        if not ok:
             self.append_log(
-                translate(self.language, "import_file_local_error"), is_error=True
+                translate(self.language, err_key, **err_values), is_error=True
             )
             return
         self.append_log(
@@ -1017,6 +1027,29 @@ class SafeBoxGUI:
             )
         )
         self.on_start_sandbox(None, file_path)
+
+    def _advance_watchdog_state(self, status):
+        prev_state = getattr(self, "_watchdog_state", "idle")
+        prev_unresponsive = bool(getattr(self, "_watchdog_unresponsive", False))
+        prev_strikes = getattr(self, "_watchdog_strikes", 0)
+        enabled = getattr(self, "watchdog_enabled", True)
+        state, strikes, unresponsive, reason_key = assess_watchdog_health(
+            status, enabled=enabled, previous_strikes=prev_strikes
+        )
+        self._watchdog_state = state
+        self._watchdog_strikes = strikes
+        self._watchdog_unresponsive = unresponsive
+        self._watchdog_reason_key = reason_key
+        if not hasattr(self, "console_view"):
+            return
+        if unresponsive and (not prev_unresponsive or state != prev_state):
+            detail = translate(self.language, reason_key or "status_unresponsive")
+            self.append_log(
+                translate(self.language, "watchdog_state_unresponsive", detail=detail),
+                is_error=True,
+            )
+        elif prev_unresponsive and state == "healthy":
+            self.append_log(translate(self.language, "watchdog_state_recovered"))
 
     def refresh_status(self):
         self._update_status_labels()
@@ -1038,6 +1071,7 @@ class SafeBoxGUI:
         self._status_refresh_pending = False
         self._status_data = status or {}
         self._status_diagnostic = diagnostic
+        self._advance_watchdog_state(self._status_data)
         self._update_status_labels()
         self._update_resource_monitor(self._status_data)
         return False

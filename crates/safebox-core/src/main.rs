@@ -18,8 +18,16 @@ use std::time::{Duration, Instant, SystemTime};
 
 use config::{
     find_in_path, parse_args, validate_rootfs, CliAction, RuntimePaths, SandboxConfig, SandboxMode,
-    VERSION,
+    IMPORT_FREE_SPACE_HEADROOM_BYTES, MAX_IMPORT_FILE_BYTES, VERSION,
 };
+
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+const WATCHDOG_ENGINE_STALE_SECS: u32 = 15;
+const WATCHDOG_DESKTOP_STALE_SECS: u32 = 20;
+const DESKTOP_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const STOP_SIGTERM_WAIT: Duration = Duration::from_secs(3);
+const STOP_SIGKILL_WAIT: Duration = Duration::from_secs(1);
+const STOP_LOCK_WAIT: Duration = Duration::from_secs(5);
 
 struct EngineLog {
     file: File,
@@ -175,17 +183,38 @@ impl RuntimeGuard {
         }
 
         if self.session_started {
-            let _ = fs::remove_file(&self.paths.pid_file);
-            let _ = fs::remove_file(&self.paths.bwrap_json);
-            let _ = fs::remove_file(&self.paths.state_json);
-            let _ = fs::remove_file(&self.paths.seccomp_bpf);
-            let _ = fs::remove_file(&self.paths.xephyr_closed_flag);
-            let _ = fs::remove_file(self.paths.runtime_dir.join("safebox-heartbeat"));
-            let _ = fs::remove_file(self.paths.runtime_dir.join("safebox-imported-file"));
-            let _ = fs::remove_file(self.paths.runtime_dir.join(".safebox-imported-file.tmp"));
+            cleanup_runtime_artifacts(&self.paths);
             let ts = sys::formatted_timestamp();
             self.log_line(&format!("=== [{ts}] Oturum Kapatıldı ==="));
         }
+    }
+}
+
+fn cleanup_runtime_artifacts(paths: &RuntimePaths) {
+    let state = fs::read_to_string(&paths.state_json).unwrap_or_default();
+    if let (Some(disp), Some(pid)) = (
+        extract_json_string(&state, "display"),
+        extract_json_u32(&state, "xephyr_pid"),
+    ) {
+        let num = disp.strip_prefix(':').unwrap_or(&disp);
+        remove_display_files_if_owned(
+            &PathBuf::from(format!("/tmp/.X{num}-lock")),
+            &PathBuf::from(format!("/tmp/.X11-unix/X{num}")),
+            pid,
+        );
+    }
+    for artifact in [
+        &paths.pid_file,
+        &paths.bwrap_json,
+        &paths.state_json,
+        &paths.seccomp_bpf,
+        &paths.xephyr_closed_flag,
+        &paths.engine_heartbeat,
+        &paths.desktop_heartbeat,
+        &paths.imported_file,
+        &paths.imported_file_tmp,
+    ] {
+        let _ = fs::remove_file(artifact);
     }
 }
 
@@ -228,7 +257,7 @@ fn print_help() {
          Seçenekler:\n\
          \x20 --mode <host|rootfs> Varsayılan host modu veya izole RootFS modu\n\
          \x20 --desktop <ad>      auto, openbox, icewm, xfce veya cinnamon\n\
-         \x20 --import-file <yol> Tek bir dosyanın salt okunur, geçici kopyasını aktar\n\
+         \x20 --import-file <yol> Tek bir dosyanın salt okunur, geçici kopyasını aktar (en fazla 256 MiB)\n\
          \x20 --rootfs <YOL>      Varsayılan /var/lib/safebox/rootfs yerine özel RootFS yolu kullan (test amaçlı)\n\
          \x20 --share-dir <YOL>   Varsayılan paylaşım/varlık dizini yerine özel dizin kullan\n\
          \x20 -h, --help          Yardım metnini göster\n\
@@ -261,11 +290,17 @@ fn write_state_json(
     disp: &str,
     xephyr_pid: Option<u32>,
 ) {
+    let core_pid = process::id();
+    let proc_root = Path::new("/proc");
+    let core_starttime = read_proc_starttime(proc_root, core_pid);
+    let xephyr_starttime = xephyr_pid.and_then(|pid| read_proc_starttime(proc_root, pid));
     let payload = format!(
         "{{\n\
          \x20 \"version\": \"{}\",\n\
          \x20 \"core_pid\": {},\n\
+         \x20 \"core_starttime\": {},\n\
          \x20 \"xephyr_pid\": {},\n\
+         \x20 \"xephyr_starttime\": {},\n\
          \x20 \"display\": \"{}\",\n\
          \x20 \"ram_gb\": {},\n\
          \x20 \"cpu_cores\": {},\n\
@@ -276,8 +311,10 @@ fn write_state_json(
          \x20 \"seccomp\": {}\n\
          }}\n",
         json_escape(VERSION),
-        process::id(),
+        core_pid,
+        core_starttime.map_or_else(|| "null".to_string(), |t| t.to_string()),
         xephyr_pid.map_or_else(|| "null".to_string(), |p| p.to_string()),
+        xephyr_starttime.map_or_else(|| "null".to_string(), |t| t.to_string()),
         json_escape(disp),
         cfg.ram_gb,
         effective_cores,
@@ -309,7 +346,6 @@ fn extract_json_u32(json: &str, key: &str) -> Option<u32> {
     extract_json_raw_value(json, key)?.parse::<u32>().ok()
 }
 
-#[cfg(test)]
 fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
     extract_json_raw_value(json, key)?.parse::<u64>().ok()
 }
@@ -328,13 +364,87 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
     Some(inner.to_string())
 }
 
-fn heartbeat_age_secs(paths: &RuntimePaths) -> Option<u32> {
-    let modified = fs::metadata(paths.runtime_dir.join("safebox-heartbeat"))
-        .ok()?
-        .modified()
-        .ok()?;
+fn file_age_secs(path: &Path) -> Option<u32> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
     let age = SystemTime::now().duration_since(modified).ok()?.as_secs();
     Some(age.min(u32::MAX as u64) as u32)
+}
+
+fn read_proc_stat_fields(proc_root: &Path, pid: u32) -> Option<Vec<String>> {
+    let raw = fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    let rparen = raw.rfind(')')?;
+    let rest = raw.get(rparen + 2..)?;
+    Some(rest.split_whitespace().map(str::to_string).collect())
+}
+
+fn read_proc_state(proc_root: &Path, pid: u32) -> Option<char> {
+    let fields = read_proc_stat_fields(proc_root, pid)?;
+    fields.first()?.chars().next()
+}
+
+fn read_proc_starttime(proc_root: &Path, pid: u32) -> Option<u64> {
+    let fields = read_proc_stat_fields(proc_root, pid)?;
+    fields.get(19)?.parse::<u64>().ok()
+}
+
+fn process_has_executable_at(proc_root: &Path, pid: u32, expected: &str) -> bool {
+    fs::read_link(proc_root.join(pid.to_string()).join("exe"))
+        .ok()
+        .and_then(|path| path.file_name().map(|name| name.to_os_string()))
+        .is_some_and(|name| name == expected)
+}
+
+fn process_in_safebox_scope_at(proc_root: &Path, pid: u32) -> bool {
+    fs::read_to_string(proc_root.join(pid.to_string()).join("cgroup"))
+        .is_ok_and(|cgroup| cgroup.contains("safebox-app.scope"))
+}
+
+fn process_command_contains_at(proc_root: &Path, pid: u32, argument: &str) -> bool {
+    fs::read(proc_root.join(pid.to_string()).join("cmdline")).is_ok_and(|command| {
+        String::from_utf8_lossy(&command)
+            .split('\0')
+            .any(|arg| arg == argument || arg.contains(argument))
+    })
+}
+
+fn verify_target_identity(
+    proc_root: &Path,
+    pid: u32,
+    expected_exe: &str,
+    expected_starttime: Option<u64>,
+    required_arg: Option<&str>,
+    forbidden_arg: Option<&str>,
+    require_scope: bool,
+) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let pdir = proc_root.join(pid.to_string());
+    if !pdir.is_dir() {
+        return false;
+    }
+    if read_proc_state(proc_root, pid) == Some('Z') {
+        return false;
+    }
+    if !process_has_executable_at(proc_root, pid, expected_exe) {
+        return false;
+    }
+    if let Some(exp_start) = expected_starttime {
+        if read_proc_starttime(proc_root, pid) != Some(exp_start) {
+            return false;
+        }
+    }
+    if let Some(arg) = required_arg {
+        if !process_command_contains_at(proc_root, pid, arg) {
+            return false;
+        }
+    }
+    if let Some(bad) = forbidden_arg {
+        if process_command_contains_at(proc_root, pid, bad) {
+            return false;
+        }
+    }
+    !require_scope || process_in_safebox_scope_at(proc_root, pid)
 }
 
 fn cgroup_resource_usage(
@@ -404,6 +514,12 @@ fn build_status_json_payload(
     let bwrap_raw = fs::read_to_string(&paths.bwrap_json).unwrap_or_default();
     let state_raw = fs::read_to_string(&paths.state_json).unwrap_or_default();
 
+    let state_core_pid = extract_json_u32(&state_raw, "core_pid");
+    let state_core_starttime = extract_json_u64(&state_raw, "core_starttime");
+    let state_xephyr_pid = extract_json_u32(&state_raw, "xephyr_pid");
+    let state_xephyr_starttime = extract_json_u64(&state_raw, "xephyr_starttime");
+    let state_display = extract_json_string(&state_raw, "display");
+
     let candidate_pid = extract_json_u32(&bwrap_raw, "child-pid").filter(|&p| p > 0);
     let mut active_child_pid: Option<u32> = None;
     let mut cgroup_ok = false;
@@ -413,24 +529,34 @@ fn build_status_json_payload(
 
     if let Some(pid) = candidate_pid {
         let pdir = proc_root.join(pid.to_string());
-        if pdir.is_dir() {
-            if let Ok(cg) = fs::read_to_string(pdir.join("cgroup")) {
-                if cg.contains("safebox-app.scope") {
-                    active_child_pid = Some(pid);
-                    cgroup_ok = true;
-                }
-            }
-            if active_child_pid.is_some() {
-                if let Ok(st) = fs::read_to_string(pdir.join("status")) {
-                    for line in st.lines() {
-                        if let Some((k, v)) = line.split_once(':') {
-                            let val = v.trim().to_string();
-                            match k.trim() {
-                                "NoNewPrivs" => no_new_privs = Some(val),
-                                "Seccomp" => seccomp_mode = Some(val),
-                                "Cpus_allowed_list" => cpus_allowed = Some(val),
-                                _ => {}
-                            }
+        let starttime_ok = match (state_core_starttime, read_proc_starttime(proc_root, pid)) {
+            (Some(core_ts), Some(bwrap_ts)) => bwrap_ts >= core_ts,
+            _ => true,
+        };
+        let exe_ok = if pdir.join("exe").exists() {
+            process_has_executable_at(proc_root, pid, "bwrap")
+        } else {
+            true
+        };
+        let cgroup_ok_now = process_in_safebox_scope_at(proc_root, pid);
+        let cmdline_ok = process_command_contains_at(proc_root, pid, "safebox-sandbox");
+        if pdir.is_dir()
+            && read_proc_state(proc_root, pid) != Some('Z')
+            && exe_ok
+            && starttime_ok
+            && (cgroup_ok_now || cmdline_ok)
+        {
+            active_child_pid = Some(pid);
+            cgroup_ok = cgroup_ok_now;
+            if let Ok(st) = fs::read_to_string(pdir.join("status")) {
+                for line in st.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let val = v.trim().to_string();
+                        match k.trim() {
+                            "NoNewPrivs" => no_new_privs = Some(val),
+                            "Seccomp" => seccomp_mode = Some(val),
+                            "Cpus_allowed_list" => cpus_allowed = Some(val),
+                            _ => {}
                         }
                     }
                 }
@@ -438,30 +564,92 @@ fn build_status_json_payload(
         }
     }
 
-    let running = active_child_pid.is_some();
+    let check_proc_component =
+        |pid_opt: Option<u32>, exe: &str, exp_start: Option<u64>, req_arg: Option<&str>| -> bool {
+            let Some(pid) = pid_opt else {
+                return false;
+            };
+            let pdir = proc_root.join(pid.to_string());
+            if !pdir.is_dir() || read_proc_state(proc_root, pid) == Some('Z') {
+                return false;
+            }
+            if pdir.join("exe").exists() && !process_has_executable_at(proc_root, pid, exe) {
+                return false;
+            }
+            if let Some(exp) = exp_start {
+                if let Some(cur) = read_proc_starttime(proc_root, pid) {
+                    if cur != exp {
+                        return false;
+                    }
+                } else if pdir.join("stat").exists() {
+                    return false;
+                }
+            }
+            if let Some(arg) = req_arg {
+                if pdir.join("cmdline").exists()
+                    && !process_command_contains_at(proc_root, pid, arg)
+                {
+                    return false;
+                }
+            }
+            true
+        };
+
+    let engine_alive =
+        check_proc_component(state_core_pid, "safebox-core", state_core_starttime, None);
+    let xephyr_alive = check_proc_component(
+        state_xephyr_pid,
+        "Xephyr",
+        state_xephyr_starttime,
+        state_display.as_deref(),
+    );
+    let xephyr_stopped = state_xephyr_pid
+        .is_some_and(|pid| matches!(read_proc_state(proc_root, pid), Some('T' | 't')));
+    let bwrap_alive = active_child_pid.is_some();
+    let running = bwrap_alive || engine_alive || xephyr_alive;
+
     let watchdog_age_secs = if running {
-        heartbeat_age_secs(paths)
+        file_age_secs(&paths.engine_heartbeat)
     } else {
         None
     };
+    let desktop_age_secs = if running {
+        file_age_secs(&paths.desktop_heartbeat)
+    } else {
+        None
+    };
+    let desktop_responsive = if !running {
+        None
+    } else if !xephyr_alive || xephyr_stopped {
+        Some(false)
+    } else if let Some(age) = desktop_age_secs {
+        Some(age < WATCHDOG_DESKTOP_STALE_SECS)
+    } else if watchdog_age_secs.is_some_and(|age| age >= WATCHDOG_DESKTOP_STALE_SECS) {
+        Some(false)
+    } else {
+        None
+    };
+
+    let health_state = if !running {
+        "idle"
+    } else if state_xephyr_pid.is_some() && !xephyr_alive {
+        "xephyr_dead"
+    } else if state_core_pid.is_some() && (!bwrap_alive || !engine_alive) {
+        "degraded"
+    } else if watchdog_age_secs.is_none_or(|age| age >= WATCHDOG_ENGINE_STALE_SECS) {
+        "engine_unresponsive"
+    } else if desktop_responsive == Some(false) {
+        "desktop_unresponsive"
+    } else {
+        "healthy"
+    };
+
     let (memory_usage_bytes, cpu_usage_usec) = active_child_pid.map_or((None, None), |pid| {
         cgroup_resource_usage(pid, proc_root, cgroup_root)
     });
-    let core_pid = if running {
-        extract_json_u32(&state_raw, "core_pid")
-    } else {
-        None
-    };
-    let xephyr_pid = if running {
-        extract_json_u32(&state_raw, "xephyr_pid")
-    } else {
-        None
-    };
-    let display = if running {
-        extract_json_string(&state_raw, "display")
-    } else {
-        None
-    };
+    let core_pid = if running { state_core_pid } else { None };
+    let xephyr_pid = if running { state_xephyr_pid } else { None };
+    let display = if running { state_display } else { None };
     let resolution = if running {
         extract_json_string(&state_raw, "resolution")
     } else {
@@ -513,6 +701,10 @@ fn build_status_json_payload(
          \x20 \"version\": \"{}\",\n\
          \x20 \"desktop\": \"Cinnamon 2D\",\n\
          \x20 \"running\": {running},\n\
+         \x20 \"engine_alive\": {engine_alive},\n\
+         \x20 \"bwrap_alive\": {bwrap_alive},\n\
+         \x20 \"xephyr_alive\": {xephyr_alive},\n\
+         \x20 \"health_state\": \"{health_state}\",\n\
          \x20 \"rootfs_ok\": {rootfs_ok},\n\
          \x20 \"host_mode_ok\": {host_mode_ok},\n\
          \x20 \"host_mode_missing\": {host_mode_missing_json},\n\
@@ -534,6 +726,10 @@ fn build_status_json_payload(
          \x20 \"seccomp_mode\": {},\n\
          \x20 \"cpus_allowed\": {},\n\
          \x20 \"watchdog_age_secs\": {},\n\
+         \x20 \"desktop_age_secs\": {},\n\
+         \x20 \"desktop_responsive\": {},\n\
+         \x20 \"watchdog_engine_stale_secs\": {WATCHDOG_ENGINE_STALE_SECS},\n\
+         \x20 \"watchdog_desktop_stale_secs\": {WATCHDOG_DESKTOP_STALE_SECS},\n\
          \x20 \"memory_usage_bytes\": {},\n\
          \x20 \"cpu_usage_usec\": {}\n\
          }}",
@@ -555,6 +751,8 @@ fn build_status_json_payload(
         opt_str(seccomp_mode),
         opt_str(cpus_allowed),
         opt_u32(watchdog_age_secs),
+        opt_u32(desktop_age_secs),
+        opt_bool(desktop_responsive),
         opt_u64(memory_usage_bytes),
         opt_u64(cpu_usage_usec),
     )
@@ -905,6 +1103,34 @@ fn build_host_mount_args(host_root: &Path, network: bool) -> Result<Vec<String>,
         ("resolv.conf", false, true),
     ];
 
+    let forbidden_etc_targets = [
+        "shadow",
+        "shadow-",
+        "gshadow",
+        "gshadow-",
+        "passwd-",
+        "group-",
+        "sudoers",
+        "sudoers.d",
+        "subuid",
+        "subuid-",
+        "subgid",
+        "subgid-",
+        "ssh",
+        "polkit-1",
+    ];
+    let allowed_resolve_run_dirs = run_root
+        .as_ref()
+        .map(|run| {
+            [
+                run.join("systemd/resolve"),
+                run.join("NetworkManager"),
+                run.join("resolvconf"),
+                run.join("connman"),
+            ]
+        })
+        .unwrap_or_default();
+
     for (entry, is_dir, network_only) in safe_etc_entries {
         if network_only && !network {
             continue;
@@ -913,15 +1139,22 @@ fn build_host_mount_args(host_root: &Path, network: bool) -> Result<Vec<String>,
         let Ok(resolved) = fs::canonicalize(&source) else {
             continue;
         };
-        if resolved == etc_root.join("shadow") || resolved == etc_root.join("gshadow") {
+        if forbidden_etc_targets.iter().any(|forbidden| {
+            let path = etc_root.join(forbidden);
+            resolved == path || resolved.starts_with(&path)
+        }) {
+            continue;
+        }
+        let ssl_private = etc_root.join("ssl/private");
+        if resolved == ssl_private || resolved.starts_with(&ssl_private) {
             continue;
         }
         let allowed_source = resolved.starts_with(&etc_root)
             || resolved.starts_with(&usr_root)
             || (network_only
-                && run_root
-                    .as_ref()
-                    .is_some_and(|run| resolved.starts_with(run)));
+                && allowed_resolve_run_dirs
+                    .iter()
+                    .any(|dir| resolved.starts_with(dir)));
         let metadata = match fs::metadata(&resolved) {
             Ok(metadata) => metadata,
             Err(_) => continue,
@@ -934,6 +1167,12 @@ fn build_host_mount_args(host_root: &Path, network: bool) -> Result<Vec<String>,
             resolved.to_string_lossy().into_owned(),
             format!("/etc/{entry}"),
         ]);
+        if entry == "ssl" {
+            let private_dir = resolved.join("private");
+            if private_dir.is_dir() && fs::read_dir(&private_dir).is_ok() {
+                args.extend(["--tmpfs".into(), "/etc/ssl/private".into()]);
+            }
+        }
     }
     Ok(args)
 }
@@ -1072,19 +1311,12 @@ fn build_bwrap_args(
         ]);
     }
     if let Some(import_file) = cfg.import_file.as_ref() {
-        let filename = import_file
-            .file_name()
-            .ok_or_else(|| "--import-file must name a file.".to_string())?
-            .to_string_lossy();
+        let filename = validate_import_filename(import_file)?;
         args.extend([
             "--dir".into(),
             "/home/safebox/Imported".into(),
             "--ro-bind".into(),
-            paths
-                .runtime_dir
-                .join("safebox-imported-file")
-                .to_string_lossy()
-                .into_owned(),
+            paths.imported_file.to_string_lossy().into_owned(),
             format!("/home/safebox/Imported/{filename}"),
         ]);
     }
@@ -1363,11 +1595,23 @@ fn resolve_cpu_affinity(
     (effective, format_cpu_list(&fallback_list))
 }
 
+fn validate_import_filename(path: &Path) -> Result<String, String> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| "[HATA] --import-file geçerli bir dosya adı içermelidir.".to_string())?
+        .to_string_lossy()
+        .into_owned();
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(format!(
+            "[HATA] Geçersiz içe aktarma dosya adı: {}",
+            path.display()
+        ));
+    }
+    Ok(name)
+}
+
 fn clear_import_files(paths: &RuntimePaths) -> std::io::Result<()> {
-    for path in [
-        paths.runtime_dir.join("safebox-imported-file"),
-        paths.runtime_dir.join(".safebox-imported-file.tmp"),
-    ] {
+    for path in [&paths.imported_file, &paths.imported_file_tmp] {
         match fs::remove_file(path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1378,27 +1622,66 @@ fn clear_import_files(paths: &RuntimePaths) -> std::io::Result<()> {
 }
 
 fn stage_import_file(source: &Path, paths: &RuntimePaths) -> Result<PathBuf, String> {
-    let source = fs::canonicalize(source).map_err(|error| {
+    stage_import_file_with_limits(
+        source,
+        paths,
+        MAX_IMPORT_FILE_BYTES,
+        IMPORT_FREE_SPACE_HEADROOM_BYTES,
+        None,
+    )
+}
+
+fn stage_import_file_with_limits(
+    source: &Path,
+    paths: &RuntimePaths,
+    max_bytes: u64,
+    headroom_bytes: u64,
+    available_space_override: Option<u64>,
+) -> Result<PathBuf, String> {
+    let _ = validate_import_filename(source)?;
+    let resolved = fs::canonicalize(source).map_err(|error| {
         format!(
             "Could not resolve import file {}: {error}",
             source.display()
         )
     })?;
-    if !fs::metadata(&source)
-        .map_err(|error| {
-            format!(
-                "Could not inspect import file {}: {error}",
-                source.display()
-            )
-        })?
-        .is_file()
-    {
+    let meta = fs::metadata(&resolved).map_err(|error| {
+        format!(
+            "Could not inspect import file {}: {error}",
+            source.display()
+        )
+    })?;
+    if !meta.is_file() {
         return Err(format!(
             "Import source is not a regular file: {}",
             source.display()
         ));
     }
-    let mut input = File::open(&source)
+    let declared_size = meta.len();
+    if declared_size > max_bytes {
+        return Err(format!(
+            "Import file exceeds maximum allowed size ({declared_size} bytes > {max_bytes} bytes): {}",
+            source.display()
+        ));
+    }
+
+    fs::create_dir_all(&paths.runtime_dir)
+        .map_err(|error| format!("Could not prepare import runtime dir: {error}"))?;
+    let _ = fs::set_permissions(&paths.runtime_dir, fs::Permissions::from_mode(0o700));
+
+    let free_bytes = match available_space_override {
+        Some(bytes) => bytes,
+        None => sys::available_disk_space_bytes(&paths.runtime_dir)
+            .map_err(|error| format!("Could not check staging free disk space: {error}"))?,
+    };
+    let required_bytes = declared_size.saturating_add(headroom_bytes);
+    if free_bytes < required_bytes {
+        return Err(format!(
+            "Insufficient free disk space in staging directory (available: {free_bytes} bytes, required: {required_bytes} bytes)."
+        ));
+    }
+
+    let input = File::open(&resolved)
         .map_err(|error| format!("Could not open import file {}: {error}", source.display()))?;
     if !input
         .metadata()
@@ -1418,28 +1701,35 @@ fn stage_import_file(source: &Path, paths: &RuntimePaths) -> Result<PathBuf, Str
 
     clear_import_files(paths)
         .map_err(|error| format!("Could not prepare import staging: {error}"))?;
-    let temporary = paths.runtime_dir.join(".safebox-imported-file.tmp");
-    let staged = paths.runtime_dir.join("safebox-imported-file");
+    let temporary = &paths.imported_file_tmp;
+    let staged = &paths.imported_file;
     let result = (|| {
         let mut output = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&temporary)
+            .open(temporary)
             .map_err(|error| format!("Could not create import staging file: {error}"))?;
-        std::io::copy(&mut input, &mut output)
+        let mut bounded = input.take(max_bytes.saturating_add(1));
+        let copied = std::io::copy(&mut bounded, &mut output)
             .map_err(|error| format!("Could not copy import file: {error}"))?;
+        if copied > max_bytes {
+            return Err(format!(
+                "Import file grew beyond maximum allowed size ({max_bytes} bytes) while copying: {}",
+                source.display()
+            ));
+        }
         output
             .sync_all()
             .map_err(|error| format!("Could not sync import file: {error}"))?;
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o400))
+        fs::set_permissions(temporary, fs::Permissions::from_mode(0o400))
             .map_err(|error| format!("Could not protect import copy: {error}"))?;
-        fs::rename(&temporary, &staged)
+        fs::rename(temporary, staged)
             .map_err(|error| format!("Could not finalize import copy: {error}"))?;
         Ok(staged.clone())
     })();
     if result.is_err() {
-        let _ = fs::remove_file(temporary);
+        let _ = clear_import_files(paths);
     }
     result
 }
@@ -1677,7 +1967,8 @@ fn run_engine(cfg: SandboxConfig) -> i32 {
 }
 
 fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
-    let heartbeat = guard.paths.runtime_dir.join("safebox-heartbeat");
+    let heartbeat = guard.paths.engine_heartbeat.clone();
+    let desktop_heartbeat = guard.paths.desktop_heartbeat.clone();
     let mut last_heartbeat = Instant::now();
     let mut heartbeat_available = match fs::write(&heartbeat, b"alive\n") {
         Ok(()) => true,
@@ -1688,8 +1979,20 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
             false
         }
     };
+    let xlsclients_bin = find_in_path("xlsclients");
+    let mut last_desktop_probe = Instant::now() - HEARTBEAT_INTERVAL;
+    let mut desktop_probe: Option<(Child, Instant)> = None;
+    let mut desktop_responsive_state: Option<bool> = None;
+
+    let abort_probe = |probe: &mut Option<(Child, Instant)>| {
+        if let Some((mut child, _)) = probe.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    };
+
     loop {
-        if heartbeat_available && last_heartbeat.elapsed() >= Duration::from_secs(2) {
+        if heartbeat_available && last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
             if let Err(error) = fs::write(&heartbeat, b"alive\n") {
                 guard.log_line(&format!(
                     "[HATA] Watchdog heartbeat güncellenemedi: {error}"
@@ -1698,7 +2001,66 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
             }
             last_heartbeat = Instant::now();
         }
+
+        if let Some((mut probe_child, started_at)) = desktop_probe.take() {
+            match probe_child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success() {
+                        let _ = fs::write(&desktop_heartbeat, b"alive\n");
+                        if desktop_responsive_state == Some(false) {
+                            guard.log_line(
+                                "[BİLGİ] Masaüstü oturumu yeniden yanıt vermeye başladı.",
+                            );
+                        }
+                        desktop_responsive_state = Some(true);
+                    } else if desktop_responsive_state != Some(false)
+                        && file_age_secs(&desktop_heartbeat)
+                            .is_some_and(|age| age >= WATCHDOG_DESKTOP_STALE_SECS)
+                    {
+                        guard.log_line(
+                            "[UYARI] Masaüstü oturumu X11 sorgusuna yanıt vermiyor (otomatik kapatma yok).",
+                        );
+                        desktop_responsive_state = Some(false);
+                    }
+                    last_desktop_probe = Instant::now();
+                }
+                Ok(None) if started_at.elapsed() >= DESKTOP_PROBE_TIMEOUT => {
+                    let _ = probe_child.kill();
+                    let _ = probe_child.wait();
+                    if desktop_responsive_state != Some(false) {
+                        guard.log_line(
+                            "[UYARI] Xephyr/masaüstü sağlık yoklaması zaman aşımına uğradı (otomatik kapatma devre dışı).",
+                        );
+                        desktop_responsive_state = Some(false);
+                    }
+                    last_desktop_probe = Instant::now();
+                }
+                Ok(None) => {
+                    desktop_probe = Some((probe_child, started_at));
+                }
+                Err(_) => {
+                    last_desktop_probe = Instant::now();
+                }
+            }
+        } else if last_desktop_probe.elapsed() >= HEARTBEAT_INTERVAL {
+            if let (Some(bin), Some(disp)) = (&xlsclients_bin, &guard.target_disp) {
+                match Command::new(bin)
+                    .env_remove("XAUTHORITY")
+                    .env("DISPLAY", disp)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(child) => desktop_probe = Some((child, Instant::now())),
+                    Err(_) => last_desktop_probe = Instant::now(),
+                }
+            } else {
+                last_desktop_probe = Instant::now();
+            }
+        }
+
         if let Some(sig) = sys::take_received_signal() {
+            abort_probe(&mut desktop_probe);
             stop_user_scope();
             let pid = systemd_child.id();
             sys::send_sigterm(pid);
@@ -1712,6 +2074,7 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
         if let Some(xephyr_status) = guard.xephyr.as_mut().map(Child::try_wait) {
             match xephyr_status {
                 Ok(Some(status)) if status.success() => {
+                    abort_probe(&mut desktop_probe);
                     guard.xephyr = None;
                     guard.log_line("[BİLGİ] Xephyr kapandı. Sandbox durduruluyor...");
                     let _ = fs::write(&guard.paths.xephyr_closed_flag, b"1\n");
@@ -1719,6 +2082,7 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
                     return sys::EXIT_OK;
                 }
                 Ok(Some(status)) => {
+                    abort_probe(&mut desktop_probe);
                     guard.log_line(&format!(
                         "[HATA] Xephyr beklenmedik biçimde kapandı (durum: {status}, çıkış kodu: {}).",
                         status.code().map_or_else(|| "sinyal".into(), |code| code.to_string())
@@ -1727,6 +2091,7 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
                     return sys::EXIT_MISSING_TOOL_OR_XEPHYR;
                 }
                 Err(error) => {
+                    abort_probe(&mut desktop_probe);
                     guard.log_line(&format!("[HATA] Xephyr süreç durumu izlenemedi: {error}"));
                     stop_sandbox_child(systemd_child);
                     return sys::EXIT_MISSING_TOOL_OR_XEPHYR;
@@ -1737,6 +2102,7 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
 
         match systemd_child.try_wait() {
             Ok(Some(status)) => {
+                abort_probe(&mut desktop_probe);
                 if status.success() {
                     return sys::EXIT_OK;
                 }
@@ -1755,6 +2121,7 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
             }
             Ok(None) => {}
             Err(e) => {
+                abort_probe(&mut desktop_probe);
                 guard.log_line(&format!("[HATA] Sandbox süreç durumu izlenemedi: {e}"));
                 return sys::EXIT_CGROUP_POLICY_FAILED;
             }
@@ -1787,44 +2154,72 @@ fn wait_child_briefly(child: &mut Child, max_wait: Duration) -> bool {
     false
 }
 
-fn process_has_executable(pid: u32, expected: &str) -> bool {
-    fs::read_link(format!("/proc/{pid}/exe"))
-        .ok()
-        .and_then(|path| path.file_name().map(|name| name.to_os_string()))
-        .is_some_and(|name| name == expected)
+struct StopTarget {
+    pid: u32,
+    executable: &'static str,
+    expected_starttime: Option<u64>,
+    required_arg: Option<String>,
+    forbidden_arg: Option<&'static str>,
+    require_scope: bool,
 }
 
-fn process_in_safebox_scope(pid: u32) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/cgroup"))
-        .is_ok_and(|cgroup| cgroup.contains("safebox-app.scope"))
-}
-
-fn process_command_contains(pid: u32, argument: &str) -> bool {
-    fs::read(format!("/proc/{pid}/cmdline"))
-        .is_ok_and(|command| String::from_utf8_lossy(&command).contains(argument))
-}
-
-fn signal_named_process(pid: u32, expected: &str, kill: bool) -> bool {
-    if !process_has_executable(pid, expected) {
-        return false;
+impl StopTarget {
+    fn is_alive(&self, proc_root: &Path) -> bool {
+        verify_target_identity(
+            proc_root,
+            self.pid,
+            self.executable,
+            self.expected_starttime,
+            self.required_arg.as_deref(),
+            self.forbidden_arg,
+            self.require_scope,
+        )
     }
-    if kill {
-        sys::send_sigkill(pid);
-    } else {
-        sys::send_sigterm(pid);
+
+    fn signal(&self, proc_root: &Path, kill: bool) -> bool {
+        if !self.is_alive(proc_root) {
+            return false;
+        }
+        if kill {
+            sys::send_sigkill(self.pid);
+        } else {
+            sys::send_sigterm(self.pid);
+        }
+        true
     }
-    true
 }
 
-fn wait_named_process_exit(pid: u32, expected: &str, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
+fn acquire_stop_lock(paths: &RuntimePaths) -> Option<File> {
+    fs::create_dir_all(&paths.runtime_dir).ok()?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&paths.stop_lock_file)
+        .ok()?;
+    let deadline = Instant::now() + STOP_LOCK_WAIT;
     while Instant::now() < deadline {
-        if !process_has_executable(pid, expected) {
+        match sys::try_flock_exclusive(&lock) {
+            Ok(true) => return Some(lock),
+            Ok(false) => thread::sleep(Duration::from_millis(25)),
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn wait_targets_exit(proc_root: &Path, targets: &[StopTarget], timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if targets.iter().all(|target| !target.is_alive(proc_root)) {
             return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
         }
         thread::sleep(Duration::from_millis(25));
     }
-    !process_has_executable(pid, expected)
 }
 
 fn kill_sandbox_scope(kill: bool) -> bool {
@@ -1867,55 +2262,126 @@ fn kill_sandbox_scope(kill: bool) -> bool {
 }
 
 fn stop_active_sandbox(paths: &RuntimePaths) -> i32 {
+    stop_active_sandbox_with_proc(paths, Path::new("/proc"))
+}
+
+fn stop_active_sandbox_with_proc(paths: &RuntimePaths, proc_root: &Path) -> i32 {
+    if !paths.runtime_dir.exists() {
+        println!("No active SafeBox session. / Aktif SafeBox oturumu yok.");
+        return sys::EXIT_OK;
+    }
+    let Some(_stop_lock) = acquire_stop_lock(paths) else {
+        eprintln!(
+            "[ERROR] Could not acquire SafeBox emergency stop lock. / SafeBox acil durdurma kilidi alınamadı."
+        );
+        return 1;
+    };
+
     let state = fs::read_to_string(&paths.state_json).unwrap_or_default();
     let bwrap = fs::read_to_string(&paths.bwrap_json).unwrap_or_default();
-    let core_pid = extract_json_u32(&state, "core_pid");
+    let pid_file_pid = fs::read_to_string(&paths.pid_file)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    let core_pid = extract_json_u32(&state, "core_pid").or(pid_file_pid);
+    let core_starttime = extract_json_u64(&state, "core_starttime");
     let display = extract_json_string(&state, "display");
-    let xephyr_pid = extract_json_u32(&state, "xephyr_pid").filter(|pid| {
-        process_has_executable(*pid, "Xephyr")
-            && display
-                .as_deref()
-                .is_some_and(|display| process_command_contains(*pid, display))
-    });
-    let bwrap_pid = extract_json_u32(&bwrap, "child-pid")
-        .filter(|pid| process_has_executable(*pid, "bwrap") && process_in_safebox_scope(*pid));
-    let core_active = core_pid.is_some_and(|pid| process_has_executable(pid, "safebox-core"));
-    let bwrap_active = bwrap_pid.is_some();
-    let xephyr_active = xephyr_pid.is_some();
+    let xephyr_pid = extract_json_u32(&state, "xephyr_pid");
+    let xephyr_starttime = extract_json_u64(&state, "xephyr_starttime");
+    let bwrap_pid = extract_json_u32(&bwrap, "child-pid");
 
-    if !(core_active || bwrap_active || xephyr_active) {
+    let mut targets = Vec::new();
+    if let Some(pid) = core_pid.filter(|&p| p != process::id()) {
+        targets.push(StopTarget {
+            pid,
+            executable: "safebox-core",
+            expected_starttime: core_starttime,
+            required_arg: None,
+            forbidden_arg: Some("stop"),
+            require_scope: false,
+        });
+    }
+    if let Some(pid) = bwrap_pid {
+        let scope_member = process_in_safebox_scope_at(proc_root, pid);
+        targets.push(StopTarget {
+            pid,
+            executable: "bwrap",
+            expected_starttime: None,
+            required_arg: if scope_member {
+                None
+            } else {
+                Some("safebox-sandbox".into())
+            },
+            forbidden_arg: None,
+            require_scope: scope_member,
+        });
+    }
+    if let Some(pid) = xephyr_pid {
+        targets.push(StopTarget {
+            pid,
+            executable: "Xephyr",
+            expected_starttime: xephyr_starttime,
+            required_arg: display.clone(),
+            forbidden_arg: None,
+            require_scope: false,
+        });
+    }
+
+    let mut live_targets: Vec<StopTarget> = targets
+        .into_iter()
+        .filter(|target| {
+            if !target.is_alive(proc_root) {
+                return false;
+            }
+            if target.executable == "bwrap" {
+                if let (Some(core_ts), Some(bwrap_ts)) =
+                    (core_starttime, read_proc_starttime(proc_root, target.pid))
+                {
+                    return bwrap_ts >= core_ts;
+                }
+            }
+            true
+        })
+        .collect();
+
+    if live_targets.is_empty() {
+        let had_stale_files = paths.state_json.exists()
+            || paths.bwrap_json.exists()
+            || paths.pid_file.exists()
+            || paths.imported_file.exists()
+            || paths.engine_heartbeat.exists()
+            || paths.desktop_heartbeat.exists();
+        if had_stale_files {
+            eprintln!("[BİLGİ] Eski veya kimliği doğrulanamayan oturum kalıntıları temizleniyor.");
+            cleanup_runtime_artifacts(paths);
+        }
         println!("No active SafeBox session. / Aktif SafeBox oturumu yok.");
         return sys::EXIT_OK;
     }
 
     let mut terminated = kill_sandbox_scope(false);
-    if let Some(pid) = core_pid.filter(|pid| process_has_executable(*pid, "safebox-core")) {
-        terminated |= signal_named_process(pid, "safebox-core", false);
+    for target in &live_targets {
+        terminated |= target.signal(proc_root, false);
     }
 
-    let mut all_stopped = true;
-    for (pid, executable) in [
-        (bwrap_pid, "bwrap"),
-        (xephyr_pid, "Xephyr"),
-        (core_pid, "safebox-core"),
-    ] {
-        let Some(pid) = pid else { continue };
-        if !process_has_executable(pid, executable) {
-            continue;
-        }
-        if !wait_named_process_exit(pid, executable, Duration::from_secs(3)) {
-            terminated |= signal_named_process(pid, executable, true);
-            if !wait_named_process_exit(pid, executable, Duration::from_secs(1)) {
-                all_stopped = false;
-                eprintln!(
-                    "[ERROR] Could not terminate {executable} process {pid}. / {executable} süreci {pid} sonlandırılamadı."
-                );
+    if !wait_targets_exit(proc_root, &live_targets, STOP_SIGTERM_WAIT) {
+        for target in &live_targets {
+            if target.is_alive(proc_root) {
+                terminated |= target.signal(proc_root, true);
             }
         }
+        let _ = kill_sandbox_scope(true);
     }
-    let _ = kill_sandbox_scope(true);
 
-    if !all_stopped {
+    let all_stopped = wait_targets_exit(proc_root, &live_targets, STOP_SIGKILL_WAIT);
+    live_targets.retain(|target| target.is_alive(proc_root));
+
+    if !all_stopped || !live_targets.is_empty() {
+        for survivor in &live_targets {
+            eprintln!(
+                "[ERROR] Could not terminate {} process {}. / {} süreci {} sonlandırılamadı.",
+                survivor.executable, survivor.pid, survivor.executable, survivor.pid
+            );
+        }
         eprintln!(
             "[ERROR] SafeBox emergency stop did not terminate every process. / SafeBox acil durdurması tüm süreçleri sonlandıramadı."
         );
@@ -1927,6 +2393,7 @@ fn stop_active_sandbox(paths: &RuntimePaths) -> i32 {
         );
         return 1;
     }
+    cleanup_runtime_artifacts(paths);
     println!("SafeBox session stopped. / SafeBox oturumu durduruldu.");
     sys::EXIT_OK
 }
@@ -1977,20 +2444,7 @@ mod tests {
             .join("../../usr/share/safebox")
             .canonicalize()
             .unwrap();
-        let paths = RuntimePaths {
-            log_dir: tmp.clone(),
-            proc_mock_dir: tmp.join("mock_proc"),
-            sys_mock_dir: tmp.join("mock_sys"),
-            etc_mock_dir: tmp.join("mock_etc"),
-            engine_log: tmp.join("engine.log"),
-            runtime_dir: tmp.join("run"),
-            lock_file: tmp.join("run/safebox.lock"),
-            pid_file: tmp.join("run/safebox-core.pid"),
-            bwrap_json: tmp.join("run/safebox-bwrap.json"),
-            state_json: tmp.join("run/safebox-state.json"),
-            seccomp_bpf: tmp.join("run/safebox-seccomp.bpf"),
-            xephyr_closed_flag: tmp.join("run/xephyr-closed"),
-        };
+        let paths = RuntimePaths::for_test_base(&tmp);
         let cfg = SandboxConfig {
             mode: SandboxMode::Rootfs,
             desktop: DesktopEnvironment::Cinnamon,
@@ -2026,20 +2480,7 @@ mod tests {
             .join("../../usr/share/safebox")
             .canonicalize()
             .unwrap();
-        let paths = RuntimePaths {
-            log_dir: tmp.clone(),
-            proc_mock_dir: tmp.join("mock_proc"),
-            sys_mock_dir: tmp.join("mock_sys"),
-            etc_mock_dir: tmp.join("mock_etc"),
-            engine_log: tmp.join("engine.log"),
-            runtime_dir: tmp.join("run"),
-            lock_file: tmp.join("run/safebox.lock"),
-            pid_file: tmp.join("run/safebox-core.pid"),
-            bwrap_json: tmp.join("run/safebox-bwrap.json"),
-            state_json: tmp.join("run/safebox-state.json"),
-            seccomp_bpf: tmp.join("run/safebox-seccomp.bpf"),
-            xephyr_closed_flag: tmp.join("run/xephyr-closed"),
-        };
+        let paths = RuntimePaths::for_test_base(&tmp);
         let cfg = SandboxConfig {
             mode: SandboxMode::Host,
             desktop: DesktopEnvironment::Auto,
@@ -2120,20 +2561,7 @@ mod tests {
         fs::create_dir_all(tmp.join("run")).unwrap();
         let source = tmp.join("suspicious sample.txt");
         fs::write(&source, b"sample contents").unwrap();
-        let paths = RuntimePaths {
-            log_dir: tmp.clone(),
-            proc_mock_dir: tmp.join("mock_proc"),
-            sys_mock_dir: tmp.join("mock_sys"),
-            etc_mock_dir: tmp.join("mock_etc"),
-            engine_log: tmp.join("engine.log"),
-            runtime_dir: tmp.join("run"),
-            lock_file: tmp.join("run/safebox.lock"),
-            pid_file: tmp.join("run/safebox-core.pid"),
-            bwrap_json: tmp.join("run/safebox-bwrap.json"),
-            state_json: tmp.join("run/safebox-state.json"),
-            seccomp_bpf: tmp.join("run/safebox-seccomp.bpf"),
-            xephyr_closed_flag: tmp.join("run/xephyr-closed"),
-        };
+        let paths = RuntimePaths::for_test_base(&tmp);
         let staged = stage_import_file(&source, &paths).unwrap();
         assert_eq!(fs::read(&staged).unwrap(), b"sample contents");
         assert!(stage_import_file(&tmp, &paths).is_err());
@@ -2236,20 +2664,7 @@ mod tests {
         let proc_root = tmp.join("proc");
         let cgroup_root = tmp.join("cgroup");
         fs::create_dir_all(proc_root.join("4242")).unwrap();
-        let paths = RuntimePaths {
-            log_dir: tmp.clone(),
-            proc_mock_dir: tmp.join("mock_proc"),
-            sys_mock_dir: tmp.join("mock_sys"),
-            etc_mock_dir: tmp.join("mock_etc"),
-            engine_log: tmp.join("engine.log"),
-            runtime_dir: tmp.join("run"),
-            lock_file: tmp.join("run/safebox.lock"),
-            pid_file: tmp.join("run/safebox-core.pid"),
-            bwrap_json: tmp.join("run/safebox-bwrap.json"),
-            state_json: tmp.join("run/safebox-state.json"),
-            seccomp_bpf: tmp.join("run/safebox-seccomp.bpf"),
-            xephyr_closed_flag: tmp.join("run/xephyr-closed"),
-        };
+        let paths = RuntimePaths::for_test_base(&tmp);
 
         let rootfs = tmp.join("rootfs");
         let idle = build_status_json_payload(&paths, &rootfs, &proc_root, &cgroup_root);
@@ -2307,20 +2722,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("safebox_unit_stop_{}", process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("run")).unwrap();
-        let paths = RuntimePaths {
-            log_dir: tmp.clone(),
-            proc_mock_dir: tmp.join("mock_proc"),
-            sys_mock_dir: tmp.join("mock_sys"),
-            etc_mock_dir: tmp.join("mock_etc"),
-            engine_log: tmp.join("engine.log"),
-            runtime_dir: tmp.join("run"),
-            lock_file: tmp.join("run/safebox.lock"),
-            pid_file: tmp.join("run/safebox-core.pid"),
-            bwrap_json: tmp.join("run/safebox-bwrap.json"),
-            state_json: tmp.join("run/safebox-state.json"),
-            seccomp_bpf: tmp.join("run/safebox-seccomp.bpf"),
-            xephyr_closed_flag: tmp.join("run/xephyr-closed"),
-        };
+        let paths = RuntimePaths::for_test_base(&tmp);
         assert_eq!(stop_active_sandbox(&paths), sys::EXIT_OK);
         let _ = fs::remove_dir_all(tmp);
     }
@@ -2397,6 +2799,284 @@ mod tests {
         remove_display_files_if_owned(&lock, &socket, 1234);
         assert!(!lock.exists());
         assert!(!socket.exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn watchdog_distinguishes_engine_xephyr_and_frozen_desktop_and_rejects_pid_reuse() {
+        let tmp = std::env::temp_dir().join(format!("safebox_unit_watchdog_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = RuntimePaths::for_test_base(&tmp);
+        fs::create_dir_all(&paths.runtime_dir).unwrap();
+        let proc_root = tmp.join("proc");
+        let cgroup_root = tmp.join("cgroup");
+        fs::create_dir_all(proc_root.join("4242")).unwrap();
+        fs::create_dir_all(proc_root.join("4000")).unwrap();
+        fs::create_dir_all(proc_root.join("4001")).unwrap();
+
+        std::os::unix::fs::symlink("/usr/bin/bwrap", proc_root.join("4242/exe")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/safebox-core", proc_root.join("4000/exe")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/Xephyr", proc_root.join("4001/exe")).unwrap();
+        let mkstat = |comm: &str, state: char, starttime: u64| {
+            let mut line = format!("1 ({comm}) {state} ");
+            for _ in 1..19 {
+                line.push_str("0 ");
+            }
+            line.push_str(&format!("{starttime} 0 0\n"));
+            line
+        };
+        fs::write(
+            proc_root.join("4000/stat"),
+            mkstat("safebox-core", 'S', 100),
+        )
+        .unwrap();
+        fs::write(proc_root.join("4001/stat"), mkstat("Xephyr", 'S', 110)).unwrap();
+        fs::write(proc_root.join("4001/cmdline"), b"/usr/bin/Xephyr\0:10\0").unwrap();
+        fs::write(proc_root.join("4242/stat"), mkstat("bwrap", 'S', 120)).unwrap();
+        fs::write(
+            proc_root.join("4242/cgroup"),
+            "0::/user.slice/safebox-app.scope\n",
+        )
+        .unwrap();
+
+        fs::write(&paths.bwrap_json, r#"{"child-pid": 4242}"#).unwrap();
+        fs::write(
+            &paths.state_json,
+            r#"{"core_pid": 4000, "core_starttime": 100, "xephyr_pid": 4001, "xephyr_starttime": 110, "display": ":10", "ram_gb": 4, "cpu_cores": 2, "resolution": "1366x768", "share_folder": false, "audio": false, "net": false, "seccomp": true}"#,
+        )
+        .unwrap();
+        fs::write(&paths.engine_heartbeat, b"alive\n").unwrap();
+        fs::write(&paths.desktop_heartbeat, b"alive\n").unwrap();
+
+        let rootfs = tmp.join("rootfs");
+        let healthy = build_status_json_payload(&paths, &rootfs, &proc_root, &cgroup_root);
+        assert_eq!(
+            extract_json_string(&healthy, "health_state"),
+            Some("healthy".into())
+        );
+        assert_eq!(extract_json_bool(&healthy, "engine_alive"), Some(true));
+        assert_eq!(extract_json_bool(&healthy, "xephyr_alive"), Some(true));
+        assert_eq!(extract_json_bool(&healthy, "bwrap_alive"), Some(true));
+        assert_eq!(
+            extract_json_bool(&healthy, "desktop_responsive"),
+            Some(true)
+        );
+
+        // Engine alive while Xephyr stopped ('T') -> frozen desktop (distinct from dead Xephyr)
+        fs::write(proc_root.join("4001/stat"), mkstat("Xephyr", 'T', 110)).unwrap();
+        let frozen = build_status_json_payload(&paths, &rootfs, &proc_root, &cgroup_root);
+        assert_eq!(
+            extract_json_string(&frozen, "health_state"),
+            Some("desktop_unresponsive".into())
+        );
+        assert_eq!(extract_json_bool(&frozen, "engine_alive"), Some(true));
+        assert_eq!(extract_json_bool(&frozen, "xephyr_alive"), Some(true));
+        assert_eq!(
+            extract_json_bool(&frozen, "desktop_responsive"),
+            Some(false)
+        );
+
+        // Reused Xephyr PID (different starttime) -> Xephyr dead
+        fs::write(proc_root.join("4001/stat"), mkstat("Xephyr", 'S', 999)).unwrap();
+        let reused_x = build_status_json_payload(&paths, &rootfs, &proc_root, &cgroup_root);
+        assert_eq!(extract_json_bool(&reused_x, "xephyr_alive"), Some(false));
+        assert_eq!(
+            extract_json_string(&reused_x, "health_state"),
+            Some("xephyr_dead".into())
+        );
+
+        // bwrap dead while engine & Xephyr alive -> degraded
+        fs::write(proc_root.join("4001/stat"), mkstat("Xephyr", 'S', 110)).unwrap();
+        fs::remove_dir_all(proc_root.join("4242")).unwrap();
+        let bwrap_dead = build_status_json_payload(&paths, &rootfs, &proc_root, &cgroup_root);
+        assert_eq!(extract_json_bool(&bwrap_dead, "running"), Some(true));
+        assert_eq!(extract_json_bool(&bwrap_dead, "bwrap_alive"), Some(false));
+        assert_eq!(extract_json_bool(&bwrap_dead, "engine_alive"), Some(true));
+        assert_eq!(
+            extract_json_string(&bwrap_dead, "health_state"),
+            Some("degraded".into())
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn import_file_hardening_limits_cleanup_special_chars_and_reuse() {
+        let tmp = std::env::temp_dir().join(format!("safebox_import_hard_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let paths = RuntimePaths::for_test_base(&tmp);
+
+        // Missing file & directory rejected
+        assert!(stage_import_file(&tmp.join("missing.txt"), &paths).is_err());
+        assert!(stage_import_file(&tmp, &paths).is_err());
+
+        // Special characters supported & mounted read-only under /home/safebox/Imported
+        let special = tmp.join("odd 'name\" $(id) [2] & üğşçö.txt");
+        fs::write(&special, b"first import payload").unwrap();
+        let staged1 = stage_import_file(&special, &paths).unwrap();
+        assert_eq!(fs::read(&staged1).unwrap(), b"first import payload");
+        assert_eq!(
+            fs::metadata(&staged1).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+
+        // Oversized check rejects > MAX_IMPORT_FILE_BYTES without creating staged artifacts
+        let fresh_paths = RuntimePaths::for_test_base(&tmp.join("fresh"));
+        let oversized = tmp.join("too_big.bin");
+        let f = File::create(&oversized).unwrap();
+        f.set_len(MAX_IMPORT_FILE_BYTES + 1).unwrap();
+        let oversize_err = stage_import_file(&oversized, &fresh_paths).unwrap_err();
+        assert!(oversize_err.contains("exceeds maximum allowed size"));
+        assert!(!fresh_paths.imported_file.exists());
+        assert!(!fresh_paths.imported_file_tmp.exists());
+
+        // Insufficient disk space check rejects BEFORE copying
+        let small2 = tmp.join("second_file.txt");
+        fs::write(&small2, b"second import payload").unwrap();
+        let space_err = stage_import_file_with_limits(&small2, &fresh_paths, 1024, 1024, Some(512))
+            .unwrap_err();
+        assert!(space_err.contains("Insufficient free disk space"));
+        assert!(!fresh_paths.imported_file.exists());
+        assert!(!fresh_paths.imported_file_tmp.exists());
+
+        // Partial/failed copy (simulated via read cap overflow or unwritable tmp) removes temp/staged copy
+        fs::create_dir_all(&fresh_paths.runtime_dir).unwrap();
+        fs::write(&fresh_paths.imported_file_tmp, b"partial-stale").unwrap();
+        // Force OpenOptions/write failure or read overflow by racing a growing file simulation via symlink-free small max
+        let copy_fail = stage_import_file_with_limits(&small2, &fresh_paths, 4, 0, Some(4096));
+        assert!(copy_fail.is_err());
+        assert!(!fresh_paths.imported_file.exists());
+
+        // Sequential second staging cleanly replaces previous copy and cleans up on RuntimeGuard drop
+        let staged2 = stage_import_file(&small2, &paths).unwrap();
+        assert_eq!(fs::read(&staged2).unwrap(), b"second import payload");
+        let mut guard = RuntimeGuard::new(paths.clone());
+        guard.session_started = true;
+        guard.cleanup();
+        assert!(!paths.imported_file.exists());
+        assert!(!paths.imported_file_tmp.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn emergency_stop_rejects_pid_reuse_cleans_stale_state_and_handles_concurrent_calls() {
+        let tmp = std::env::temp_dir().join(format!("safebox_stop_reuse_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = RuntimePaths::for_test_base(&tmp);
+        fs::create_dir_all(&paths.runtime_dir).unwrap();
+        let proc_root = tmp.join("proc");
+
+        // Spawn an unrelated benign process that MUST NOT be killed when its PID is forged/reused
+        let mut bystander = Command::new("sleep").arg("20").spawn().unwrap();
+        let bystander_pid = bystander.id();
+        fs::create_dir_all(proc_root.join(bystander_pid.to_string())).unwrap();
+        std::os::unix::fs::symlink(
+            "/usr/bin/safebox-core",
+            proc_root.join(format!("{bystander_pid}/exe")),
+        )
+        .unwrap();
+        let real_start = read_proc_starttime(Path::new("/proc"), bystander_pid).unwrap();
+        fs::write(
+            proc_root.join(format!("{bystander_pid}/stat")),
+            format!(
+                "{bystander_pid} (safebox-core) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 {real_start} 0 0\n"
+            ),
+        )
+        .unwrap();
+
+        // State points to bystander PID with a DIFFERENT starttime (simulating PID reuse)
+        fs::write(
+            &paths.state_json,
+            format!(
+                "{{\"core_pid\": {bystander_pid}, \"core_starttime\": {}}}",
+                real_start + 500
+            ),
+        )
+        .unwrap();
+        fs::write(&paths.pid_file, format!("{bystander_pid}\n")).unwrap();
+        fs::write(&paths.imported_file, b"stale").unwrap();
+
+        // Concurrent duplicate stop calls both succeed cleanly and clean stale files without touching bystander
+        let (rc1, rc2) = thread::scope(|s| {
+            let h1 = s.spawn(|| stop_active_sandbox_with_proc(&paths, &proc_root));
+            let h2 = s.spawn(|| stop_active_sandbox_with_proc(&paths, &proc_root));
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        assert_eq!(rc1, sys::EXIT_OK);
+        assert_eq!(rc2, sys::EXIT_OK);
+        assert!(matches!(bystander.try_wait(), Ok(None)));
+        assert!(!paths.state_json.exists());
+        assert!(!paths.pid_file.exists());
+        assert!(!paths.imported_file.exists());
+
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn host_mounts_reject_sensitive_etc_and_run_symlink_escapes() {
+        let tmp = std::env::temp_dir().join(format!("safebox_host_escape_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        for path in [
+            "usr",
+            "bin",
+            "sbin",
+            "lib",
+            "etc/ssl/certs",
+            "etc/ssl/private",
+            "etc/sudoers.d",
+            "etc/ssh",
+            "home/victim",
+            "run/user/1000",
+            "run/systemd/resolve",
+        ] {
+            fs::create_dir_all(tmp.join(path)).unwrap();
+        }
+        fs::write(tmp.join("home/victim/secret"), "SECRET").unwrap();
+        fs::write(tmp.join("etc/shadow-"), "root:*:19000:0:99999:7:::\n").unwrap();
+        fs::write(tmp.join("run/user/1000/secret"), "TOKEN").unwrap();
+        fs::write(
+            tmp.join("run/systemd/resolve/stub-resolv.conf"),
+            "nameserver 127.0.0.53\n",
+        )
+        .unwrap();
+
+        // Symlink /etc/hosts -> /etc/shadow- and /etc/xdg -> /home/victim and /etc/resolv.conf -> /run/user/1000/secret
+        std::os::unix::fs::symlink(tmp.join("etc/shadow-"), tmp.join("etc/hosts")).unwrap();
+        std::os::unix::fs::symlink(tmp.join("home/victim"), tmp.join("etc/xdg")).unwrap();
+        std::os::unix::fs::symlink(
+            tmp.join("run/user/1000/secret"),
+            tmp.join("etc/resolv.conf"),
+        )
+        .unwrap();
+
+        let args = build_host_mount_args(&tmp, true).unwrap();
+        for forbidden in ["/etc/hosts", "/etc/xdg", "/etc/resolv.conf"] {
+            assert!(
+                !args.windows(3).any(|w| w[2] == forbidden),
+                "escaped symlink was mounted at {forbidden}: {args:?}"
+            );
+        }
+        // Readable /etc/ssl/private on host is masked with --tmpfs
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--tmpfs", "/etc/ssl/private"]));
+
+        // Valid /etc/resolv.conf -> /run/systemd/resolve/stub-resolv.conf is mounted only when network=true
+        let _ = fs::remove_file(tmp.join("etc/resolv.conf"));
+        std::os::unix::fs::symlink(
+            tmp.join("run/systemd/resolve/stub-resolv.conf"),
+            tmp.join("etc/resolv.conf"),
+        )
+        .unwrap();
+        let net_off = build_host_mount_args(&tmp, false).unwrap();
+        assert!(!net_off.iter().any(|a| a == "/etc/resolv.conf"));
+        let net_on = build_host_mount_args(&tmp, true).unwrap();
+        assert!(net_on.windows(3).any(|w| w[2] == "/etc/resolv.conf"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

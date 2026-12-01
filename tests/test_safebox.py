@@ -210,6 +210,110 @@ class TestSafeBoxStatusHelpers(unittest.TestCase):
         self.assertTrue(is_stale({"running": True, "watchdog_age_secs": 15}))
         self.assertTrue(is_stale({"running": True, "watchdog_age_secs": None}))
 
+    def test_watchdog_hysteresis_distinguishes_engine_xephyr_and_frozen_desktop(self):
+        assess = safebox_gui_state.assess_watchdog_health
+        # Single transient engine spike enters 'checking' without tripping alert
+        state, strikes, bad, reason = assess(
+            {"running": True, "watchdog_age_secs": 15, "xephyr_alive": True},
+            enabled=True,
+            previous_strikes=0,
+        )
+        self.assertEqual((state, strikes, bad, reason), ("checking", 1, False, None))
+        # Second consecutive poll confirms engine unresponsive
+        state, strikes, bad, reason = assess(
+            {"running": True, "watchdog_age_secs": 17, "xephyr_alive": True},
+            enabled=True,
+            previous_strikes=strikes,
+        )
+        self.assertEqual(
+            (state, strikes, bad, reason),
+            ("engine_unresponsive", 2, True, "status_unresponsive"),
+        )
+        # Engine alive + desktop frozen
+        state, strikes, bad, reason = assess(
+            {
+                "running": True,
+                "watchdog_age_secs": 1,
+                "xephyr_alive": True,
+                "desktop_responsive": False,
+            },
+            enabled=True,
+            previous_strikes=1,
+        )
+        self.assertEqual(
+            (state, strikes, bad, reason),
+            ("desktop_unresponsive", 2, True, "status_desktop_unresponsive"),
+        )
+        # Dead Xephyr trips immediately without requiring 2 strikes
+        state, strikes, bad, reason = assess(
+            {"running": True, "watchdog_age_secs": 0, "xephyr_alive": False},
+            enabled=True,
+            previous_strikes=0,
+        )
+        self.assertEqual((state, bad, reason), ("xephyr_dead", True, "status_xephyr_dead"))
+
+    def test_gui_watchdog_logs_transitions_once_and_never_auto_kills(self):
+        gui = safebox_gui.SafeBoxGUI.__new__(safebox_gui.SafeBoxGUI)
+        gui.language = "en"
+        gui.watchdog_enabled = True
+        gui._watchdog_strikes = 0
+        gui._watchdog_state = "idle"
+        gui._watchdog_unresponsive = False
+        gui._watchdog_reason_key = None
+        gui._status_data = {}
+        gui.console_view = object()
+        gui._stop_sandbox = mock.Mock()
+        logs = []
+        gui.append_log = lambda text, is_error=False: logs.append((text, is_error))
+
+        frozen = {
+            "running": True,
+            "watchdog_age_secs": 1,
+            "xephyr_alive": True,
+            "desktop_responsive": False,
+        }
+        gui._advance_watchdog_state(frozen)
+        self.assertEqual(logs, [])
+        gui._advance_watchdog_state(frozen)
+        gui._advance_watchdog_state(frozen)
+        self.assertEqual(len(logs), 1)
+        self.assertTrue(logs[0][1])
+        self.assertIn("Desktop session unresponsive", logs[0][0])
+
+        gui._advance_watchdog_state(
+            {"running": True, "watchdog_age_secs": 0, "xephyr_alive": True, "desktop_responsive": True}
+        )
+        self.assertEqual(len(logs), 2)
+        self.assertFalse(logs[1][1])
+        gui._stop_sandbox.assert_not_called()
+
+    def test_gui_import_file_preflight_validation(self):
+        validate = safebox_gui_state.validate_import_file_candidate
+        with tempfile.TemporaryDirectory() as td:
+            small = os.path.join(td, "note '1'.txt")
+            with open(small, "wb") as fh:
+                fh.write(b"ok")
+            self.assertEqual(validate(small, running=False), (True, None, {}))
+            self.assertEqual(
+                validate(small, running=True),
+                (False, "import_file_running_error", {}),
+            )
+            self.assertEqual(
+                validate(os.path.join(td, "missing"), running=False),
+                (False, "import_file_invalid_error", {}),
+            )
+            self.assertEqual(
+                validate(td, running=False),
+                (False, "import_file_invalid_error", {}),
+            )
+            oversized = os.path.join(td, "big.bin")
+            with open(oversized, "wb") as fh:
+                fh.write(b"12345")
+            self.assertEqual(
+                validate(oversized, running=False, max_bytes=4),
+                (False, "import_file_too_large", {"name": "big.bin"}),
+            )
+
     def test_status_refresh_runs_query_in_background_and_applies_on_idle(self):
         gui = safebox_gui.SafeBoxGUI.__new__(safebox_gui.SafeBoxGUI)
         gui._status_refresh_pending = False

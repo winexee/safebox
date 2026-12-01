@@ -32,6 +32,104 @@ fn create_fake_rootfs(rootfs: &Path) {
     make_executable(&rootfs.join("usr/bin/cinnamon"), "#!/bin/sh\nexit 0\n");
 }
 
+fn ensure_bwrap_available() -> bool {
+    let require_bwrap = std::env::var_os("SAFEBOX_REQUIRE_SECCOMP_BWRAP").is_some();
+    let probe = Command::new("bwrap")
+        .args([
+            "--unshare-user",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "/bin/true",
+        ])
+        .output();
+    match probe {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            eprintln!(
+                "SKIPPED: Bubblewrap/namespace probe unavailable: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                !require_bwrap,
+                "CI requires working user namespaces and Bubblewrap"
+            );
+            false
+        }
+        Err(_) => {
+            eprintln!("SKIPPED: bubblewrap unavailable");
+            assert!(!require_bwrap, "CI requires bubblewrap");
+            false
+        }
+    }
+}
+
+fn compile_mock_xephyr(dest: &Path) {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let src = dest.with_extension("rs");
+    fs::write(
+        &src,
+        r#"
+use std::env;
+use std::fs;
+use std::thread;
+use std::time::Duration;
+
+extern "C" {
+    fn signal(sig: i32, handler: usize) -> usize;
+}
+
+fn main() {
+    if env::var_os("MOCK_XEPHYR_IGNORE_TERM").is_some_and(|v| v == "1") {
+        unsafe { signal(15, 1); } // SIG_IGN for SIGTERM
+    }
+    let args: Vec<String> = env::args().skip(1).collect();
+    if let Some(disp) = args.first().and_then(|s| s.strip_prefix(':')) {
+        let _ = fs::write(format!("/tmp/.X{disp}-lock"), format!("{}\n", std::process::id()));
+        let _ = fs::create_dir_all("/tmp/.X11-unix");
+        let _ = fs::write(format!("/tmp/.X11-unix/X{disp}"), b"");
+    }
+    loop {
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+"#,
+    )
+    .unwrap();
+    let out = Command::new("rustc")
+        .args([src.to_str().unwrap(), "-o", dest.to_str().unwrap()])
+        .output()
+        .expect("invoke rustc for mock Xephyr");
+    assert!(
+        out.status.success(),
+        "rustc mock Xephyr failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = fs::remove_file(src);
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path);
+        } else {
+            fs::copy(&src_path, &dst_path).unwrap();
+            let perms = fs::metadata(&src_path).unwrap().permissions();
+            fs::set_permissions(&dst_path, perms).unwrap();
+        }
+    }
+}
+
 #[test]
 fn cli_help_version_and_invalid_inputs() {
     let bin = bin_path();
@@ -120,28 +218,7 @@ fn cli_help_version_and_invalid_inputs() {
 fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
     // Run inside bwrap user+mount namespace with tmpfs /tmp so mock Xephyr sockets
     // never collide with host /tmp/.X11-unix.
-    let probe = Command::new("bwrap")
-        .args([
-            "--unshare-user",
-            "--ro-bind",
-            "/",
-            "/",
-            "--dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "/bin/true",
-        ])
-        .output();
-    let Ok(probe_out) = probe else {
-        eprintln!("SKIPPED: bubblewrap unavailable");
-        return;
-    };
-    if !probe_out.status.success() {
-        eprintln!(
-            "SKIPPED: Bubblewrap/namespace probe unavailable: {}",
-            String::from_utf8_lossy(&probe_out.stderr)
-        );
+    if !ensure_bwrap_available() {
         return;
     }
 
@@ -322,6 +399,396 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
     );
     let out3 = run_in_bwrap(&[], &flock_script);
     assert_eq!(out3.status.code(), Some(106));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn real_host_ro_seccomp_import_and_concurrent_session_isolation() {
+    // Real kernel Bubblewrap + Host Read-Only + Seccomp BPF + --import-file integration test.
+    if !ensure_bwrap_available() {
+        return;
+    }
+    let tmp = std::env::temp_dir().join(format!("safebox_real_host_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let home = tmp.join("home");
+    let xdg = tmp.join("xdg");
+    let mock_bin = tmp.join("mock_bin");
+    let share_dir = tmp.join("share");
+    fs::create_dir_all(home.join("SafeBox-Paylasim")).unwrap();
+    fs::create_dir_all(&xdg).unwrap();
+    fs::write(home.join("host_secret.txt"), b"DO_NOT_LEAK").unwrap();
+    fs::write(
+        home.join("SafeBox-Paylasim/shared_secret.txt"),
+        b"SHARE_OFF_MUST_HIDE",
+    )
+    .unwrap();
+
+    let import_name = "odd 'name\" $(id) & üğşçö.txt";
+    let import_src = tmp.join(import_name);
+    let second_import = tmp.join("second_import.txt");
+    fs::write(&import_src, b"IMPORTED_SAFEBOX_PAYLOAD").unwrap();
+    fs::write(&second_import, b"SECOND_SHOULD_NOT_OVERWRITE").unwrap();
+
+    copy_dir_recursive(&repo_share_dir(), &share_dir);
+    make_executable(
+        &share_dir.join("guest-init"),
+        &format!(
+            r#"#!/usr/bin/env python3
+import ctypes, errno, os, platform, socket, subprocess, time
+
+# 1. Host home, /root, and /etc/shadow must be absent/inaccessible
+assert os.listdir("/home") == ["safebox"], os.listdir("/home")
+assert not os.path.exists({host_secret:?}), "host HOME leaked into guest"
+assert not os.path.exists("/root") or os.listdir("/root") == []
+for secret in ("/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/ssh"):
+    assert not os.path.exists(secret), f"sensitive file exposed: {{secret}}"
+assert not os.path.exists("/home/safebox/Paylasim/shared_secret.txt")
+assert os.environ.get("SAFEBOX_SHARE") == "0"
+
+# 2. Read-only system enforcement (/usr)
+try:
+    with open("/usr/bin/safebox-ro-write-test", "w") as f:
+        f.write("bad")
+    raise AssertionError("/usr must be read-only")
+except OSError:
+    pass
+
+# 3. Imported file readability, special-character filename, and read-only enforcement
+imp_path = os.path.join("/home/safebox/Imported", "odd 'name\" $(id) & üğşçö.txt")
+assert open(imp_path, "rb").read() == b"IMPORTED_SAFEBOX_PAYLOAD"
+try:
+    with open(imp_path, "ab") as f:
+        f.write(b"mutated")
+    raise AssertionError("imported file must be mounted read-only")
+except OSError as err:
+    assert err.errno in (errno.EROFS, errno.EACCES, errno.EPERM), err
+
+# 4. Network and audio isolation when disabled
+assert not os.path.exists("/etc/resolv.conf")
+assert "PULSE_SERVER" not in os.environ
+assert "PIPEWIRE_REMOTE" not in os.environ
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    sock.connect(("198.51.100.1", 53))
+    raise AssertionError("external UDP connect should fail under --unshare-net")
+except OSError as err:
+    assert err.errno in (errno.ENETUNREACH, errno.EACCES, errno.EPERM), err
+finally:
+    sock.close()
+
+# 5. Kernel Seccomp BPF enforcement (NoNewPrivs=1, Seccomp=2, unshare/mount denied, fork ok)
+st = dict(line.split(":", 1) for line in open("/proc/self/status") if ":" in line)
+assert st["NoNewPrivs"].strip() == "1"
+assert st["Seccomp"].strip() == "2"
+libc = ctypes.CDLL(None, use_errno=True)
+unshare_nr = {{"x86_64": 272, "aarch64": 97}}[platform.machine().lower()]
+mount_nr = {{"x86_64": 165, "aarch64": 40}}[platform.machine().lower()]
+for nr in (unshare_nr, mount_nr):
+    ctypes.set_errno(0)
+    rc = libc.syscall(nr, 0, 0, 0, 0, 0, 0)
+    assert rc == -1 and ctypes.get_errno() == errno.EPERM, (nr, rc, ctypes.get_errno())
+
+subprocess.run(["/bin/true"], check=True)
+time.sleep(1.5)
+print("REAL_HOST_RO_SECCOMP_IMPORT_OK", flush=True)
+"#,
+            host_secret = home.join("host_secret.txt").to_string_lossy()
+        ),
+    );
+
+    compile_mock_xephyr(&mock_bin.join("Xephyr"));
+    make_executable(
+        &mock_bin.join("xlsclients"),
+        "#!/usr/bin/env bash\nexit 0\n",
+    );
+    make_executable(&mock_bin.join("systemctl"), "#!/usr/bin/env bash\nexit 0\n");
+    make_executable(
+        &mock_bin.join("systemd-run"),
+        "#!/usr/bin/env bash\n\
+         while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--exec-bwrap\" ] && [[ \"$1\" != *\"safebox-core\" ]]; do shift; done\n\
+         exec \"$@\"\n",
+    );
+
+    let bin = bin_path();
+    let script = format!(
+        "\"{bin}\" --mode host --share-dir \"{share}\" --import-file \"$IMP1\" 2 1 1280x720 0 0 0 1 &\n\
+         FIRST_PID=$!\n\
+         for _ in $(seq 1 40); do\n\
+           [ -f \"{rt}/safebox-state.json\" ] && [ -f \"{rt}/safebox-imported-file\" ] && break\n\
+           sleep 0.1\n\
+         done\n\
+         \"{bin}\" --mode host --share-dir \"{share}\" --import-file \"$IMP2\" 2 1 1280x720 0 0 0 1 || SECOND_RC=$?\n\
+         SECOND_RC=${{SECOND_RC:-0}}\n\
+         STAGED_CHECK=$(cat \"{rt}/safebox-imported-file\")\n\
+         wait $FIRST_PID\n\
+         FIRST_RC=$?\n\
+         echo \"SECOND_RC=$SECOND_RC FIRST_RC=$FIRST_RC STAGED=$STAGED_CHECK\"\n\
+         test \"$SECOND_RC\" -eq 106\n\
+         test \"$FIRST_RC\" -eq 0\n\
+         test \"$STAGED_CHECK\" = \"IMPORTED_SAFEBOX_PAYLOAD\"\n",
+        bin = bin.display(),
+        share = share_dir.display(),
+        rt = xdg.join("safebox").display(),
+    );
+
+    let out = Command::new("bwrap")
+        .args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--dir",
+            "/tmp/.X11-unix",
+            "--bind",
+            tmp.to_str().unwrap(),
+            tmp.to_str().unwrap(),
+            "--bind",
+            bin.parent().unwrap().to_str().unwrap(),
+            bin.parent().unwrap().to_str().unwrap(),
+            "--setenv",
+            "HOME",
+            home.to_str().unwrap(),
+            "--setenv",
+            "XDG_RUNTIME_DIR",
+            xdg.to_str().unwrap(),
+            "--setenv",
+            "IMP1",
+            import_src.to_str().unwrap(),
+            "--setenv",
+            "IMP2",
+            second_import.to_str().unwrap(),
+            "--setenv",
+            "PATH",
+            &format!("{}:/usr/bin:/bin", mock_bin.display()),
+            "/bin/bash",
+            "-ec",
+            &script,
+        ])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let log = fs::read_to_string(home.join(".local/share/safebox/safebox-engine.log"))
+        .unwrap_or_default();
+    assert!(
+        out.status.success(),
+        "real host RO test failed ({:?}): stdout={stdout}\nstderr={stderr}\nlog={log}",
+        out.status.code()
+    );
+    assert!(log.contains("REAL_HOST_RO_SECCOMP_IMPORT_OK"), "log={log}");
+    assert!(!xdg.join("safebox/safebox-imported-file").exists());
+    assert!(!xdg.join("safebox/.safebox-imported-file.tmp").exists());
+    assert!(!xdg.join("safebox/safebox-state.json").exists());
+    assert!(!xdg.join("safebox/safebox-heartbeat").exists());
+    assert!(!xdg.join("safebox/safebox-desktop-heartbeat").exists());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn emergency_kill_switch_end_to_end_matrix() {
+    if !ensure_bwrap_available() {
+        return;
+    }
+    let tmp = std::env::temp_dir().join(format!("safebox_kill_matrix_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let home = tmp.join("home");
+    let xdg = tmp.join("xdg");
+    let mock_bin = tmp.join("mock_bin");
+    let share_dir = repo_share_dir();
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&xdg).unwrap();
+    fs::create_dir_all(tmp.join("rootfs/bin")).unwrap();
+
+    compile_mock_xephyr(&mock_bin.join("Xephyr"));
+    make_executable(
+        &mock_bin.join("xlsclients"),
+        "#!/usr/bin/env bash\nexit 0\n",
+    );
+    make_executable(&mock_bin.join("systemctl"), "#!/usr/bin/env bash\nexit 0\n");
+    make_executable(
+        &mock_bin.join("systemd-run"),
+        "#!/usr/bin/env bash\n\
+         while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--exec-bwrap\" ] && [[ \"$1\" != *\"safebox-core\" ]]; do shift; done\n\
+         exec \"$@\"\n",
+    );
+    // Real executable `bwrap` stub? Keep real `/usr/bin/bwrap` OR a custom compiled/copied sleep?
+    // Real `/usr/bin/bwrap` runs `/bin/sh` sleeping inside a real user+pid namespace so `/proc/<pid>/exe` is real `bwrap`!
+    let custom_share = tmp.join("share");
+    copy_dir_recursive(&share_dir, &custom_share);
+    make_executable(
+        &custom_share.join("guest-init"),
+        "#!/bin/sh\n\
+         if [ \"${MOCK_IGNORE_TERM:-0}\" = \"1\" ]; then trap '' TERM; fi\n\
+         while true; do sleep 0.1; done\n",
+    );
+
+    let bin = bin_path();
+    let rt = xdg.join("safebox");
+    let script = format!(
+        r#"
+set -euo pipefail
+BIN="{bin}"
+SHARE="{share}"
+RT="{rt}"
+
+wait_ready() {{
+  for _ in $(seq 1 60); do
+    if [ -f "$RT/safebox-state.json" ] && [ -f "$RT/safebox-bwrap.json" ] && grep -q child-pid "$RT/safebox-bwrap.json"; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "Timed out waiting for session state" >&2
+  return 1
+}}
+
+assert_cleaned() {{
+  test ! -f "$RT/safebox-core.pid"
+  test ! -f "$RT/safebox-state.json"
+  test ! -f "$RT/safebox-bwrap.json"
+  test ! -f "$RT/safebox-heartbeat"
+  test ! -f "$RT/safebox-desktop-heartbeat"
+}}
+
+# 1. Stop with no active session
+"$BIN" stop
+
+# 2. Normal stop
+"$BIN" --mode host --share-dir "$SHARE" 2 1 1280x720 0 0 0 1 >/dev/null 2>&1 &
+EPID=$!
+wait_ready
+"$BIN" stop
+wait "$EPID" || true
+assert_cleaned
+
+# 3. Unresponsive stop (SIGTERM ignored -> SIGKILL escalation)
+MOCK_XEPHYR_IGNORE_TERM=1 MOCK_IGNORE_TERM=1 "$BIN" --mode host --share-dir "$SHARE" 2 1 1280x720 0 0 0 1 >/dev/null 2>&1 &
+EPID=$!
+wait_ready
+XPID=$(sed -n 's/.*"xephyr_pid": \([0-9]*\).*/\1/p' "$RT/safebox-state.json")
+"$BIN" stop
+wait "$EPID" || true
+test ! -d "/proc/$XPID"
+assert_cleaned
+
+# 4. Xephyr-dead / engine-alive (pause engine with SIGSTOP, kill Xephyr, stop kills engine)
+"$BIN" --mode host --share-dir "$SHARE" 2 1 1280x720 0 0 0 1 >/dev/null 2>&1 &
+EPID=$!
+wait_ready
+XPID=$(sed -n 's/.*"xephyr_pid": \([0-9]*\).*/\1/p' "$RT/safebox-state.json")
+kill -STOP "$EPID"
+kill -KILL "$XPID"
+"$BIN" stop
+wait "$EPID" || true
+assert_cleaned
+
+# 5. bwrap-dead / engine-alive (pause engine with SIGSTOP, kill bwrap, stop cleans engine + Xephyr)
+"$BIN" --mode host --share-dir "$SHARE" 2 1 1280x720 0 0 0 1 >/dev/null 2>&1 &
+EPID=$!
+wait_ready
+BPID=$(sed -n 's/.*"child-pid":[[:space:]]*\([0-9]*\).*/\1/p' "$RT/safebox-bwrap.json")
+XPID=$(sed -n 's/.*"xephyr_pid": \([0-9]*\).*/\1/p' "$RT/safebox-state.json")
+kill -STOP "$EPID"
+kill -KILL "$BPID"
+"$BIN" stop
+wait "$EPID" || true
+test ! -d "/proc/$XPID"
+assert_cleaned
+
+# 6. engine-dead / orphan-children (SIGKILL engine, verify stop kills orphan Xephyr & bwrap)
+"$BIN" --mode host --share-dir "$SHARE" 2 1 1280x720 0 0 0 1 >/dev/null 2>&1 &
+EPID=$!
+wait_ready
+XPID=$(sed -n 's/.*"xephyr_pid": \([0-9]*\).*/\1/p' "$RT/safebox-state.json")
+BPID=$(sed -n 's/.*"child-pid":[[:space:]]*\([0-9]*\).*/\1/p' "$RT/safebox-bwrap.json")
+kill -KILL "$EPID"
+wait "$EPID" || true
+"$BIN" stop
+test ! -d "/proc/$XPID"
+test ! -d "/proc/$BPID"
+assert_cleaned
+
+# 7. Concurrent duplicate stop calls
+"$BIN" --mode host --share-dir "$SHARE" 2 1 1280x720 0 0 0 1 >/dev/null 2>&1 &
+EPID=$!
+wait_ready
+"$BIN" stop &
+SP1=$!
+"$BIN" stop &
+SP2=$!
+wait "$SP1"
+wait "$SP2"
+wait "$EPID" || true
+assert_cleaned
+
+# 8. Clean restart after emergency stop (verify lock released and new session runs)
+"$BIN" --mode host --share-dir "$SHARE" 2 1 1280x720 0 0 0 1 >/dev/null 2>&1 &
+EPID=$!
+wait_ready
+"$BIN" stop
+wait "$EPID" || true
+assert_cleaned
+echo "KILL_SWITCH_MATRIX_OK"
+"#,
+        bin = bin.display(),
+        share = custom_share.display(),
+        rt = rt.display(),
+    );
+
+    let out = Command::new("bwrap")
+        .args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--dir",
+            "/tmp/.X11-unix",
+            "--bind",
+            tmp.to_str().unwrap(),
+            tmp.to_str().unwrap(),
+            "--bind",
+            bin.parent().unwrap().to_str().unwrap(),
+            bin.parent().unwrap().to_str().unwrap(),
+            "--setenv",
+            "HOME",
+            home.to_str().unwrap(),
+            "--setenv",
+            "XDG_RUNTIME_DIR",
+            xdg.to_str().unwrap(),
+            "--setenv",
+            "PATH",
+            &format!("{}:/usr/bin:/bin", mock_bin.display()),
+            "/bin/bash",
+            "-ec",
+            &script,
+        ])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("KILL_SWITCH_MATRIX_OK"),
+        "kill switch matrix failed ({:?}): stdout={stdout}\nstderr={stderr}",
+        out.status.code()
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }
