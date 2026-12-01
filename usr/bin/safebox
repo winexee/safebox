@@ -4,8 +4,56 @@ set -euo pipefail
 export NO_AT_BRIDGE=1
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 
+can_import_gtk4_adw() {
+    "$1" -c "import gi; gi.require_version('Gtk', '4.0'); gi.require_version('Adw', '1'); from gi.repository import Adw, Gtk" >/dev/null 2>&1
+}
+
+configure_snap_paths() {
+    local dir
+    for dir in "$SNAP/usr/lib/girepository-1.0" "$SNAP"/usr/lib/*/girepository-1.0; do
+        if [ -d "$dir" ]; then
+            GI_TYPELIB_PATH="${dir}${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
+        fi
+    done
+    if [ -n "${GI_TYPELIB_PATH:-}" ]; then
+        export GI_TYPELIB_PATH
+    fi
+    if [ -d "$SNAP/usr/share/glib-2.0/schemas" ]; then
+        GSETTINGS_SCHEMA_DIR="$SNAP/usr/share/glib-2.0/schemas${GSETTINGS_SCHEMA_DIR:+:$GSETTINGS_SCHEMA_DIR}"
+        export GSETTINGS_SCHEMA_DIR
+    fi
+    if [ -d "$SNAP/usr/share" ]; then
+        XDG_DATA_DIRS="$SNAP/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+        export XDG_DATA_DIRS
+    fi
+}
+
+enable_snap_runtime_fallbacks() {
+    local dir
+    if [ -d "$SNAP/usr/lib/python3/dist-packages" ]; then
+        PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$SNAP/usr/lib/python3/dist-packages"
+        export PYTHONPATH
+    fi
+    for dir in "$SNAP/usr/lib" "$SNAP"/usr/lib/*-linux-gnu*; do
+        if [ -d "$dir" ]; then
+            LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}${dir}"
+        fi
+    done
+    if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+        export LD_LIBRARY_PATH
+    fi
+}
+
 if [ -n "${SNAP:-}" ] && [ -f "$SNAP/usr/share/safebox/safebox_gui.py" ]; then
-    exec python3 "$SNAP/usr/share/safebox/safebox_gui.py" "$@"
+    configure_snap_paths
+    PYTHON_BIN="${SAFEBOX_PYTHON_BIN:-python3}"
+    if ! can_import_gtk4_adw "$PYTHON_BIN"; then
+        enable_snap_runtime_fallbacks
+        if [ -x "$SNAP/usr/bin/python3" ] && ! can_import_gtk4_adw "$PYTHON_BIN"; then
+            PYTHON_BIN="$SNAP/usr/bin/python3"
+        fi
+    fi
+    exec "$PYTHON_BIN" "$SNAP/usr/share/safebox/safebox_gui.py" "$@"
 elif [ -f "${SCRIPT_DIR}/../share/safebox/safebox_gui.py" ]; then
     exec python3 "${SCRIPT_DIR}/../share/safebox/safebox_gui.py" "$@"
 else

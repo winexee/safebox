@@ -289,6 +289,9 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         for rel in (
             "usr/share/safebox/safebox_gui.py",
             "usr/share/safebox/safebox_gui_state.py",
+            "tests/test_safebox.py",
+            "tests/check_version_consistency.py",
+            "tests/gui_smoke.py",
         ):
             py_compile.compile(os.path.join(REPO_ROOT, rel), doraise=True)
 
@@ -299,6 +302,9 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
             "usr/share/safebox/safebox-guest-blocker",
             "usr/share/safebox/safebox_gui.py",
             "debian/rules",
+            "packaging/arch/update-checksum.sh",
+            "tests/check_version_consistency.py",
+            "tests/gui_smoke.py",
         ]
         for rel in exec_files:
             path = os.path.join(REPO_ROOT, rel)
@@ -374,6 +380,7 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
                 [
                     "appstreamcli",
                     "validate",
+                    "--no-net",
                     os.path.join(REPO_ROOT, "usr", "share", "metainfo", "com.winexe.safebox.metainfo.xml"),
                 ],
                 capture_output=True,
@@ -382,27 +389,35 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
             self.assertEqual(res.returncode, 0, f"appstreamcli validate failed:\n{res.stdout}\n{res.stderr}")
 
     def test_version_and_packaging_sync(self):
-        with open(os.path.join(REPO_ROOT, "debian", "changelog"), encoding="utf-8") as fh:
-            first_line = fh.readline().strip()
-        match = re.match(r"safebox \((\d+\.\d+\.\d+)-", first_line)
-        self.assertIsNotNone(match)
-        expected_ver = match.group(1)
+        tests_dir = os.path.dirname(os.path.abspath(__file__))
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        import check_version_consistency
+
+        expected_ver, versions = check_version_consistency.check_versions(REPO_ROOT)
+        self.assertEqual(len(versions), 10)
 
         with open(os.path.join(REPO_ROOT, "Cargo.toml"), encoding="utf-8") as fh:
             ws_toml = fh.read()
         self.assertIn("crates/safebox-core", ws_toml)
         self.assertIn("crates/safebox-setup", ws_toml)
 
-        for crate in ("safebox-core", "safebox-setup"):
-            with open(os.path.join(REPO_ROOT, "crates", crate, "Cargo.toml"), encoding="utf-8") as fh:
-                self.assertIn(f'version = "{expected_ver}"', fh.read())
-
-        with open(os.path.join(REPO_ROOT, "Cargo.lock"), encoding="utf-8") as fh:
-            lock_text = fh.read()
-        self.assertIn(f'version = "{expected_ver}"', lock_text)
-
         with open(os.path.join(REPO_ROOT, "packaging", "arch", "PKGBUILD"), encoding="utf-8") as fh:
-            self.assertIn(f"pkgver={expected_ver}", fh.read())
+            pkgbuild_text = fh.read()
+        self.assertIn(f"pkgver={expected_ver}", pkgbuild_text)
+        self.assertNotIn("sha256sums=('SKIP')", pkgbuild_text)
+        self.assertRegex(pkgbuild_text, r"sha256sums=\('[0-9a-f]{64}'\)")
+        for arch_dep in ("'gtk4'", "'libadwaita'", "'bubblewrap'", "'xorg-server-xephyr'", "'xorg-xlsclients'", "'dbus'"):
+            self.assertIn(arch_dep, pkgbuild_text)
+        for pkg_target in (
+            "/usr/bin/safebox-core",
+            "/usr/bin/safebox-setup",
+            "/usr/bin/safebox",
+            "/usr/share/applications/safebox.desktop",
+            "/usr/share/icons/hicolor/scalable/apps/safebox.svg",
+            "/usr/share/metainfo/com.winexe.safebox.metainfo.xml",
+        ):
+            self.assertIn(pkg_target, pkgbuild_text)
 
         with open(os.path.join(REPO_ROOT, "snap", "snapcraft.yaml"), encoding="utf-8") as fh:
             snap_text = fh.read()
@@ -410,6 +425,11 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         self.assertIn("license: MIT", snap_text)
         self.assertIn("Cinnamon 2D", snap_text)
         self.assertIn("confinement: classic", snap_text)
+        self.assertIn("gir1.2-gtk-4.0", snap_text)
+        self.assertIn("gir1.2-adw-1", snap_text)
+        self.assertIn("libgtk-4-1", snap_text)
+        self.assertIn("libadwaita-1-0", snap_text)
+        self.assertNotIn("gir1.2-gtk-3.0", snap_text)
         self.assertIn("crates/safebox-core", snap_text)
         self.assertIn("crates/safebox-setup", snap_text)
         for excluded in ("-crates", "-Cargo.toml", "-Cargo.lock", "-target"):
@@ -419,8 +439,91 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
 
         with open(os.path.join(REPO_ROOT, "README.md"), encoding="utf-8") as fh:
             self.assertIn(f"Release-v{expected_ver}", fh.read())
+        with open(os.path.join(REPO_ROOT, "README.en.md"), encoding="utf-8") as fh:
+            self.assertIn(f"Release-v{expected_ver}", fh.read())
         with open(os.path.join(REPO_ROOT, "debian", "copyright"), encoding="utf-8") as fh:
             self.assertIn("License: MIT", fh.read())
+
+    def test_bash_scripts_shellcheck_and_snap_launcher_env(self):
+        scripts = [
+            os.path.join(REPO_ROOT, "usr", "bin", "safebox"),
+            os.path.join(REPO_ROOT, "usr", "share", "safebox", "guest-init"),
+            os.path.join(REPO_ROOT, "usr", "share", "safebox", "safebox-guest-blocker"),
+            os.path.join(REPO_ROOT, "packaging", "arch", "update-checksum.sh"),
+        ]
+        for path in scripts:
+            res = subprocess.run(["bash", "-n", path], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"bash -n failed for {path}: {res.stderr}")
+
+        shellcheck = shutil.which("shellcheck")
+        if shellcheck:
+            res = subprocess.run([shellcheck, "--severity=style", *scripts], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"shellcheck failed:\n{res.stdout}\n{res.stderr}")
+
+        with tempfile.TemporaryDirectory() as fake_snap:
+            for rel in (
+                "usr/share/safebox",
+                "usr/share/glib-2.0/schemas",
+                "usr/lib/x86_64-linux-gnu/girepository-1.0",
+                "usr/lib/python3/dist-packages",
+                "usr/bin",
+            ):
+                os.makedirs(os.path.join(fake_snap, rel), exist_ok=True)
+            gui_stub = os.path.join(fake_snap, "usr/share/safebox/safebox_gui.py")
+            with open(gui_stub, "w", encoding="utf-8") as fh:
+                fh.write("# stub\n")
+            py_stub = os.path.join(fake_snap, "usr/bin/python3")
+            with open(py_stub, "w", encoding="utf-8") as fh:
+                fh.write(
+                    f"#!{sys.executable}\n"
+                    "import json, os, sys\n"
+                    "if len(sys.argv) >= 2 and sys.argv[1] == '-c':\n"
+                    "    raise SystemExit(0)\n"
+                    "print(json.dumps({\n"
+                    "    'script': sys.argv[1] if len(sys.argv) > 1 else '',\n"
+                    "    'GI_TYPELIB_PATH': os.environ.get('GI_TYPELIB_PATH', ''),\n"
+                    "    'GSETTINGS_SCHEMA_DIR': os.environ.get('GSETTINGS_SCHEMA_DIR', ''),\n"
+                    "    'XDG_DATA_DIRS': os.environ.get('XDG_DATA_DIRS', ''),\n"
+                    "}))\n"
+                )
+            os.chmod(py_stub, 0o755)
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "SNAP": fake_snap,
+                "SAFEBOX_PYTHON_BIN": py_stub,
+            }
+            probe = subprocess.run(
+                [os.path.join(REPO_ROOT, "usr", "bin", "safebox")],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+            captured = json.loads(probe.stdout)
+            self.assertEqual(captured["script"], gui_stub)
+            self.assertIn(os.path.join(fake_snap, "usr/lib/x86_64-linux-gnu/girepository-1.0"), captured["GI_TYPELIB_PATH"])
+            self.assertIn(os.path.join(fake_snap, "usr/share/glib-2.0/schemas"), captured["GSETTINGS_SCHEMA_DIR"])
+            self.assertIn(os.path.join(fake_snap, "usr/share"), captured["XDG_DATA_DIRS"])
+
+            temp_pkgbuild = os.path.join(fake_snap, "PKGBUILD")
+            shutil.copyfile(os.path.join(REPO_ROOT, "packaging", "arch", "PKGBUILD"), temp_pkgbuild)
+            tarball = os.path.join(fake_snap, "dummy.tar.gz")
+            with open(tarball, "wb") as fh:
+                fh.write(b"safebox-checksum-test")
+            upd = subprocess.run(
+                [
+                    os.path.join(REPO_ROOT, "packaging", "arch", "update-checksum.sh"),
+                    "--pkgbuild",
+                    temp_pkgbuild,
+                    "--tarball",
+                    tarball,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(upd.returncode, 0, upd.stderr)
+            with open(temp_pkgbuild, encoding="utf-8") as fh:
+                self.assertRegex(fh.read(), r"sha256sums=\('[0-9a-f]{64}'\)")
 
     def test_runtime_safety_invariants(self):
         for rel in (
@@ -603,7 +706,8 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
         self.assertEqual(res.returncode, 0, f"stderr={res.stderr}")
 
     def test_gui_state_version_and_localization(self):
-        self.assertEqual(safebox_gui_state.get_app_version(), self._expected_package_version())
+        with mock.patch.dict(os.environ, {"SNAP": "", "SNAP_VERSION": ""}):
+            self.assertEqual(safebox_gui_state.get_app_version(), self._expected_package_version())
         self.assertEqual(
             set(safebox_gui_state.TRANSLATIONS["en"]),
             set(safebox_gui_state.TRANSLATIONS["tr"]),

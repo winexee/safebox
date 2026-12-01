@@ -525,7 +525,7 @@ class SafeBoxGUI:
         )
         self.profile_combo.connect("notify::selected", self._on_profile_selected)
 
-        self.watchdog_switch = Adw.SwitchRow()
+        self.watchdog_switch = self.Adw.SwitchRow()
         self._bind(self.watchdog_switch, "set_title", "watchdog")
         self._bind(
             self.watchdog_switch,
@@ -584,14 +584,8 @@ class SafeBoxGUI:
         self._updating_settings = True
         try:
             language_selected = 0 if self.language == "tr" else 1
-            language_model = self.Gtk.StringList.new(
-                [
-                    translate(self.language, "language_turkish"),
-                    translate(self.language, "language_english"),
-                ]
-            )
-            self.language_combo.set_model(language_model)
-            self.language_combo.set_selected(language_selected)
+            if self.language_combo.get_selected() != language_selected:
+                self.language_combo.set_selected(language_selected)
             appearance_model = self.Gtk.StringList.new(
                 [
                     translate(self.language, "appearance_system"),
@@ -638,7 +632,10 @@ class SafeBoxGUI:
     def _on_language_selected(self, row, _property):
         if self._updating_settings:
             return
-        self.language = "tr" if row.get_selected() == 0 else "en"
+        selected_language = "tr" if row.get_selected() == 0 else "en"
+        if selected_language == self.language:
+            return
+        self.language = selected_language
         self._update_language()
         self._save_user_settings()
 

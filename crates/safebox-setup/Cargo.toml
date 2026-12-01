@@ -1,6 +1,6 @@
 [package]
 name = "safebox-setup"
-version = "2.1.0"
+version.workspace = true
 edition = "2021"
 description = "Atomic Debian/Cinnamon RootFS installer for SafeBox"
 license = "MIT"

@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Headless GTK4/Libadwaita GUI smoke test for SafeBox (run under xvfb-run)."""
+
+import os
+import sys
+import tempfile
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SHARE_DIR = os.path.join(REPO_ROOT, "usr", "share", "safebox")
+if SHARE_DIR not in sys.path:
+    sys.path.insert(0, SHARE_DIR)
+
+import safebox_gui
+import safebox_gui_state
+
+
+def verify_translations():
+    en_keys = set(safebox_gui_state.TRANSLATIONS["en"])
+    tr_keys = set(safebox_gui_state.TRANSLATIONS["tr"])
+    assert en_keys == tr_keys, f"Translation key mismatch: en^tr={en_keys ^ tr_keys}"
+    for lang in ("en", "tr"):
+        for key, text in safebox_gui_state.TRANSLATIONS[lang].items():
+            assert isinstance(text, str) and text.strip(), f"Empty translation: {lang}.{key}"
+
+
+def main():
+    verify_translations()
+
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+    assert Gtk.get_major_version() == 4, f"Expected GTK 4, got {Gtk.get_major_version()}"
+    assert Adw.get_major_version() == 1, f"Expected Adw 1, got {Adw.get_major_version()}"
+
+    safebox_gui._GTK = (Gtk, Adw, GLib, Gdk)
+    safebox_gui.GLib = GLib
+
+    with tempfile.TemporaryDirectory() as isolated_home:
+        config_home = os.path.join(isolated_home, "config")
+        runtime_home = os.path.join(isolated_home, "run")
+        os.makedirs(config_home, exist_ok=True)
+        os.makedirs(runtime_home, mode=0o700, exist_ok=True)
+
+        previous_env = {
+            key: os.environ.get(key)
+            for key in (
+                "XDG_CONFIG_HOME",
+                "XDG_RUNTIME_DIR",
+                "WAYLAND_DISPLAY",
+                "GDK_BACKEND",
+                "GSK_RENDERER",
+                "NO_AT_BRIDGE",
+                "SNAP",
+                "SNAP_VERSION",
+            )
+        }
+        os.environ["XDG_CONFIG_HOME"] = config_home
+        os.environ["XDG_RUNTIME_DIR"] = runtime_home
+        os.environ.pop("WAYLAND_DISPLAY", None)
+        os.environ.pop("SNAP", None)
+        os.environ.pop("SNAP_VERSION", None)
+        if os.environ.get("DISPLAY") and "GDK_BACKEND" not in os.environ:
+            os.environ["GDK_BACKEND"] = "x11"
+        os.environ.setdefault("GSK_RENDERER", "cairo")
+        os.environ["NO_AT_BRIDGE"] = "1"
+
+        errors = []
+        app = Adw.Application(
+            application_id="com.winexe.safebox.SmokeTest",
+            flags=Gio.ApplicationFlags.NON_UNIQUE,
+        )
+
+        def on_activate(application):
+            gui = None
+            try:
+                display = Gdk.Display.get_default()
+                assert display is not None, "Gdk.Display.get_default() returned None (display required)"
+
+                gui = safebox_gui.SafeBoxGUI(application)
+                gui.window.present()
+
+                assert gui.version == safebox_gui_state.get_app_version()
+                assert f"SafeBox {gui.version}" == gui.window.get_title()
+
+                expected_pages = ("overview", "resources", "permissions", "console", "settings", "about")
+                for name in expected_pages:
+                    assert gui.pages.get_child_by_name(name) is not None, f"Missing UI page: {name}"
+
+                assert gui.language == "tr"
+                assert gui.btn_start.get_label() == safebox_gui_state.translate("tr", "start")
+                assert gui.window_title.get_subtitle() == safebox_gui_state.translate("tr", "subtitle")
+
+                gui.language_combo.set_selected(1)
+                assert gui.language == "en"
+                assert gui.btn_start.get_label() == safebox_gui_state.translate("en", "start")
+                assert gui.window_title.get_subtitle() == safebox_gui_state.translate("en", "subtitle")
+
+                gui.language_combo.set_selected(0)
+                assert gui.language == "tr"
+                assert gui.btn_start.get_label() == safebox_gui_state.translate("tr", "start")
+
+                for idx in (1, 2, 0):
+                    gui.appearance_combo.set_selected(idx)
+                for row in gui.nav_rows:
+                    gui.nav_list.select_row(row)
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+            finally:
+                def quit_cleanly():
+                    if gui is not None:
+                        gui.window.close()
+                    application.quit()
+                    return False
+
+                GLib.idle_add(quit_cleanly)
+
+        def on_timeout():
+            errors.append(TimeoutError("GUI smoke test timed out waiting for main loop exit"))
+            app.quit()
+            return False
+
+        app.connect("activate", on_activate)
+        timeout_id = GLib.timeout_add_seconds(15, on_timeout)
+        try:
+            exit_code = app.run([])
+        finally:
+            GLib.source_remove(timeout_id)
+            for key, old_val in previous_env.items():
+                if old_val is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = old_val
+
+        assert exit_code == 0, f"Adw.Application exited with {exit_code}"
+        if errors:
+            raise errors[0]
+
+    print(
+        f"GUI smoke check passed (GTK {Gtk.get_major_version()}.{Gtk.get_minor_version()}, "
+        f"Adw {Adw.get_major_version()}.{Adw.get_minor_version()}, TR/EN UI verified)"
+    )
+
+
+if __name__ == "__main__":
+    main()
