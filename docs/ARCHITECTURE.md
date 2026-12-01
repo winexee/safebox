@@ -1,4 +1,4 @@
-# SafeBox Architecture & Developer Guide (v2.1.0)
+# SafeBox Architecture & Developer Guide (v2.1.1)
 
 ## 1. Component Overview (Polyglot Architecture)
 

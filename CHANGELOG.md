@@ -1,3 +1,17 @@
+# SafeBox v2.1.1
+
+## Türkçe
+
+- Acil Durdurma (`safebox-core stop` PID/başlangıç zamanı doğrulaması), ayrı engine/Xephyr watchdog durumları, `clone` ad alanı seccomp koruması, Host RO mount sertleştirmesi ve `--import-file` sınır kontrolleri eklendi.
+- Canlı kaynak izlemede açık `cgroup_error` telemetrisi ve `>= 0.75s` CPU örnekleme yumuşatması sağlandı; arayüzde etkin güvenlik profili rozeti, Seccomp devre dışı uyarısı ve Host RO / RootFS mod açıklamaları iyileştirildi.
+- `safebox-core` (`telemetry`, `mounts`, `import_file`, `lifecycle`) ve GUI tanılama çalıştırıcısı (`safebox_diagnostics.py`) modülerleştirildi; Snap GTK4/Libadwaita bağımlılıkları, CI ve [`SECURITY.md`](SECURITY.md) güncellendi.
+
+## English
+
+- Hardened Emergency Kill Switch (`safebox-core stop` PID/`starttime` verification), separated engine/Xephyr watchdog states, seccomp `clone` namespace filtering, Host RO mount validation, and `--import-file` staging checks.
+- Surfaced explicit `cgroup_error` telemetry and `>= 0.75s` smoothed CPU sampling in Live Resource Monitor, alongside an active profile badge, Seccomp-off warning pill, and Host RO vs. RootFS mode notes in GTK4/Libadwaita.
+- Modularized `safebox-core` (`telemetry`, `mounts`, `import_file`, `lifecycle`) and `safebox_diagnostics.py`, hardened GTK4/Libadwaita Snap & CI packaging, and added [`SECURITY.md`](SECURITY.md).
+
 # SafeBox v2.1.0
 
 ## Türkçe

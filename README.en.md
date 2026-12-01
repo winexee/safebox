@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
-[![Release](https://img.shields.io/badge/Release-v2.1.0-brightgreen.svg)](https://github.com/winexee/safebox/releases)
+[![Release](https://img.shields.io/badge/Release-v2.1.1-brightgreen.svg)](https://github.com/winexee/safebox/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.75+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
@@ -11,7 +11,7 @@
 
 SafeBox is a **Rust-powered**, **Bubblewrap**-based Linux **container (namespace)** desktop workspace designed to inspect untrusted files, browse in an ephemeral environment, and keep the host filesystem protected.
 
-**v2.1.0:** Emergency Kill Switch, unresponsive sandbox watchdog, Strict/Balanced/Dev security profiles, live resource monitoring, and `--import-file`.
+**v2.1.1:** Hardened Emergency Kill Switch / watchdog / `--import-file` / seccomp checks, modularized Rust core & GUI diagnostics, explicit cgroup v2 error telemetry, and `SECURITY.md`.
 
 > ⚠️ **WARNING - Isolation Boundaries:** SafeBox is **NOT** a Virtual Machine (VM). It shares the host Linux kernel and does not provide hardware virtualization. GPU device nodes (`/dev/dri`, NVIDIA) and the host X11 display are not passed through. Host Read-Only mode mounts selected system paths read-only and uses disposable home, `/tmp`, `/var`, and `/run` directories inside Xephyr (`-nolisten tcp`).
 
