@@ -5,6 +5,7 @@
 import glob
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -41,6 +42,7 @@ _cpu_list_count = cpu_list_count
 _allowed_cpu_count = allowed_cpu_count
 get_runtime_dir = runtime_dir
 _GTK = None
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def is_error_log_line(message, is_error=False):
@@ -85,8 +87,10 @@ class SafeBoxGUI:
         self._last_status_diagnostic_language = None
         self._last_cgroup_error = None
         self._last_cgroup_error_language = None
+        self._end_mark = None
         self.translatable = []
         self.window = Adw.ApplicationWindow(application=application)
+        self.window.add_css_class("safebox-main")
         self.window.set_default_size(1040, 720)
         self.window.set_title(f"SafeBox {self.version}")
 
@@ -117,13 +121,13 @@ class SafeBoxGUI:
         self.window.set_content(toolbar)
 
         self.append_log(translate(self.language, "sandbox_ready_log", version=self.version))
-        self.append_log("Komut listesini görmek için 'help' yazabilirsiniz.")
+        self.append_log(translate(self.language, "console_help_hint"))
         self.refresh_status()
         GLib.timeout_add_seconds(2, self._poll_status)
 
     def _install_styles(self):
         css = """
-        window, .background { background-color: #1E1F22; color: #E5E7EB; }
+        window.safebox-main, window.safebox-main .background { background-color: #1E1F22; color: #E5E7EB; }
         .hero { background-color: #27292E; border: 1px solid #32353B; border-radius: 14px; padding: 22px; }
         .status-pill { background-color: alpha(#22C55E, 0.16); color: #22C55E; border-radius: 999px; padding: 5px 10px; }
         .warning-pill { background-color: alpha(#F59E0B, 0.16); color: #F59E0B; border-radius: 999px; padding: 4px 9px; }
@@ -132,7 +136,7 @@ class SafeBoxGUI:
         .console-frame { background-color: #222429; border: 1px solid #32353B; border-radius: 12px; }
         .console { background-color: #222429; color: #E5E7EB; }
         button.suggested-action { background-color: #3B82F6; color: #F1F5F9; }
-        window.light, .light .background { background-color: #F1F3F5; color: #25272B; }
+        window.safebox-main.light, window.safebox-main.light .background { background-color: #F1F3F5; color: #25272B; }
         .light .hero { background-color: #FAFBFC; border-color: #D9DDE3; }
         .light .console-frame { background-color: #F7F8FA; border-color: #D9DDE3; }
         .light .console { background-color: #F7F8FA; color: #25272B; }
@@ -141,7 +145,10 @@ class SafeBoxGUI:
         .light .warning-pill, .light .permission-warning-pill { background-color: alpha(#D97706, 0.14); color: #B45309; }
         """
         provider = self.Gtk.CssProvider()
-        provider.load_from_data(css)
+        if hasattr(provider, "load_from_string"):
+            provider.load_from_string(css)
+        else:
+            provider.load_from_data(css)
         self.Gtk.StyleContext.add_provider_for_display(
             self.Gdk.Display.get_default(),
             provider,
@@ -158,6 +165,15 @@ class SafeBoxGUI:
         for side in ("top", "bottom", "start", "end"):
             getattr(box, f"set_margin_{side}")(22)
         return box
+
+    def _add_scrolled_page(self, page, name):
+        scrolled = self.Gtk.ScrolledWindow()
+        scrolled.set_policy(
+            self.Gtk.PolicyType.NEVER, self.Gtk.PolicyType.AUTOMATIC
+        )
+        scrolled.set_vexpand(True)
+        scrolled.set_child(page)
+        self.pages.add_titled(scrolled, name, translate(self.language, name))
 
     def _preferences_group(self, page, key):
         group = self.Adw.PreferencesGroup()
@@ -288,7 +304,7 @@ class SafeBoxGUI:
             ("readonly", "readonly_description"),
         ):
             self._action_row(security, title_key, subtitle_key)
-        self.pages.add_titled(page, "overview", translate(self.language, "overview"))
+        self._add_scrolled_page(page, "overview")
 
     def _combo_row(self, group, title_key, values, active):
         row = self.Adw.ComboRow()
@@ -354,7 +370,7 @@ class SafeBoxGUI:
         self.hardware_acceleration.set_active(DEFAULT_PERMISSIONS.hardware_acceleration)
         self.hardware_acceleration.set_sensitive(False)
         display.add(self.hardware_acceleration)
-        self.pages.add_titled(page, "resources", translate(self.language, "resources"))
+        self._add_scrolled_page(page, "resources")
 
     def _permission_row(self, group, attribute, title_key, subtitle_key, enabled, warning):
         row = self.Adw.SwitchRow()
@@ -398,7 +414,7 @@ class SafeBoxGUI:
         )
         for row in (self.chk_seccomp, self.chk_net, self.chk_audio, self.chk_share):
             row.connect("notify::active", self._on_permission_toggled)
-        self.pages.add_titled(page, "permissions", translate(self.language, "permissions"))
+        self._add_scrolled_page(page, "permissions")
 
     def _build_console(self):
         Gtk = self.Gtk
@@ -410,6 +426,7 @@ class SafeBoxGUI:
         frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         frame.add_css_class("console-frame")
         frame.set_margin_top(8)
+        frame.set_vexpand(True)
         self.console_view = Gtk.TextView()
         self.console_view.set_editable(False)
         self.console_view.set_monospace(True)
@@ -421,6 +438,7 @@ class SafeBoxGUI:
             getattr(self.console_view, f"set_margin_{side}")(12)
         scroll = Gtk.ScrolledWindow()
         scroll.set_min_content_height(260)
+        scroll.set_vexpand(True)
         scroll.set_child(self.console_view)
         frame.append(scroll)
         actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -561,7 +579,7 @@ class SafeBoxGUI:
         preferences.add(self.watchdog_switch)
         self._update_permission_availability()
         self._refresh_settings_choices()
-        self.pages.add_titled(page, "settings", translate(self.language, "settings"))
+        self._add_scrolled_page(page, "settings")
 
     def _build_about(self):
         Gtk = self.Gtk
@@ -602,7 +620,7 @@ class SafeBoxGUI:
         self._bind(link, "set_label", "open_github")
         repo_row.add_suffix(link)
         details.add(repo_row)
-        self.pages.add_titled(page, "about", translate(self.language, "about"))
+        self._add_scrolled_page(page, "about")
 
     def _refresh_settings_choices(self):
         self._updating_settings = True
@@ -833,7 +851,7 @@ class SafeBoxGUI:
         self._refresh_settings_choices()
         self._update_permission_availability()
         self._update_status_labels()
-        self._update_resource_monitor(self._status_data)
+        self._update_resource_monitor(self._status_data, resample_cpu=False)
 
     def _sync_theme_class(self, *_args):
         manager = self.Adw.StyleManager.get_default()
@@ -1005,7 +1023,7 @@ class SafeBoxGUI:
                 is_error=True,
             )
 
-    def _update_resource_monitor(self, status):
+    def _update_resource_monitor(self, status, resample_cpu=True):
         unavailable = translate(self.language, "resource_unavailable")
         if not status.get("running"):
             self.cpu_usage_value.set_text(unavailable)
@@ -1033,6 +1051,15 @@ class SafeBoxGUI:
             )
             self._last_cpu_sample = None
             self._last_cpu_display = None
+            return
+
+        if not resample_cpu:
+            if getattr(self, "_last_cpu_display", None):
+                self.cpu_usage_value.set_text(self._last_cpu_display)
+            else:
+                self.cpu_usage_value.set_text(
+                    translate(self.language, "resource_sampling")
+                )
             return
 
         percent, next_sample, hold_previous = next_cpu_sample_state(
@@ -1063,6 +1090,7 @@ class SafeBoxGUI:
         self.append_log(translate(self.language, "stopping_sandbox"))
 
         def stop_thread():
+            rc, out, err = 1, "", ""
             try:
                 result = subprocess.run(
                     [core_bin, "stop"],
@@ -1071,19 +1099,11 @@ class SafeBoxGUI:
                     timeout=15,
                     check=False,
                 )
-                self.GLib.idle_add(
-                    self._finish_stop_sandbox,
-                    result.returncode,
-                    result.stdout,
-                    result.stderr,
-                )
-            except (OSError, subprocess.SubprocessError) as error:
-                self.GLib.idle_add(
-                    self._finish_stop_sandbox,
-                    1,
-                    "",
-                    str(error),
-                )
+                rc, out, err = result.returncode, result.stdout, result.stderr
+            except Exception as error:
+                err = str(error)
+            finally:
+                self.GLib.idle_add(self._finish_stop_sandbox, rc, out, err)
 
         threading.Thread(target=stop_thread, daemon=True).start()
 
@@ -1106,7 +1126,9 @@ class SafeBoxGUI:
                     self.language,
                     "sandbox_stop_failed",
                     code=exit_code,
-                    reason=stderr.strip() or stdout.strip() or "unknown error",
+                    reason=stderr.strip()
+                    or stdout.strip()
+                    or translate(self.language, "unknown_error"),
                 ),
                 is_error=True,
             )
@@ -1203,9 +1225,10 @@ class SafeBoxGUI:
         return True
 
     def _copy_log(self, button):
-        start, end = self.console_view.get_buffer().get_bounds()
-        self.Gdk.Display.get_default().get_clipboard().set_text(
-            self.console_view.get_buffer().get_text(start, end, True)
+        buf = self.console_view.get_buffer()
+        start, end = buf.get_bounds()
+        self.Gdk.Display.get_default().get_clipboard().set(
+            buf.get_text(start, end, True)
         )
         self.append_log(translate(self.language, "copied"))
 
@@ -1219,7 +1242,7 @@ class SafeBoxGUI:
 
     def append_log(self, text, is_error=False):
         buf = self.console_view.get_buffer()
-        line = str(text)
+        line = _ANSI_RE.sub("", str(text))
         start_offset = buf.get_char_count()
         buf.insert(buf.get_end_iter(), line + "\n")
         if is_error_log_line(line, is_error):
@@ -1228,8 +1251,12 @@ class SafeBoxGUI:
                 buf.get_iter_at_offset(start_offset),
                 buf.get_end_iter(),
             )
-        mark = buf.create_mark(None, buf.get_end_iter(), False)
-        self.console_view.scroll_to_mark(mark, 0.05, True, 0.0, 1.0)
+        end_iter = buf.get_end_iter()
+        if getattr(self, "_end_mark", None) is None or buf.get_mark("end") is None:
+            self._end_mark = buf.create_mark("end", end_iter, False)
+        else:
+            buf.move_mark(self._end_mark, end_iter)
+        self.console_view.scroll_to_mark(self._end_mark, 0.05, True, 0.0, 1.0)
 
     def _log_status_diagnostic(self):
         diagnostic = self._status_diagnostic
@@ -1246,8 +1273,7 @@ class SafeBoxGUI:
 
     def query_core_status(self):
         """Query structured runtime and RootFS status from safebox-core status --json."""
-        status, diagnostic = self._query_core_status_with_diagnostic()
-        self._status_diagnostic = diagnostic
+        status, _diagnostic = self._query_core_status_with_diagnostic()
         return status
 
     def _query_core_status_with_diagnostic(self):
@@ -1335,57 +1361,109 @@ class SafeBoxGUI:
         ALLOWED_DEV_CMDS = {"uname", "whoami", "pwd", "ls", "echo", "date"}
 
         if cmd == "help":
-            self.append_log(f"SafeBox Sürüm: {self.version}")
-            self.append_log("--- Kullanılabilir Komutlar ---")
-            self.append_log("help      : Bu yardım menüsünü gösterir")
-            self.append_log("status    : SafeBox durumunu gösterir")
-            self.append_log("sysinfo   : Sistem bilgilerini gösterir")
-            self.append_log("purge     : Önbelleği temizler")
-            self.append_log("developer : Geliştirici modunu açar/kapatır")
-            self.append_log("clear     : Konsol ekranını temizler")
+            self.append_log(translate(self.language, "console_help_text", version=self.version))
         elif cmd == "clear":
             self.console_view.get_buffer().set_text("")
         elif cmd == "developer":
             self.dev_mode = not self.dev_mode
-            st = "AÇIK" if self.dev_mode else "KAPALI"
-            self.append_log(f"Geliştirici Modu: {st}")
+            st = translate(self.language, "state_on" if self.dev_mode else "state_off")
+            self.append_log(translate(self.language, "developer_mode_state", state=st))
             if self.dev_mode:
-                self.append_log("Geliştirici komutları aktif. (test, test ultra ve sistem komutları: uname, vb.)")
+                self.append_log(translate(self.language, "developer_cmds_hint"))
         elif cmd in ("status", "sysinfo", "purge"):
+            lang = self.language
+            selected_mode = SANDBOX_MODES[self.sandbox_mode_combo.get_selected()]
+            selected_desktop = translate(
+                lang,
+                f"desktop_{DESKTOP_ENVIRONMENTS[self.desktop_environment_combo.get_selected()]}",
+            )
+
             def run_console_builtin():
                 if cmd == "status":
                     status_data = {}
                     pid = self._find_running_sandbox_pid(retries=1, status_out=status_data)
+                    active_desktop = (status_data.get("desktop") if status_data else None) or selected_desktop
                     if pid:
                         extra = ""
                         if status_data.get("running"):
                             disp = status_data.get("display") or "?"
                             ram = status_data.get("ram_gb") or "?"
                             cpu = status_data.get("cpu_cores") or "?"
-                            seccomp_st = "Etkin" if status_data.get("seccomp") else "Kapalı"
-                            net_st = "Paylaşımlı" if status_data.get("net") else "İzole"
-                            extra = f"\nEkran: {disp} | RAM: {ram}GB | CPU: {cpu} | Ağ: {net_st} | Seccomp: {seccomp_st}"
+                            seccomp_st = translate(
+                                lang,
+                                "console_seccomp_enabled"
+                                if status_data.get("seccomp")
+                                else "console_seccomp_disabled",
+                            )
+                            net_st = translate(
+                                lang,
+                                "console_net_shared"
+                                if status_data.get("net")
+                                else "console_net_isolated",
+                            )
+                            extra = translate(
+                                lang,
+                                "console_status_running_details",
+                                display=disp,
+                                ram=ram,
+                                cpu=cpu,
+                                net=net_st,
+                                seccomp=seccomp_st,
+                            )
                         msg = (
-                            f"SafeBox Durumu: Çalışıyor (PID: {pid})\nMasaüstü: Cinnamon 2D{extra}",
+                            translate(
+                                lang,
+                                "console_status_running",
+                                pid=pid,
+                                desktop=active_desktop,
+                            )
+                            + extra,
                             False,
                         )
                     else:
-                        msg = ("SafeBox Durumu: Hazır (Çalışan oturum yok)\nMasaüstü: Cinnamon 2D", False)
+                        msg = (
+                            translate(
+                                lang,
+                                "console_status_idle",
+                                desktop=selected_desktop,
+                            ),
+                            False,
+                        )
                 elif cmd == "sysinfo":
                     status_data = self.query_core_status()
-                    rootfs_state = (
-                        "Hazır"
+                    active_mode = (
+                        status_data.get("mode")
+                        if isinstance(status_data, dict) and status_data.get("mode")
+                        else selected_mode
+                    )
+                    active_desktop = (
+                        status_data.get("desktop")
+                        if isinstance(status_data, dict)
+                        and status_data.get("running")
+                        and status_data.get("desktop")
+                        else selected_desktop
+                    )
+                    rootfs_state = translate(
+                        lang,
+                        "console_rootfs_ready"
                         if (status_data and status_data.get("rootfs_ok"))
-                        else "Bilinmiyor/Eksik"
+                        else "console_rootfs_missing",
                     )
                     msg = (
-                        f"SafeBox Sürüm: {self.version}\nÇekirdek: Rust (safebox-core)\nMasaüstü: Cinnamon 2D\nRootFS: {rootfs_state}",
+                        translate(
+                            lang,
+                            "console_sysinfo",
+                            version=self.version,
+                            mode=active_mode,
+                            desktop=active_desktop,
+                            rootfs=rootfs_state,
+                        ),
                         False,
                     )
                 else:
                     if self._find_running_sandbox_pid(retries=1):
                         msg = (
-                            "[UYARI] SafeBox aktifken önbellek temizlenemez. Önce oturumu kapatın.",
+                            translate(lang, "console_purge_active"),
                             False,
                         )
                     else:
@@ -1396,15 +1474,18 @@ class SafeBoxGUI:
                                     shutil.rmtree(target)
                                 else:
                                     os.remove(target)
-                            msg = (f"Önbellek temizlendi. Öğeler: {len(targets)}", False)
+                            msg = (
+                                translate(lang, "console_purge_done", count=len(targets)),
+                                False,
+                            )
                         except Exception as e:
-                            msg = (f"[HATA] Purge başarısız: {e}", True)
+                            msg = (translate(lang, "console_purge_failed", error=e), True)
                 self.GLib.idle_add(self.append_log, msg[0], msg[1])
 
             threading.Thread(target=run_console_builtin, daemon=True).start()
         elif cmd in ("test", "test ultra"):
             if not self.dev_mode:
-                self.append_log("Bu komutu kullanabilmek için Geliştirici Modu (developer) aktif olmalıdır.")
+                self.append_log(translate(self.language, "developer_mode_required"))
                 return
 
             is_ultra = (cmd == "test ultra")
@@ -1414,14 +1495,23 @@ class SafeBoxGUI:
             expected_cpu_cores = int(cpu_text.split()[0])
             net_shared = self.chk_net.get_active()
             seccomp_enabled = self.chk_seccomp.get_active()
+            sandbox_mode = SANDBOX_MODES[self.sandbox_mode_combo.get_selected()]
 
             self.cmd_entry.set_sensitive(False)
             self.btn_run.set_sensitive(False)
-            self.append_log("[🔍 SİSTEM TESTİ BAŞLANIYOR]")
+            self.append_log(translate(self.language, "diagnostics_starting"))
 
             threading.Thread(
                 target=self._run_diagnostics_thread,
-                args=(is_ultra, expected_ram_gb, expected_cpu_cores, net_shared, seccomp_enabled),
+                args=(
+                    is_ultra,
+                    expected_ram_gb,
+                    expected_cpu_cores,
+                    net_shared,
+                    seccomp_enabled,
+                    sandbox_mode,
+                    self.language,
+                ),
                 daemon=True,
             ).start()
         else:
@@ -1429,14 +1519,28 @@ class SafeBoxGUI:
                 try:
                     cmd_parts = shlex.split(raw_cmd)
                 except ValueError as e:
-                    self.append_log(f"[HATA] Geçersiz komut sözdizimi: {e}", is_error=True)
+                    self.append_log(
+                        translate(self.language, "console_syntax_error", error=e),
+                        is_error=True,
+                    )
                     return
 
                 base_cmd = cmd_parts[0] if cmd_parts else ""
                 if base_cmd not in ALLOWED_DEV_CMDS:
-                    self.append_log(f"[HATA] '{base_cmd}' komutuna izin yok!", is_error=True)
-                    self.append_log(f"İzin verilen sistem komutları: {', '.join(sorted(ALLOWED_DEV_CMDS))}")
+                    self.append_log(
+                        translate(self.language, "console_cmd_denied", cmd=base_cmd),
+                        is_error=True,
+                    )
+                    self.append_log(
+                        translate(
+                            self.language,
+                            "console_cmd_allowed",
+                            allowed=", ".join(sorted(ALLOWED_DEV_CMDS)),
+                        )
+                    )
                     return
+
+                lang = self.language
 
                 def run_dev_cmd():
                     try:
@@ -1446,15 +1550,28 @@ class SafeBoxGUI:
                         if res.stderr:
                             self.GLib.idle_add(self.append_log, f"[STDERR] {res.stderr.strip()}", True)
                         if res.returncode != 0:
-                            self.GLib.idle_add(self.append_log, f"[UYARI] Çıkış kodu: {res.returncode}", False)
+                            self.GLib.idle_add(
+                                self.append_log,
+                                translate(lang, "console_exit_warning", code=res.returncode),
+                                False,
+                            )
                     except Exception as e:
                         self.GLib.idle_add(self.append_log, f"[HATA] {e}", True)
 
                 threading.Thread(target=run_dev_cmd, daemon=True).start()
             else:
-                self.append_log("Geçersiz komut. Komutları görmek için 'help' yazın.")
+                self.append_log(translate(self.language, "console_invalid_command"))
 
-    def _run_diagnostics_thread(self, is_ultra, expected_ram_gb, expected_cpu_cores, net_shared, seccomp_enabled=True):
+    def _run_diagnostics_thread(
+        self,
+        is_ultra,
+        expected_ram_gb,
+        expected_cpu_cores,
+        net_shared,
+        seccomp_enabled=True,
+        sandbox_mode="host",
+        language=None,
+    ):
         def log(msg):
             self.GLib.idle_add(self.append_log, msg)
 
@@ -1468,6 +1585,8 @@ class SafeBoxGUI:
             expected_cpu_cores=expected_cpu_cores,
             net_shared=net_shared,
             seccomp_enabled=seccomp_enabled,
+            sandbox_mode=sandbox_mode,
+            language=language or self.language,
             query_status_fn=self.query_core_status,
             find_pid_fn=self._find_running_sandbox_pid,
             log_fn=log,
@@ -1483,7 +1602,7 @@ class SafeBoxGUI:
         cpu_text = str(int(self.cpu_combo.get_value()))
         res = self._combo_value(self.res_combo)
         if not ram_text or not cpu_text or not res:
-            self.append_log("[HATA] Lütfen RAM, CPU ve çözünürlük seçin.")
+            self.append_log(translate(self.language, "start_select_resources"), is_error=True)
             return
 
         ram = ram_text.split()[0]
@@ -1492,17 +1611,30 @@ class SafeBoxGUI:
         audio = "1" if self.chk_audio.get_active() else "0"
         share = "1" if self.chk_share.get_active() else "0"
         seccomp = "1" if self.chk_seccomp.get_active() else "0"
+        sandbox_mode = SANDBOX_MODES[self.sandbox_mode_combo.get_selected()]
+        desktop_environment = DESKTOP_ENVIRONMENTS[
+            self.desktop_environment_combo.get_selected()
+        ]
 
         self.btn_start.set_sensitive(False)
         self.btn_import_file.set_sensitive(False)
         self._busy_starting = True
         self._busy_importing = bool(import_file)
         self._update_status_labels()
-        self.append_log(f"[BAŞLATILIYOR] RAM={ram}GB, CPU={cpu}, Ekran={res}, Seccomp={seccomp}...")
-        sandbox_mode = SANDBOX_MODES[self.sandbox_mode_combo.get_selected()]
-        desktop_environment = DESKTOP_ENVIRONMENTS[
-            self.desktop_environment_combo.get_selected()
-        ]
+        self.append_log(
+            translate(
+                self.language,
+                "start_launching_log",
+                mode=sandbox_mode,
+                desktop=desktop_environment,
+                ram=ram,
+                cpu=cpu,
+                res=res,
+                seccomp=seccomp,
+            )
+        )
+
+        lang = self.language
 
         def run_thread():
             engine_path = resolve_bin("safebox-core")
@@ -1531,6 +1663,7 @@ class SafeBoxGUI:
                         self.append_log, line.rstrip("\r\n"), is_error
                     )
 
+            rc = 1
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -1558,14 +1691,15 @@ class SafeBoxGUI:
                 rc = proc.wait()
                 for reader in readers:
                     reader.join()
-            except OSError as error:
+            except Exception as error:
                 self.GLib.idle_add(
                     self.append_log,
-                    f"[HATA] Engine başlatılamadı: {error}",
+                    translate(lang, "engine_launch_failed", error=error),
                     True,
                 )
                 rc = 1
-            self.GLib.idle_add(self.on_sandbox_finished, rc)
+            finally:
+                self.GLib.idle_add(self.on_sandbox_finished, rc)
 
         threading.Thread(target=run_thread, daemon=True).start()
 
@@ -1575,7 +1709,7 @@ class SafeBoxGUI:
             self._busy_importing = False
             self.btn_start.set_sensitive(True)
             self.btn_start.set_label(translate(self.language, "start"))
-            self.append_log("[KAPANDI] Sanal alan sonlandırıldı.")
+            self.append_log(translate(self.language, "sandbox_closed_log"))
             self.refresh_status()
             return
 
@@ -1584,14 +1718,14 @@ class SafeBoxGUI:
             self._busy_importing = False
             self.btn_start.set_sensitive(True)
             self.btn_start.set_label(translate(self.language, "start"))
-            self.append_log("[UYARI] SafeBox zaten çalışıyor. Aynı anda birden fazla oturum açılamaz.")
+            self.append_log(translate(self.language, "sandbox_already_running_log"))
             self.refresh_status()
             return
 
         if returncode == 105:
             self._busy_importing = False
             self._update_status_labels()
-            self.append_log("[HATA] RootFS eksik. Kurulum gerekiyor.")
+            self.append_log(translate(self.language, "sandbox_rootfs_missing_log"), is_error=True)
             dialog = self.Adw.MessageDialog.new(
                 self.window,
                 translate(self.language, "rootfs_dialog_title"),
@@ -1611,7 +1745,10 @@ class SafeBoxGUI:
         self._busy_importing = False
         self.btn_start.set_label(translate(self.language, "start"))
         self.refresh_status()
-        self.append_log(f"[HATA] Beklenmeyen kapanış (Hata kodu: {returncode})")
+        self.append_log(
+            translate(self.language, "sandbox_unexpected_exit_log", code=returncode),
+            is_error=True,
+        )
 
         # Hata detaylarını yalnızca son oturum logundan çıkar
         log_path = os.path.expanduser("~/.local/share/safebox/safebox-engine.log")
@@ -1630,7 +1767,7 @@ class SafeBoxGUI:
                     if "bwrap:" in line or "failed to exec" in line or "[HATA]" in line
                 ]
                 if error_lines:
-                    self.append_log("--- Hata Detayı ---")
+                    self.append_log(translate(self.language, "sandbox_error_details_header"))
                     for el in error_lines[-3:]:
                         self.append_log(el, is_error=True)
                     self.append_log("-------------------")
@@ -1648,7 +1785,7 @@ class SafeBoxGUI:
         self._start_rootfs_install()
 
     def _start_rootfs_install(self, *_args):
-        if self._busy_installing:
+        if self._busy_installing or self._busy_starting or self._busy_stopping:
             return
         if not shutil.which("pkexec"):
             self.append_log(
@@ -1662,7 +1799,8 @@ class SafeBoxGUI:
             )
             self.refresh_status()
             return
-        if not shutil.which("safebox-setup"):
+        setup_bin = resolve_bin("safebox-setup")
+        if not os.path.isfile(setup_bin) or not os.access(setup_bin, os.X_OK):
             self.append_log(
                 translate(
                     self.language,
@@ -1676,17 +1814,16 @@ class SafeBoxGUI:
             return
 
         self._busy_installing = True
-        self.btn_start.set_sensitive(False)
-        self.btn_start.set_label(translate(self.language, "installing_rootfs"))
-        self.btn_install_rootfs.set_sensitive(False)
-        self.btn_install_rootfs.set_label(translate(self.language, "installing_rootfs"))
+        self._update_status_labels()
         self.append_log(translate(self.language, "rootfs_install_started"))
         self.nav_list.select_row(self.nav_rows[3])
+        lang = self.language
 
         def setup_thread():
+            returncode = 127
             try:
                 process = subprocess.Popen(
-                    ["pkexec", "safebox-setup", "--yes"],
+                    ["pkexec", setup_bin, "--yes"],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -1698,18 +1835,20 @@ class SafeBoxGUI:
                     for line in process.stdout:
                         self.GLib.idle_add(self.append_log, line.rstrip("\r\n"))
                 returncode = process.wait()
-            except OSError as error:
+            except Exception as error:
                 self.GLib.idle_add(
                     self.append_log,
                     translate(
-                        self.language,
+                        lang,
                         "rootfs_install_unavailable",
                         code=127,
                         error=str(error),
                     ),
+                    True,
                 )
                 returncode = 127
-            self.GLib.idle_add(self._finish_rootfs_install, returncode)
+            finally:
+                self.GLib.idle_add(self._finish_rootfs_install, returncode)
 
         threading.Thread(target=setup_thread, daemon=True).start()
 
@@ -1734,7 +1873,17 @@ def main():
 
     _GTK = (Gtk, Adw, GLib, Gdk)
     app = Adw.Application(application_id="com.winexe.safebox")
-    app.connect("activate", lambda application: SafeBoxGUI(application).window.present())
+
+    def on_activate(application):
+        active_window = application.get_active_window()
+        if active_window is not None:
+            active_window.present()
+            return
+        gui = SafeBoxGUI(application)
+        application._safebox_gui = gui
+        gui.window.present()
+
+    app.connect("activate", on_activate)
     return app.run(None)
 
 

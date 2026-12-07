@@ -19,6 +19,8 @@ const COMPLETE_MARKER: &str = ".safebox-rootfs-complete";
 const IN_PROGRESS_MARKER: &str = ".safebox-rootfs-in-progress";
 
 const MS_BIND: u64 = 4096;
+const MS_REC: u64 = 16384;
+const MS_SLAVE: u64 = 1 << 19;
 const MNT_DETACH: i32 = 2;
 const STDIN_FILENO: i32 = 0;
 const X_OK: i32 = 1;
@@ -27,7 +29,10 @@ const SIGTERM_NUM: i32 = 15;
 const SIG_ERR: usize = usize::MAX;
 const LOCK_EX: i32 = 2;
 const LOCK_NB: i32 = 4;
-const O_NOFOLLOW: i32 = 0x20000;
+#[cfg(target_arch = "aarch64")]
+const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(not(target_arch = "aarch64"))]
+const O_NOFOLLOW: i32 = 0o400000;
 
 static RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
@@ -597,9 +602,9 @@ fn find_mountpoints_under(root: &Path, mountinfo_path: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    // Unmount deepest child mounts first (e.g. dev/pts before dev)
+    // Unmount deepest child mounts first (e.g. dev/pts before dev); do NOT dedup
+    // so stacked mounts at identical paths are all popped cleanly.
     found.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
-    found.dedup();
     found
 }
 
@@ -644,10 +649,25 @@ fn bind_mount(source: &Path, target: &Path) -> io::Result<()> {
             std::ptr::null(),
         )
     };
-    if rc == 0 {
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Isolate submount/umount propagation from the host namespace.
+    let slave_rc = unsafe {
+        mount(
+            std::ptr::null(),
+            dst_c.as_ptr().cast::<u8>(),
+            std::ptr::null(),
+            MS_REC | MS_SLAVE,
+            std::ptr::null(),
+        )
+    };
+    if slave_rc == 0 {
         Ok(())
     } else {
-        Err(io::Error::last_os_error())
+        let err = io::Error::last_os_error();
+        let _ = unsafe { umount2(dst_c.as_ptr().cast::<u8>(), MNT_DETACH) };
+        Err(err)
     }
 }
 
@@ -692,9 +712,27 @@ fn run_checked_cmd(prog: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Res
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let status = cmd
-        .status()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("'{prog}' çalıştırılamadı: {e}"))?;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if let Err(code) = check_aborted_signal() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("İşlem sinyal ile durduruldu (kod {code})"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("'{prog}' beklenemedi: {e}"));
+            }
+        }
+    };
     if status.success() {
         Ok(())
     } else {
@@ -997,15 +1035,8 @@ fn run_setup(cfg: SetupConfig) -> i32 {
     }
     print_ok("Tüm Cinnamon bileşenleri başarıyla kuruldu ve çalıştırılabilir durumda.");
 
-    let _ = fs::remove_file(&policy_rc);
-    if let Err(e) = guard.unmount_rootfs_tmp() {
-        print_error(&e);
-        return 1;
-    }
-    print_ok("Masaüstü ortamı kuruldu.");
-
     print_info("Türkçe dil desteği ayarlanıyor...");
-    let _ = run_checked_cmd(
+    if let Err(e) = run_checked_cmd(
         "chroot",
         &[
             &tmp_str,
@@ -1014,7 +1045,12 @@ fn run_setup(cfg: SetupConfig) -> i32 {
             "sed -i 's/# tr_TR.UTF-8 UTF-8/tr_TR.UTF-8 UTF-8/' /etc/locale.gen 2>/dev/null || true; locale-gen tr_TR.UTF-8 2>/dev/null || true",
         ],
         &[],
-    );
+    ) {
+        print_warn(&e);
+        if check_aborted_signal().is_err() {
+            return 1;
+        }
+    }
     print_ok("Dil desteği ayarlandı.");
 
     print_info("Gereksiz dosyalar temizleniyor...");
@@ -1024,7 +1060,7 @@ fn run_setup(cfg: SetupConfig) -> i32 {
             &tmp_str,
             "/bin/bash",
             "-c",
-            "apt-get clean && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /var/cache/* /tmp/*",
+            "apt-get clean && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /var/cache/apt/archives/*.deb /tmp/*",
         ],
         &[],
     ) {
@@ -1032,6 +1068,13 @@ fn run_setup(cfg: SetupConfig) -> i32 {
         return 1;
     }
     print_ok("Temizlik tamamlandı.");
+
+    let _ = fs::remove_file(&policy_rc);
+    if let Err(e) = guard.unmount_rootfs_tmp() {
+        print_error(&e);
+        return 1;
+    }
+    print_ok("Masaüstü ortamı kuruldu.");
 
     let _ = fs::remove_file(guard.rootfs_tmp.join(IN_PROGRESS_MARKER));
     if let Err(e) = fs::write(guard.rootfs_tmp.join(COMPLETE_MARKER), b"") {
@@ -1251,6 +1294,7 @@ mod tests {
             "100 1 0:5 / /var/lib/safebox/rootfs.tmp/proc rw - proc proc rw\n\
              101 1 0:6 / /var/lib/safebox/rootfs.tmp/dev rw - devtmpfs udev rw\n\
              102 101 0:7 / /var/lib/safebox/rootfs.tmp/dev/pts rw - devpts devpts rw\n\
+             104 102 0:9 / /var/lib/safebox/rootfs.tmp/dev/pts rw - devpts stacked rw\n\
              103 1 0:8 / /home/user rw - ext4 /dev/sda1 rw\n",
         )
         .unwrap();
@@ -1259,6 +1303,7 @@ mod tests {
         assert_eq!(
             found,
             vec![
+                PathBuf::from("/var/lib/safebox/rootfs.tmp/dev/pts"),
                 PathBuf::from("/var/lib/safebox/rootfs.tmp/dev/pts"),
                 PathBuf::from("/var/lib/safebox/rootfs.tmp/proc"),
                 PathBuf::from("/var/lib/safebox/rootfs.tmp/dev"),

@@ -72,9 +72,12 @@ fn is_error_message(msg: &str) -> bool {
     msg.starts_with("[HATA]") || msg.starts_with("[ERROR]")
 }
 
-fn log_early_error(path: &Path, msg: &str) {
+pub(crate) fn log_early_error(path: &Path, msg: &str) {
     if let Some(mut log) = EngineLog::open_append(path) {
         log.line(msg);
+        if !is_error_message(msg) {
+            eprintln!("{msg}");
+        }
     } else {
         eprintln!("{msg}");
     }
@@ -156,19 +159,21 @@ impl RuntimeGuard {
         let xephyr_pid = self.xephyr_pid;
         if let Some(mut child) = self.xephyr.take() {
             let pid = child.id();
-            sys::send_sigterm(pid);
-            let deadline = Instant::now() + Duration::from_millis(200);
-            let mut exited = false;
-            while Instant::now() < deadline {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    exited = true;
-                    break;
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                sys::send_sigterm(pid);
+                let deadline = Instant::now() + Duration::from_millis(200);
+                let mut exited = false;
+                while Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        exited = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
                 }
-                thread::sleep(Duration::from_millis(25));
-            }
-            if !exited {
-                sys::send_sigkill(pid);
-                let _ = child.wait();
+                if !exited {
+                    sys::send_sigkill(pid);
+                    let _ = child.wait();
+                }
             }
         }
         if let Some(reader) = self.xephyr_stderr_reader.take() {
@@ -324,7 +329,7 @@ fn find_free_display() -> Option<String> {
     for d in 10..=99 {
         let unix_sock = PathBuf::from(format!("/tmp/.X11-unix/X{d}"));
         let lock = PathBuf::from(format!("/tmp/.X{d}-lock"));
-        if !unix_sock.exists() && !lock.exists() {
+        if fs::symlink_metadata(&unix_sock).is_err() && fs::symlink_metadata(&lock).is_err() {
             return Some(format!(":{d}"));
         }
     }
@@ -387,22 +392,33 @@ fn launch_and_wait_xephyr(guard: &mut RuntimeGuard, disp: &str, resolution: &str
     let mut ready = false;
 
     for i in 1..=100 {
+        if let Some(sig) = sys::take_received_signal() {
+            guard.log_line(&format!(
+                "[BİLGİ] Xephyr başlatılırken kesinti sinyali ({sig}) alındı."
+            ));
+            let _ = child.kill();
+            let _ = child.wait();
+            guard.xephyr = None;
+            return false;
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 guard.log_line(&format!(
                     "[HATA] Xephyr {disp} ekranı için soket hazır olmadan kapandı (durum: {status})."
                 ));
-                guard.xephyr = Some(child);
+                guard.xephyr = None;
                 return false;
             }
             Err(error) => {
                 guard.log_line(&format!("[HATA] Xephyr {disp} ekranı izlenemedi: {error}"));
-                guard.xephyr = Some(child);
+                let _ = child.kill();
+                let _ = child.wait();
+                guard.xephyr = None;
                 return false;
             }
             Ok(None) => {}
         }
-        if sock_path.exists() {
+        if fs::symlink_metadata(&sock_path).is_ok() {
             if let Some(xlsclients) = &xlsclients {
                 let probe = Command::new(xlsclients)
                     .env_remove("XAUTHORITY")
@@ -822,6 +838,7 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
                 }
                 Ok(Some(status)) => {
                     abort_probe(&mut desktop_probe);
+                    guard.xephyr = None;
                     guard.log_line(&format!(
                         "[HATA] Xephyr beklenmedik biçimde kapandı (durum: {status}, çıkış kodu: {}).",
                         status.code().map_or_else(|| "sinyal".into(), |code| code.to_string())
@@ -831,6 +848,7 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
                 }
                 Err(error) => {
                     abort_probe(&mut desktop_probe);
+                    guard.xephyr = None;
                     guard.log_line(&format!("[HATA] Xephyr süreç durumu izlenemedi: {error}"));
                     stop_sandbox_child(systemd_child);
                     return sys::EXIT_MISSING_TOOL_OR_XEPHYR;

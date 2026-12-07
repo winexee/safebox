@@ -6,6 +6,7 @@ import multiprocessing
 import os
 import re
 import shutil
+import stat
 import tempfile
 from dataclasses import dataclass
 
@@ -20,6 +21,7 @@ WATCHDOG_DESKTOP_STALE_SECONDS = 20
 WATCHDOG_STRIKE_THRESHOLD = 2
 MIN_CPU_SAMPLE_WINDOW_SECONDS = 0.75
 MAX_IMPORT_FILE_BYTES = 256 * 1024 * 1024
+FALLBACK_APP_VERSION = "2.1.1"
 
 
 @dataclass(frozen=True)
@@ -142,7 +144,7 @@ TRANSLATIONS = {
         "hardware_acceleration_description": "GPU device passthrough is unavailable by design.",
         "permission_settings": "Sandbox permissions",
         "network": "Network access",
-        "network_description": "Shares the host network. Off keeps network access isolated.",
+        "network_description": "Shares the host network (and abstract Unix sockets). Off keeps network isolated.",
         "audio": "Audio access",
         "audio_description": "Shares the host audio socket and may expose microphone access.",
         "shared_folder": "Writable shared folder",
@@ -191,6 +193,41 @@ TRANSLATIONS = {
         "install": "Set up",
         "cancel": "Cancel",
         "sandbox_ready_log": "SafeBox is ready (version: {version}).",
+        "console_help_hint": "Type 'help' to see available commands.",
+        "console_help_text": "SafeBox Version: {version}\n--- Available Commands ---\nhelp      : Show this help menu\nstatus    : Show SafeBox status\nsysinfo   : Show system details\npurge     : Clear cached mock directories\ndeveloper : Toggle developer mode\nclear     : Clear console output",
+        "developer_mode_state": "Developer Mode: {state}",
+        "developer_cmds_hint": "Developer commands active (test, test ultra, and tools: uname, etc.).",
+        "developer_mode_required": "Developer Mode ('developer') must be active to run this command.",
+        "diagnostics_starting": "[STARTING SYSTEM DIAGNOSTICS]",
+        "console_status_running": "SafeBox Status: Running (PID: {pid})\nDesktop: {desktop}",
+        "console_status_running_details": "\nDisplay: {display} | RAM: {ram}GB | CPU: {cpu} | Network: {net} | Seccomp: {seccomp}",
+        "console_status_idle": "SafeBox Status: Ready (No active session)\nDesktop: {desktop}",
+        "console_net_shared": "Shared",
+        "console_net_isolated": "Isolated",
+        "console_seccomp_enabled": "Enabled",
+        "console_seccomp_disabled": "Disabled",
+        "console_sysinfo": "SafeBox Version: {version}\nCore: Rust (safebox-core)\nMode: {mode}\nDesktop: {desktop}\nRootFS: {rootfs}",
+        "console_rootfs_ready": "Ready",
+        "console_rootfs_missing": "Missing/Uninstalled",
+        "state_on": "ON",
+        "state_off": "OFF",
+        "unknown_error": "unknown error",
+        "console_purge_active": "[WARN] Cannot clear cache while SafeBox is active. Stop the session first.",
+        "console_purge_done": "Cache cleared. Removed items: {count}",
+        "console_purge_failed": "[ERROR] Purge failed: {error}",
+        "console_syntax_error": "[ERROR] Invalid command syntax: {error}",
+        "console_cmd_denied": "[ERROR] Command '{cmd}' is not allowed!",
+        "console_cmd_allowed": "Allowed system commands: {allowed}",
+        "console_exit_warning": "[WARN] Exit code: {code}",
+        "console_invalid_command": "Invalid command. Type 'help' to see available commands.",
+        "start_select_resources": "[ERROR] Please select RAM, CPU, and resolution.",
+        "start_launching_log": "[STARTING] Mode={mode}, Desktop={desktop}, RAM={ram}GB, CPU={cpu}, Display={res}, Seccomp={seccomp}...",
+        "engine_launch_failed": "[ERROR] Could not start safebox-core: {error}",
+        "sandbox_closed_log": "[CLOSED] Sandbox session terminated.",
+        "sandbox_already_running_log": "[WARN] SafeBox is already running. Concurrent sessions are not allowed.",
+        "sandbox_rootfs_missing_log": "[ERROR] RootFS is missing. Setup is required.",
+        "sandbox_unexpected_exit_log": "[ERROR] Unexpected sandbox exit (exit code: {code})",
+        "sandbox_error_details_header": "--- Error Details ---",
     },
     "tr": {
         "app_title": "SafeBox",
@@ -300,7 +337,7 @@ TRANSLATIONS = {
         "hardware_acceleration_description": "GPU aygıtı aktarımı tasarım gereği kullanılamaz.",
         "permission_settings": "Sanal alan izinleri",
         "network": "Ağ erişimi",
-        "network_description": "Ana sistem ağını paylaşır. Kapalıyken ağ yalıtılır.",
+        "network_description": "Ana sistem ağını (ve soyut Unix soketlerini) paylaşır. Kapalıyken ağ yalıtılır.",
         "audio": "Ses erişimi",
         "audio_description": "Ana sistem ses soketini paylaşır ve mikrofon erişimi açabilir.",
         "shared_folder": "Yazılabilir paylaşılan klasör",
@@ -349,6 +386,41 @@ TRANSLATIONS = {
         "install": "Kur",
         "cancel": "İptal",
         "sandbox_ready_log": "SafeBox hazır (sürüm: {version}).",
+        "console_help_hint": "Komut listesini görmek için 'help' yazabilirsiniz.",
+        "console_help_text": "SafeBox Sürüm: {version}\n--- Kullanılabilir Komutlar ---\nhelp      : Bu yardım menüsünü gösterir\nstatus    : SafeBox durumunu gösterir\nsysinfo   : Sistem bilgilerini gösterir\npurge     : Önbelleği temizler\ndeveloper : Geliştirici modunu açar/kapatır\nclear     : Konsol ekranını temizler",
+        "developer_mode_state": "Geliştirici Modu: {state}",
+        "developer_cmds_hint": "Geliştirici komutları aktif. (test, test ultra ve sistem komutları: uname, vb.)",
+        "developer_mode_required": "Bu komutu kullanabilmek için Geliştirici Modu (developer) aktif olmalıdır.",
+        "diagnostics_starting": "[SİSTEM TESTİ BAŞLANIYOR]",
+        "console_status_running": "SafeBox Durumu: Çalışıyor (PID: {pid})\nMasaüstü: {desktop}",
+        "console_status_running_details": "\nEkran: {display} | RAM: {ram}GB | CPU: {cpu} | Ağ: {net} | Seccomp: {seccomp}",
+        "console_status_idle": "SafeBox Durumu: Hazır (Çalışan oturum yok)\nMasaüstü: {desktop}",
+        "console_net_shared": "Paylaşımlı",
+        "console_net_isolated": "İzole",
+        "console_seccomp_enabled": "Etkin",
+        "console_seccomp_disabled": "Kapalı",
+        "console_sysinfo": "SafeBox Sürüm: {version}\nÇekirdek: Rust (safebox-core)\nMod: {mode}\nMasaüstü: {desktop}\nRootFS: {rootfs}",
+        "console_rootfs_ready": "Hazır",
+        "console_rootfs_missing": "Bilinmiyor/Eksik",
+        "state_on": "AÇIK",
+        "state_off": "KAPALI",
+        "unknown_error": "bilinmeyen hata",
+        "console_purge_active": "[UYARI] SafeBox aktifken önbellek temizlenemez. Önce oturumu kapatın.",
+        "console_purge_done": "Önbellek temizlendi. Öğeler: {count}",
+        "console_purge_failed": "[HATA] Purge başarısız: {error}",
+        "console_syntax_error": "[HATA] Geçersiz komut sözdizimi: {error}",
+        "console_cmd_denied": "[HATA] '{cmd}' komutuna izin yok!",
+        "console_cmd_allowed": "İzin verilen sistem komutları: {allowed}",
+        "console_exit_warning": "[UYARI] Çıkış kodu: {code}",
+        "console_invalid_command": "Geçersiz komut. Komutları görmek için 'help' yazın.",
+        "start_select_resources": "[HATA] Lütfen RAM, CPU ve çözünürlük seçin.",
+        "start_launching_log": "[BAŞLATILIYOR] Mod={mode}, Masaüstü={desktop}, RAM={ram}GB, CPU={cpu}, Ekran={res}, Seccomp={seccomp}...",
+        "engine_launch_failed": "[HATA] Engine başlatılamadı: {error}",
+        "sandbox_closed_log": "[KAPANDI] Sanal alan sonlandırıldı.",
+        "sandbox_already_running_log": "[UYARI] SafeBox zaten çalışıyor. Aynı anda birden fazla oturum açılamaz.",
+        "sandbox_rootfs_missing_log": "[HATA] RootFS eksik. Kurulum gerekiyor.",
+        "sandbox_unexpected_exit_log": "[HATA] Beklenmeyen kapanış (Hata kodu: {code})",
+        "sandbox_error_details_header": "--- Hata Detayı ---",
     },
 }
 
@@ -544,11 +616,13 @@ def validate_import_file_candidate(
     if not file_path or not isinstance(file_path, str):
         return False, "import_file_local_error", {}
     try:
-        resolved = os.path.realpath(file_path)
-        if not os.path.isfile(resolved):
+        if os.path.islink(file_path):
             return False, "import_file_invalid_error", {}
-        size = os.path.getsize(resolved)
-    except OSError:
+        file_stat = os.lstat(file_path)
+        if not stat.S_ISREG(file_stat.st_mode):
+            return False, "import_file_invalid_error", {}
+        size = file_stat.st_size
+    except (OSError, ValueError):
         return False, "import_file_invalid_error", {}
     if size > max_bytes:
         return (
@@ -716,7 +790,7 @@ def get_app_version(metadata_paths=None):
                 return match.group(1).split("-", 1)[0]
         except (OSError, UnicodeError):
             continue
-    return "unknown"
+    return FALLBACK_APP_VERSION
 
 
 def resolve_bin(binary_name):

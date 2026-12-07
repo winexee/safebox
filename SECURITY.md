@@ -46,7 +46,7 @@ SafeBox follows **fail-closed, least-privilege defaults** in both CLI and GUI:
 | **Writable Share (`shared_folder`)** | **Disabled (`false`)** | Even when requested in GUI, disabled automatically in Instant Host Read-Only mode. |
 | **GPU / Host X11 (`DRI`, `:0`)** | **Disabled (not configurable)** | Host GPU nodes (`/dev/dri`, NVIDIA) and host `:0` X11 sockets are never bound into the container. |
 | **Permission Persistence** | **Never saved** | Security-expanding permissions are session-only (`default_user_settings()` and `load_user_settings()` discard permission fields). |
-| **File Import (`--import-file`)** | **Private & Read-Only** | Validates regular non-empty host files (`<= 256 MiB`, requires `16 MiB` free headroom), copies to a `0600` per-user temporary file, and mounts it `--ro-bind` at `/home/safebox/SafeBox-Import/<filename>`. |
+| **File Import (`--import-file`)** | **Private & Read-Only** | Validates regular host files (`<= 256 MiB`, requires `16 MiB` free headroom), copies to a `0600` per-user temporary file, and mounts it `--ro-bind` at `/home/safebox/Imported/<filename>`. |
 
 ---
 
@@ -58,7 +58,7 @@ SafeBox follows **fail-closed, least-privilege defaults** in both CLI and GUI:
   - Because host binaries and global configuration under `/usr` and allowlisted `/etc` entries are readable inside the sandbox, **any sensitive data placed in world-readable host system directories or `/usr` could be readable by guest processes** (though not writable).
 - **Isolated RootFS Mode (`--mode rootfs`):**
   - Boots an isolated Debian/Ubuntu filesystem tree installed under `/var/lib/safebox/rootfs` (mounted `--ro-bind`).
-  - Does not expose host `/usr` packages or host `/etc` configuration files (except resolver `/etc/resolv.conf` when `NET=1`), and optionally supports a writable `~/SafeBox-Paylasim` bind when explicitly enabled.
+  - Does not expose host `/usr` packages or host `/etc` configuration files (except resolver `/etc/resolv.conf` and, when present, `/run/systemd/resolve` when `NET=1`), and optionally supports a writable `~/SafeBox-Paylasim` bind when explicitly enabled.
 
 ---
 
@@ -67,7 +67,7 @@ SafeBox follows **fail-closed, least-privilege defaults** in both CLI and GUI:
 1. **Shared Linux Kernel:** Kernel vulnerabilities can cross container/namespace boundaries. Keep the host kernel patched.
 2. **X11 Inside Xephyr (`-nolisten tcp`):** Applications inside the container share one nested X11 display server (`Xephyr`); X11 clients within the same sandbox session are not isolated from each other (clipboard/input inside the nested session).
 3. **Enabling Network, Audio, or Writable Share:**
-   - `NET=1` exposes local/LAN and host network interfaces to guest apps.
+   - `NET=1` exposes host/LAN network interfaces and **Linux abstract Unix domain sockets** (`@\0...` sockets such as abstract Xorg/Xwayland or IPC sockets authenticated by `SO_PEERCRED` are network-namespace-scoped, not mount-namespace-scoped).
    - `AUDIO=1` exposes host PulseAudio/PipeWire sockets, permitting audio playback and potential host microphone capture.
    - `SHARE=1` allows persistent host disk writes inside `~/SafeBox-Paylasim`.
    - `SECCOMP=0` disables syscall filtering and substantially widens kernel attack surface; SafeBox displays an explicit warning badge when turned off.

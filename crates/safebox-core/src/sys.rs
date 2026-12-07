@@ -34,6 +34,11 @@ const SIGINT_NUM: i32 = 2;
 const SIGKILL_NUM: i32 = 9;
 const SIGTERM_NUM: i32 = 15;
 const SIG_ERR: usize = usize::MAX;
+pub const O_NONBLOCK: i32 = 0o4000;
+#[cfg(target_arch = "aarch64")]
+pub const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(not(target_arch = "aarch64"))]
+pub const O_NOFOLLOW: i32 = 0o400000;
 
 static RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
@@ -189,16 +194,20 @@ pub fn online_cpu_count() -> usize {
 
 pub fn send_sigterm(pid: u32) {
     if let Ok(p) = i32::try_from(pid) {
-        unsafe {
-            let _ = kill(p, SIGTERM_NUM);
+        if p > 0 {
+            unsafe {
+                let _ = kill(p, SIGTERM_NUM);
+            }
         }
     }
 }
 
 pub fn send_sigkill(pid: u32) {
     if let Ok(p) = i32::try_from(pid) {
-        unsafe {
-            let _ = kill(p, SIGKILL_NUM);
+        if p > 0 {
+            unsafe {
+                let _ = kill(p, SIGKILL_NUM);
+            }
         }
     }
 }
@@ -283,5 +292,11 @@ mod tests {
     fn reports_nonzero_disk_space_for_temp_dir() {
         let free = available_disk_space_bytes(&std::env::temp_dir()).expect("statvfs succeeds");
         assert!(free > 0);
+    }
+
+    #[test]
+    fn send_signal_ignores_zero_pid() {
+        send_sigterm(0);
+        send_sigkill(0);
     }
 }

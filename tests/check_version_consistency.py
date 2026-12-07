@@ -151,6 +151,16 @@ def collect_versions(repo_root):
         badge_match = re.search(r"Release-v(\d+\.\d+\.\d+)", readme_text)
         versions[readme] = badge_match.group(1) if badge_match else None
 
+    state_text = _read_text(repo_root, "usr/share/safebox/safebox_gui_state.py")
+    state_match = re.search(
+        r'^FALLBACK_APP_VERSION\s*=\s*["\'](\d+\.\d+\.\d+)["\']$',
+        state_text,
+        flags=re.MULTILINE,
+    )
+    versions["usr/share/safebox/safebox_gui_state.py"] = (
+        state_match.group(1) if state_match else None
+    )
+
     return versions
 
 

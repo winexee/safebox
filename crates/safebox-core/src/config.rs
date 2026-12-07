@@ -26,6 +26,13 @@ impl SandboxMode {
             )),
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Rootfs => "rootfs",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +65,16 @@ impl DesktopEnvironment {
             Self::Icewm => "icewm",
             Self::Xfce => "xfce",
             Self::Cinnamon => "cinnamon",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Openbox => "Openbox",
+            Self::Icewm => "IceWM",
+            Self::Xfce => "XFCE",
+            Self::Cinnamon => "Cinnamon 2D",
         }
     }
 }
@@ -489,6 +506,15 @@ fn parse_bool_flag(s: &str) -> Result<bool, String> {
 }
 
 pub fn find_in_path(bin_name: &str) -> Option<PathBuf> {
+    if let Some(snap_dir) = env::var_os("SNAP").filter(|v| !v.is_empty()) {
+        let snap_root = PathBuf::from(snap_dir);
+        for sub in ["usr/bin", "bin"] {
+            let candidate = snap_root.join(sub).join(bin_name);
+            if sys::is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
             let candidate = dir.join(bin_name);

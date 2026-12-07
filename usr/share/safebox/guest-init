@@ -65,7 +65,7 @@ if [ "$selected_desktop" = "openbox" ]; then
     openbox_menu="$HOME/.config/openbox/menu.xml"
     if [ ! -e "$openbox_menu" ]; then
         terminal_command=""
-        for candidate in x-terminal-emulator xterm gnome-terminal; do
+        for candidate in x-terminal-emulator xfce4-terminal xterm gnome-terminal; do
             if command -v "$candidate" >/dev/null 2>&1; then
                 terminal_command="$candidate"
                 break
@@ -165,6 +165,11 @@ fi
 for app in "${GUEST_APPS[@]}"; do
     app_file="/tmp/guest-apps/${app}.desktop"
     if [ -f "$app_file" ]; then
+        exec_line="$(sed -n 's/^Exec=//p' "$app_file" | head -n 1)"
+        exec_bin="${exec_line%% *}"
+        if [ -n "$exec_bin" ] && ! command -v "$exec_bin" >/dev/null 2>&1; then
+            continue
+        fi
         if cp "$app_file" /home/safebox/Desktop/ 2>/dev/null; then
             chmod +x "/home/safebox/Desktop/${app}.desktop" 2>/dev/null || true
         fi

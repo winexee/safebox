@@ -17,6 +17,7 @@ Depends: ${misc:Depends},
          python3-gi,
          gir1.2-gtk-4.0,
          gir1.2-adw-1,
+         librsvg2-common,
          debootstrap,
          pkexec | policykit-1,
          openbox,
@@ -24,5 +25,6 @@ Depends: ${misc:Depends},
          util-linux,
          systemd
 Description: Namespace tabanlı izole konteyner masaüstü ortamı
- SafeBox; Bubblewrap, Cinnamon ve Xephyr altyapısını birleştirerek
- konteyner (namespace) izolasyonlu bir sanal masaüstü ortamı sunar.
+ SafeBox; Bubblewrap, Xephyr ve Openbox/IceWM/XFCE/Cinnamon oturumlarını
+ birleştirerek Salt Okunur Ana Sistem veya İzole RootFS modunda çalışan
+ konteyner (namespace) tabanlı bir sanal masaüstü ortamı sunar.

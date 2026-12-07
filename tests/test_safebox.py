@@ -365,6 +365,24 @@ class TestSafeBoxStatusHelpers(unittest.TestCase):
                 validate(td, running=False),
                 (False, "import_file_invalid_error", {}),
             )
+            symlink_to_file = os.path.join(td, "link-to-note.txt")
+            os.symlink(small, symlink_to_file)
+            self.assertEqual(
+                validate(symlink_to_file, running=False),
+                (False, "import_file_invalid_error", {}),
+            )
+            dangling_symlink = os.path.join(td, "dangling-link.txt")
+            os.symlink(os.path.join(td, "does-not-exist"), dangling_symlink)
+            self.assertEqual(
+                validate(dangling_symlink, running=False),
+                (False, "import_file_invalid_error", {}),
+            )
+            fifo_path = os.path.join(td, "pipe.fifo")
+            os.mkfifo(fifo_path)
+            self.assertEqual(
+                validate(fifo_path, running=False),
+                (False, "import_file_invalid_error", {}),
+            )
             oversized = os.path.join(td, "big.bin")
             with open(oversized, "wb") as fh:
                 fh.write(b"12345")
@@ -453,6 +471,68 @@ class TestSafeBoxStatusHelpers(unittest.TestCase):
         self.assertEqual(len(logs), 1)
         self.assertTrue(logs[0][1])
         self.assertIn("0::", logs[0][0])
+
+    def test_resource_monitor_language_switch_preserves_cpu_sample(self):
+        class FakeLabel:
+            def __init__(self):
+                self.text = ""
+
+            def set_text(self, value):
+                self.text = value
+
+        gui = safebox_gui.SafeBoxGUI.__new__(safebox_gui.SafeBoxGUI)
+        gui.language = "tr"
+        gui.cpu_usage_value = FakeLabel()
+        gui.memory_usage_value = FakeLabel()
+        gui.console_view = object()
+        gui._last_cpu_sample = (1_000_000, 1.0)
+        gui._last_cpu_display = "12.5%"
+        gui._last_cgroup_error = None
+        gui._last_cgroup_error_language = None
+        gui.append_log = lambda *_args, **_kwargs: None
+
+        status = {
+            "running": True,
+            "cgroup_ok": True,
+            "memory_usage_bytes": 4 * 1024 * 1024,
+            "cpu_usage_usec": 1_000_000,
+            "cpu_cores": 2,
+        }
+        gui.language = "en"
+        gui._update_resource_monitor(status, resample_cpu=False)
+        self.assertEqual(gui.cpu_usage_value.text, "12.5%")
+        self.assertEqual(gui._last_cpu_sample, (1_000_000, 1.0))
+
+    def test_diagnostics_host_mode_and_bilingual_output(self):
+        sys.path.insert(0, SHARE_DIR)
+        import safebox_diagnostics
+
+        logs = []
+        completed = []
+        safebox_diagnostics.run_diagnostics(
+            is_ultra=False,
+            expected_ram_gb=2,
+            expected_cpu_cores=1,
+            net_shared=False,
+            seccomp_enabled=True,
+            sandbox_mode="host",
+            language="en",
+            query_status_fn=lambda: {
+                "running": False,
+                "mode": "host",
+                "rootfs_ok": False,
+                "host_mode_ok": True,
+                "host_mode_missing": [],
+            },
+            find_pid_fn=lambda **_kw: None,
+            log_fn=logs.append,
+            on_complete_fn=lambda: completed.append(True),
+        )
+        self.assertEqual(completed, [True])
+        joined = "\n".join(logs)
+        self.assertIn("Instant Host Mode: bwrap and Xephyr ready", joined)
+        self.assertIn("Sandbox Runtime: FAIL (No active running session)", joined)
+        self.assertIn("[RESULT] PASS: 1 | FAIL: 1", joined)
 
 
 class TestSafeBoxConsoleErrorFormatting(unittest.TestCase):
@@ -601,7 +681,7 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         import check_version_consistency
 
         expected_ver, versions = check_version_consistency.check_versions(REPO_ROOT)
-        self.assertEqual(len(versions), 10)
+        self.assertEqual(len(versions), 11)
 
         with open(os.path.join(REPO_ROOT, "Cargo.toml"), encoding="utf-8") as fh:
             ws_toml = fh.read()
@@ -765,8 +845,11 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         self.assertIn("query_core_status", gui_text)
         self.assertIn("_allowed_cpu_count", gui_text)
         self.assertNotIn('"/var/lib/safebox/rootfs/.safebox-rootfs-complete"', gui_text)
-        self.assertIn('["pkexec", "safebox-setup", "--yes"]', gui_text)
-        self.assertIn("query_core_status", gui_text)
+        self.assertIn('resolve_bin("safebox-setup")', gui_text)
+        self.assertIn('["pkexec", setup_bin, "--yes"]', gui_text)
+        self.assertIn("get_clipboard().set(", gui_text)
+        self.assertNotIn("get_clipboard().set_text(", gui_text)
+        self.assertIn("Gtk.ScrolledWindow", gui_text)
         self.assertFalse(safebox_gui_state.DEFAULT_PERMISSIONS.network)
         self.assertFalse(safebox_gui_state.DEFAULT_PERMISSIONS.audio)
         self.assertFalse(safebox_gui_state.DEFAULT_PERMISSIONS.shared_folder)
@@ -920,6 +1003,10 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
     def test_gui_state_version_and_localization(self):
         with mock.patch.dict(os.environ, {"SNAP": "", "SNAP_VERSION": ""}):
             self.assertEqual(safebox_gui_state.get_app_version(), self._expected_package_version())
+            self.assertEqual(
+                safebox_gui_state.get_app_version(metadata_paths=[]),
+                safebox_gui_state.FALLBACK_APP_VERSION,
+            )
         self.assertEqual(
             set(safebox_gui_state.TRANSLATIONS["en"]),
             set(safebox_gui_state.TRANSLATIONS["tr"]),

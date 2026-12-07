@@ -115,7 +115,6 @@ pub(crate) fn build_host_mount_args(
         ("X11", true, false),
         ("gtk-3.0", true, false),
         ("gtk-4.0", true, false),
-        ("hosts", false, false),
         ("resolv.conf", false, true),
     ];
 
@@ -185,7 +184,8 @@ pub(crate) fn build_host_mount_args(
         ]);
         if entry == "ssl" {
             let private_dir = resolved.join("private");
-            if private_dir.is_dir() && fs::read_dir(&private_dir).is_ok() {
+            // Mask even non-listable (e.g. 0700/0711 root-owned) ssl/private directories.
+            if fs::symlink_metadata(&private_dir).is_ok_and(|metadata| metadata.is_dir()) {
                 args.extend(["--tmpfs".into(), "/etc/ssl/private".into()]);
             }
         }
@@ -248,7 +248,7 @@ pub(crate) fn build_bwrap_args(
         }
         SandboxMode::Host => {
             args.extend(build_host_mount_args(Path::new("/"), cfg.net)?);
-            for f in ["passwd", "group", "nsswitch.conf", "hostname"] {
+            for f in ["passwd", "group", "nsswitch.conf", "hostname", "hosts"] {
                 push_bind(
                     &mut args,
                     "--ro-bind",
@@ -347,6 +347,9 @@ pub(crate) fn build_bwrap_args(
         "/var/tmp".into(),
         "--dir".into(),
         "/var/lib/dbus".into(),
+        "--symlink".into(),
+        "/run".into(),
+        "/var/run".into(),
     ]);
     push_bind(
         &mut args,
@@ -391,16 +394,6 @@ pub(crate) fn build_bwrap_args(
         "--chdir".into(),
         "/home/safebox".into(),
     ]);
-    if cfg.mode == SandboxMode::Rootfs {
-        args.extend([
-            "--ro-bind-try".into(),
-            "/usr/share/icons".into(),
-            "/usr/share/icons".into(),
-            "--ro-bind-try".into(),
-            "/usr/share/themes".into(),
-            "/usr/share/themes".into(),
-        ]);
-    }
 
     push_bind(
         &mut args,
@@ -430,6 +423,17 @@ pub(crate) fn build_bwrap_args(
         }
     } else {
         emit("[BİLGİ] Ağ namespace'i tamamen izole ediliyor (İnternet yok).");
+        if cfg.mode == SandboxMode::Rootfs
+            && fs::symlink_metadata(cfg.rootfs.join("etc/resolv.conf"))
+                .is_ok_and(|metadata| metadata.is_file())
+        {
+            push_bind(
+                &mut args,
+                "--ro-bind",
+                Path::new("/dev/null"),
+                "/etc/resolv.conf",
+            );
+        }
         args.push("--unshare-net".into());
     }
 
@@ -730,6 +734,14 @@ mod tests {
         assert!(args.contains(&"--unshare-uts".to_string()));
         assert!(args.contains(&"--unshare-cgroup-try".to_string()));
         assert!(args.windows(2).any(|args| args == ["--seccomp", "7"]));
+        assert!(args.windows(3).any(|args| {
+            args[0] == "--ro-bind"
+                && args[1] == share_dir.join("guest-etc/hosts").to_string_lossy()
+                && args[2] == "/etc/hosts"
+        }));
+        assert!(args
+            .windows(3)
+            .any(|args| args == ["--symlink", "/run", "/var/run"]));
         assert!(!args.iter().any(|arg| arg == "/etc/resolv.conf"));
         assert!(!args.iter().any(|arg| arg == "/tmp/.X11-unix/X0"));
         assert!(!args.iter().any(|arg| arg == "/dev/dri"));
@@ -751,12 +763,7 @@ mod tests {
         assert!(args
             .windows(3)
             .any(|args| args == ["--ro-bind", tmp.join("usr").to_str().unwrap(), "/usr"]));
-        assert!(args.windows(3).any(|args| args
-            == [
-                "--ro-bind",
-                tmp.join("etc/hosts").to_str().unwrap(),
-                "/etc/hosts"
-            ]));
+        assert!(!args.iter().any(|arg| arg == "/etc/hosts"));
         for missing in [
             "/etc/gtk-4.0",
             "/etc/gtk-3.0",
@@ -890,10 +897,21 @@ mod tests {
                 "escaped symlink was mounted at {forbidden}: {args:?}"
             );
         }
-        // Readable /etc/ssl/private on host is masked with --tmpfs
-        assert!(args
+        // Non-listable (0711/0700) /etc/ssl/private on host is still masked with --tmpfs
+        fs::set_permissions(
+            tmp.join("etc/ssl/private"),
+            fs::Permissions::from_mode(0o711),
+        )
+        .unwrap();
+        let args_711 = build_host_mount_args(&tmp, false).unwrap();
+        assert!(args_711
             .windows(2)
             .any(|w| w == ["--tmpfs", "/etc/ssl/private"]));
+        fs::set_permissions(
+            tmp.join("etc/ssl/private"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
 
         // Valid /etc/resolv.conf -> /run/systemd/resolve/stub-resolv.conf is mounted only when network=true
         let _ = fs::remove_file(tmp.join("etc/resolv.conf"));
@@ -907,6 +925,43 @@ mod tests {
         let net_on = build_host_mount_args(&tmp, true).unwrap();
         assert!(net_on.windows(3).any(|w| w[2] == "/etc/resolv.conf"));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rootfs_mode_masks_resolv_conf_when_network_disabled() {
+        let tmp = std::env::temp_dir().join(format!("safebox_rootfs_resolv_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(rootfs.join("etc")).unwrap();
+        fs::write(rootfs.join("etc/resolv.conf"), "nameserver 8.8.8.8\n").unwrap();
+        let share_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../usr/share/safebox")
+            .canonicalize()
+            .unwrap();
+        let paths = RuntimePaths::for_test_base(&tmp);
+        let cfg = SandboxConfig {
+            mode: SandboxMode::Rootfs,
+            desktop: DesktopEnvironment::Cinnamon,
+            ram_gb: 2,
+            cpu_cores: 1,
+            resolution: "1280x720".into(),
+            share_folder: false,
+            audio: false,
+            net: false,
+            seccomp: true,
+            rootfs,
+            share_dir,
+            import_file: None,
+        };
+        let mut log = None;
+        let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();
+        assert!(args
+            .windows(3)
+            .any(|w| w == ["--ro-bind", "/dev/null", "/etc/resolv.conf"]));
+        assert!(args
+            .windows(3)
+            .any(|w| w == ["--symlink", "/run", "/var/run"]));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

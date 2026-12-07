@@ -61,4 +61,13 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.deb dist/SHA256SUMS --notes-file CHANGELOG.md
+        run: |
+          python3 - "$GITHUB_REF_NAME" <<'PY' > dist/RELEASE_NOTES.md
+          import pathlib, re, sys
+          tag = sys.argv[1]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"^# SafeBox {re.escape(tag)}\b.*?(?=^# SafeBox v|\Z)", text, flags=re.M | re.S)
+          notes = m.group(0).strip() if m else text.strip()
+          print(notes)
+          PY
+          gh release create "$GITHUB_REF_NAME" dist/*.deb dist/SHA256SUMS --notes-file dist/RELEASE_NOTES.md

@@ -119,6 +119,9 @@ def main():
                 gui.appearance_combo.set_selected(2)
                 assert gui.window.has_css_class("light")
                 gui.appearance_combo.set_selected(0)
+                gui._copy_log(None)
+                gui.cmd_entry.set_text("help")
+                gui.on_run_command(None)
                 for row in gui.nav_rows:
                     gui.nav_list.select_row(row)
             except BaseException as exc:  # pragma: no cover - surfaced below

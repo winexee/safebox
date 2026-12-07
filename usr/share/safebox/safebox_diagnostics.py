@@ -10,6 +10,126 @@ import subprocess
 from safebox_gui_state import allowed_cpu_count, cpu_list_count
 
 
+_MESSAGES = {
+    "tr": {
+        "host_ready": "✓ Anında Ana Sistem Modu: bwrap ve Xephyr hazır (RootFS: {rootfs_status}).",
+        "host_missing": "✗ Anında Ana Sistem Modu: Eksik gereksinimler ({missing}).",
+        "rootfs_ready": "✓ RootFS: Tam ve eksiksiz kurulu.",
+        "rootfs_missing": "✗ RootFS: Eksik veya hatalı kurulum (sudo safebox-setup gerekli)",
+        "rootfs_state_present": "kurulu",
+        "rootfs_state_absent": "kurulu değil (isteğe bağlı)",
+        "proc_active_details": "✓ Arka Plan Süreci: Aktif (PID: {pid}, Mod: {mode}, Ekran: {disp}, RAM: {ram}GB, CPU: {cpu})",
+        "proc_active": "✓ Arka Plan Süreci: Aktif (PID: {pid})",
+        "cgroup_ok": "✓ Kaynak Sınırları: Süreç izole edilmiş Cgroup içinde.",
+        "cgroup_ram_ok": "  ✓ Cgroup RAM: Seçilen değer uygulandı (memory.max={actual})",
+        "cgroup_ram_bad": "  ✗ Cgroup RAM: HATALI! Beklenen: {expected}, Uygulanan: {actual}",
+        "cgroup_cpu_ok": "  ✓ Cgroup CPU: Seçilen değer uygulandı (cpu.max={actual})",
+        "cgroup_cpu_bad": "  ✗ Cgroup CPU: HATALI! Beklenen: {expected}, Uygulanan: {actual}",
+        "cgroup_limits_err": "  ⚠ Cgroup Limitleri doğrulanamadı: {err}",
+        "cpu_aff_ok": "  ✓ CPU Affinity: {count} çekirdek sınırı doğrulandı ({spec})",
+        "cpu_aff_bad": "  ✗ CPU Affinity: Beklenen {expected} çekirdek, bulunan {actual} ({spec})",
+        "cpu_aff_missing": "  ⚠ CPU Affinity: Cpus_allowed_list bulunamadı.",
+        "cpu_aff_err": "  ⚠ CPU Affinity okunamadı: {err}",
+        "cgroup_default": "✗ Kaynak Sınırları: Süreç varsayılan Cgroup'ta! ({path})",
+        "cgroup_err": "⚠ Kaynak Sınırları: Cgroup doğrulanamadı ({err})",
+        "ns_unreadable": "  ⚠ {name} Namespace: Okunamadı!",
+        "ns_net_shared": "  ✓ {name} Namespace: PASS - Ağ bilerek paylaşıldı (NET=1).",
+        "ns_isolated": "  ✓ {name} Namespace: İzole (Guest: {guest})",
+        "ns_leaked": "  ✗ {name} Namespace: HOST İLE PAYLAŞILMIŞ!{suffix}",
+        "ns_err": "  ⚠ {name} Namespace: Kontrol Hatası! ({err})",
+        "mountinfo_leak": "  ✗ Mountinfo: Host {leak} dizini SIZMIŞ! ({root} -> {mp})",
+        "mountinfo_ok": "  ✓ Mountinfo: Host özel dizinleri (/home, /root, vb.) izole.",
+        "mountinfo_err": "  ⚠ Mountinfo İzolasyon: Kontrol edilemedi ({err})",
+        "root_mount_ok": "  ✓ RootFS Mount: Root (/) mount tablosu doğrulandı.",
+        "root_mount_bad": "  ✗ RootFS Mount: Hatalı izolasyon veya sızıntı var!",
+        "host_root_mount_ok": "  ✓ Host RO Mount: /usr salt okunur ve /home yalıtımlı.",
+        "host_root_mount_bad": "  ✗ Host RO Mount: Beklenen salt okunur /usr bağlaması eksik veya /home sızmış!",
+        "root_mount_err": "  ⚠ Root Mount: Kontrol edilemedi ({err})",
+        "fs_home_nsenter": "  ⚠ Filesystem /home: nsenter çalıştırılamadı ({err})",
+        "fs_home_ok": "  ✓ Filesystem: Guest içinden /home/{user} erişilemez durumda.",
+        "fs_home_leak": "  ✗ Filesystem: Guest içinden /home/{user} okunabiliyor!",
+        "fs_home_err": "  ⚠ Filesystem /home: Gerçek erişim testi yapılamadı ({err})",
+        "fs_dev_unreadable": "  ⚠ Filesystem /dev: okunamadı ({err})",
+        "fs_dev_leak": "  ✗ Filesystem: /dev altında host donanımları (disk/gpu) okunabiliyor!",
+        "fs_dev_ok": "  ✓ Filesystem: /dev izole; host disk/gpu cihazları görünmüyor.",
+        "fs_dev_err": "  ⚠ Filesystem /dev: Gerçek erişim testi yapılamadı ({err})",
+        "uts_unreadable": "  ⚠ UTS: Hostname okunamadı ({err})",
+        "uts_ok": "  ✓ UTS: Hostname 'safebox-sandbox' olarak doğrulandı.",
+        "uts_bad": "  ✗ UTS: Hostname sızıntısı! Beklenen: safebox-sandbox, Bulunan: '{found}'",
+        "uts_err": "  ⚠ UTS: Hostname kontrol edilemedi ({err})",
+        "nnp_ok": "  ✓ Güvenlik Bayrağı: NoNewPrivs=1 etkin.",
+        "nnp_bad": "  ✗ Güvenlik Bayrağı: NoNewPrivs beklenmedik değer ({val})",
+        "seccomp_off": "  ✓ Seccomp BPF: PASS - Kullanıcı tercihiyle devre dışı (Seccomp={val}).",
+        "seccomp_ok": "  ✓ Seccomp BPF: Filtre etkin (Seccomp=2 / FILTER).",
+        "seccomp_bad": "  ✗ Seccomp BPF: Filtre etkin değil! (Seccomp={val})",
+        "seccomp_err": "  ⚠ Seccomp / NoNewPrivs doğrulanamadı ({err})",
+        "runtime_none": "✗ Sandbox Runtime: FAIL (Çalışan bir oturum yok)",
+        "runtime_err": "✗ Arka Plan Kontrolü hatası: {err}",
+        "summary": "\n[SONUÇ] PASS: {passed} | FAIL: {failed} | UNKNOWN: {unknown} (Toplam: {total} Test)",
+        "ultra_err_header": "--- Ultra Detaylı Hata Listesi ---",
+        "no_tests": "\n[SONUÇ] Test yapılamadı.",
+    },
+    "en": {
+        "host_ready": "✓ Instant Host Mode: bwrap and Xephyr ready (RootFS: {rootfs_status}).",
+        "host_missing": "✗ Instant Host Mode: Missing requirements ({missing}).",
+        "rootfs_ready": "✓ RootFS: Installed and complete.",
+        "rootfs_missing": "✗ RootFS: Missing or incomplete (run sudo safebox-setup).",
+        "rootfs_state_present": "installed",
+        "rootfs_state_absent": "not installed (optional)",
+        "proc_active_details": "✓ Engine Runtime: Active (PID: {pid}, Mode: {mode}, Display: {disp}, RAM: {ram}GB, CPU: {cpu})",
+        "proc_active": "✓ Engine Runtime: Active (PID: {pid})",
+        "cgroup_ok": "✓ Resource Limits: Process isolated inside Cgroup scope.",
+        "cgroup_ram_ok": "  ✓ Cgroup RAM: Limit enforced (memory.max={actual})",
+        "cgroup_ram_bad": "  ✗ Cgroup RAM: MISMATCH! Expected: {expected}, Actual: {actual}",
+        "cgroup_cpu_ok": "  ✓ Cgroup CPU: Quota enforced (cpu.max={actual})",
+        "cgroup_cpu_bad": "  ✗ Cgroup CPU: MISMATCH! Expected: {expected}, Actual: {actual}",
+        "cgroup_limits_err": "  ⚠ Cgroup limits could not be verified: {err}",
+        "cpu_aff_ok": "  ✓ CPU Affinity: {count} cores enforced ({spec})",
+        "cpu_aff_bad": "  ✗ CPU Affinity: Expected {expected} cores, found {actual} ({spec})",
+        "cpu_aff_missing": "  ⚠ CPU Affinity: Cpus_allowed_list not found.",
+        "cpu_aff_err": "  ⚠ CPU Affinity could not be read: {err}",
+        "cgroup_default": "✗ Resource Limits: Process is outside safebox-app.scope! ({path})",
+        "cgroup_err": "⚠ Resource Limits: Cgroup check failed ({err})",
+        "ns_unreadable": "  ⚠ {name} Namespace: Unreadable!",
+        "ns_net_shared": "  ✓ {name} Namespace: PASS - Network intentionally shared (NET=1).",
+        "ns_isolated": "  ✓ {name} Namespace: Isolated (Guest: {guest})",
+        "ns_leaked": "  ✗ {name} Namespace: SHARED WITH HOST!{suffix}",
+        "ns_err": "  ⚠ {name} Namespace: Check error! ({err})",
+        "mountinfo_leak": "  ✗ Mountinfo: Host path {leak} LEAKED! ({root} -> {mp})",
+        "mountinfo_ok": "  ✓ Mountinfo: Host private directories (/home, /root, etc.) isolated.",
+        "mountinfo_err": "  ⚠ Mountinfo Isolation: Unreadable ({err})",
+        "root_mount_ok": "  ✓ RootFS Mount: Root (/) mount verified.",
+        "root_mount_bad": "  ✗ RootFS Mount: Missing expected root isolation mount!",
+        "host_root_mount_ok": "  ✓ Host RO Mount: Read-only /usr bound and /home excluded.",
+        "host_root_mount_bad": "  ✗ Host RO Mount: Expected read-only /usr missing or /home exposed!",
+        "root_mount_err": "  ⚠ Root Mount: Unreadable ({err})",
+        "fs_home_nsenter": "  ⚠ Filesystem /home: nsenter failed ({err})",
+        "fs_home_ok": "  ✓ Filesystem: Host /home/{user} is inaccessible inside guest.",
+        "fs_home_leak": "  ✗ Filesystem: Host /home/{user} is readable inside guest!",
+        "fs_home_err": "  ⚠ Filesystem /home: Check failed ({err})",
+        "fs_dev_unreadable": "  ⚠ Filesystem /dev: unreadable ({err})",
+        "fs_dev_leak": "  ✗ Filesystem: Host disk/GPU devices visible under /dev!",
+        "fs_dev_ok": "  ✓ Filesystem: /dev isolated; host disk/GPU devices hidden.",
+        "fs_dev_err": "  ⚠ Filesystem /dev: Check failed ({err})",
+        "uts_unreadable": "  ⚠ UTS: Hostname unreadable ({err})",
+        "uts_ok": "  ✓ UTS: Hostname verified as 'safebox-sandbox'.",
+        "uts_bad": "  ✗ UTS: Hostname leak! Expected: safebox-sandbox, Found: '{found}'",
+        "uts_err": "  ⚠ UTS: Hostname check failed ({err})",
+        "nnp_ok": "  ✓ Security Flag: NoNewPrivs=1 enabled.",
+        "nnp_bad": "  ✗ Security Flag: Unexpected NoNewPrivs value ({val})",
+        "seccomp_off": "  ✓ Seccomp BPF: PASS - Disabled by user option (Seccomp={val}).",
+        "seccomp_ok": "  ✓ Seccomp BPF: Filter active (Seccomp=2 / FILTER).",
+        "seccomp_bad": "  ✗ Seccomp BPF: Filter inactive! (Seccomp={val})",
+        "seccomp_err": "  ⚠ Seccomp / NoNewPrivs check failed ({err})",
+        "runtime_none": "✗ Sandbox Runtime: FAIL (No active running session)",
+        "runtime_err": "✗ Runtime check error: {err}",
+        "summary": "\n[RESULT] PASS: {passed} | FAIL: {failed} | UNKNOWN: {unknown} (Total: {total} Tests)",
+        "ultra_err_header": "--- Ultra Failure Details ---",
+        "no_tests": "\n[RESULT] No tests executed.",
+    },
+}
+
+
 def run_diagnostics(
     *,
     is_ultra,
@@ -17,6 +137,8 @@ def run_diagnostics(
     expected_cpu_cores,
     net_shared,
     seccomp_enabled=True,
+    sandbox_mode="host",
+    language="tr",
     query_status_fn,
     find_pid_fn,
     log_fn,
@@ -25,15 +147,23 @@ def run_diagnostics(
     parse_cpu_list_fn=cpu_list_count,
 ):
     """Run console diagnostics (`test` / `test ultra`) without importing GTK."""
+    lang = "en" if language == "en" else "tr"
+    t = lambda key, **kw: _MESSAGES[lang][key].format(**kw)
+
     tests_passed = 0
     tests_total = 0
     tests_unknown = 0
     errors = []
 
     try:
-        # Test 1: RootFS check
+        # Test 1: Mode Readiness (Host RO or RootFS)
         tests_total += 1
         status_data = query_status_fn()
+        active_mode = (
+            status_data.get("mode")
+            if isinstance(status_data, dict) and status_data.get("mode") in ("host", "rootfs")
+            else sandbox_mode
+        )
         rootfs_path = (
             status_data.get("rootfs_path")
             if isinstance(status_data, dict)
@@ -48,13 +178,33 @@ def run_diagnostics(
                 and os.path.isfile(os.path.join(rootfs_path, "usr/bin/nemo"))
             )
         )
-        if rootfs_ok:
-            log_fn("✓ RootFS: Tam ve eksiksiz kurulu.")
-            tests_passed += 1
+        host_mode_ok = (
+            status_data.get("host_mode_ok") is True
+            if isinstance(status_data, dict)
+            else True
+        )
+        if active_mode == "host":
+            if host_mode_ok:
+                rootfs_status = t("rootfs_state_present" if rootfs_ok else "rootfs_state_absent")
+                log_fn(t("host_ready", rootfs_status=rootfs_status))
+                tests_passed += 1
+            else:
+                missing = (
+                    ", ".join(status_data.get("host_mode_missing") or [])
+                    if isinstance(status_data, dict)
+                    else "bwrap/Xephyr"
+                ) or "bwrap/Xephyr"
+                msg = t("host_missing", missing=missing)
+                log_fn(msg)
+                errors.append(msg)
         else:
-            msg = "✗ RootFS: Eksik veya hatalı kurulum (sudo safebox-setup gerekli)"
-            log_fn(msg)
-            errors.append(msg)
+            if rootfs_ok:
+                log_fn(t("rootfs_ready"))
+                tests_passed += 1
+            else:
+                msg = t("rootfs_missing")
+                log_fn(msg)
+                errors.append(msg)
 
         # Test 2: SafeBox-Core running check
         tests_total += 1
@@ -73,13 +223,20 @@ def run_diagnostics(
                         net_shared = status_data["net"]
                     if isinstance(status_data.get("seccomp"), bool):
                         seccomp_enabled = status_data["seccomp"]
+                    if status_data.get("mode") in ("host", "rootfs"):
+                        active_mode = status_data["mode"]
                     log_fn(
-                        f"✓ Arka Plan Süreci: Aktif (PID: {sandbox_pid}, "
-                        f"Ekran: {status_data.get('display') or '?'}, "
-                        f"RAM: {expected_ram_gb}GB, CPU: {expected_cpu_cores})"
+                        t(
+                            "proc_active_details",
+                            pid=sandbox_pid,
+                            mode=active_mode,
+                            disp=status_data.get("display") or "?",
+                            ram=expected_ram_gb,
+                            cpu=expected_cpu_cores,
+                        )
                     )
                 else:
-                    log_fn(f"✓ Arka Plan Süreci: Aktif (PID: {sandbox_pid})")
+                    log_fn(t("proc_active", pid=sandbox_pid))
                 tests_passed += 1
 
                 # Test 3: Cgroup limits
@@ -89,7 +246,7 @@ def run_diagnostics(
                         cgroup_path = cgf.read()
 
                     if "safebox-app.scope" in cgroup_path:
-                        log_fn("✓ Kaynak Sınırları: Süreç izole edilmiş Cgroup içinde.")
+                        log_fn(t("cgroup_ok"))
                         tests_passed += 1
 
                         if is_ultra:
@@ -125,33 +282,37 @@ def run_diagnostics(
                                 if actual_mem == expected_ram or (
                                     actual_mem == "max" and expected_ram == "0"
                                 ):
-                                    log_fn(
-                                        f"  ✓ Cgroup RAM: Seçilen değer uygulandı (memory.max={actual_mem})"
-                                    )
+                                    log_fn(t("cgroup_ram_ok", actual=actual_mem))
                                     tests_passed += 1
                                 else:
                                     log_fn(
-                                        f"  ✗ Cgroup RAM: HATALI! Beklenen: {expected_ram}, Uygulanan: {actual_mem}"
+                                        t(
+                                            "cgroup_ram_bad",
+                                            expected=expected_ram,
+                                            actual=actual_mem,
+                                        )
                                     )
-                                    errors.append("Cgroup RAM limiti hatalı.")
+                                    errors.append("Cgroup RAM mismatch.")
 
                                 if actual_cpu == expected_cpu or (
                                     actual_cpu == "max" and expected_cpu == "0"
                                 ):
-                                    log_fn(
-                                        f"  ✓ Cgroup CPU: Seçilen değer uygulandı (cpu.max={actual_cpu})"
-                                    )
+                                    log_fn(t("cgroup_cpu_ok", actual=actual_cpu))
                                     tests_passed += 1
                                 else:
                                     log_fn(
-                                        f"  ✗ Cgroup CPU: HATALI! Beklenen: {expected_cpu}, Uygulanan: {actual_cpu}"
+                                        t(
+                                            "cgroup_cpu_bad",
+                                            expected=expected_cpu,
+                                            actual=actual_cpu,
+                                        )
                                     )
-                                    errors.append("Cgroup CPU limiti hatalı.")
+                                    errors.append("Cgroup CPU mismatch.")
 
                             except Exception as exc:
-                                log_fn(f"  ⚠ Cgroup Limitleri doğrulanamadı: {exc}")
+                                log_fn(t("cgroup_limits_err", err=exc))
                                 tests_unknown += 2
-                                errors.append("Cgroup doğrulama hatası.")
+                                errors.append(f"Cgroup verification error: {exc}")
 
                             tests_total += 1
                             try:
@@ -170,28 +331,37 @@ def run_diagnostics(
                                     actual_cpu_count = parse_cpu_list_fn(cpus_allowed[0])
                                     if actual_cpu_count == capped_cores:
                                         log_fn(
-                                            f"  ✓ CPU Affinity: {actual_cpu_count} çekirdek sınırı doğrulandı ({cpus_allowed[0]})"
+                                            t(
+                                                "cpu_aff_ok",
+                                                count=actual_cpu_count,
+                                                spec=cpus_allowed[0],
+                                            )
                                         )
                                         tests_passed += 1
                                     else:
                                         log_fn(
-                                            f"  ✗ CPU Affinity: Beklenen {capped_cores} çekirdek, bulunan {actual_cpu_count} ({cpus_allowed[0]})"
+                                            t(
+                                                "cpu_aff_bad",
+                                                expected=capped_cores,
+                                                actual=actual_cpu_count,
+                                                spec=cpus_allowed[0],
+                                            )
                                         )
                                         errors.append(
-                                            f"CPU Affinity yanlış: Beklenen {capped_cores} çekirdek, bulunan {actual_cpu_count}"
+                                            f"CPU Affinity mismatch: {actual_cpu_count} != {capped_cores}"
                                         )
                                 else:
-                                    log_fn("  ⚠ CPU Affinity: Cpus_allowed_list bulunamadı.")
+                                    log_fn(t("cpu_aff_missing"))
                                     tests_unknown += 1
                             except Exception as exc:
-                                log_fn(f"  ⚠ CPU Affinity okunamadı: {exc}")
+                                log_fn(t("cpu_aff_err", err=exc))
                                 tests_unknown += 1
                     else:
-                        msg = f"✗ Kaynak Sınırları: Süreç varsayılan Cgroup'ta! ({cgroup_path.strip()})"
+                        msg = t("cgroup_default", path=cgroup_path.strip())
                         log_fn(msg)
                         errors.append(msg)
                 except Exception as exc:
-                    msg = f"⚠ Kaynak Sınırları: Cgroup doğrulanamadı ({exc})"
+                    msg = t("cgroup_err", err=exc)
                     log_fn(msg)
                     errors.append(msg)
                     tests_unknown += 1
@@ -218,27 +388,25 @@ def run_diagnostics(
                             guest_ns = guest_proc.stdout.strip() if guest_proc.returncode == 0 else ""
 
                             if not guest_ns:
-                                log_fn(f"  ⚠ {name} Namespace: Okunamadı!")
+                                log_fn(t("ns_unreadable", name=name))
                                 tests_unknown += 1
-                                errors.append(f"{name} Namespace okunamadı.")
+                                errors.append(f"{name} Namespace unreadable.")
                                 continue
 
                             if ns == "net" and net_shared:
-                                log_fn(f"  ✓ {name} Namespace: PASS - Ağ bilerek paylaşıldı (NET=1).")
+                                log_fn(t("ns_net_shared", name=name))
                                 tests_passed += 1
                             elif host_ns != guest_ns:
-                                log_fn(
-                                    f"  ✓ {name} Namespace: İzole (Guest: {guest_ns.split(':')[-1][:-1]})"
-                                )
+                                log_fn(t("ns_isolated", name=name, guest=guest_ns.split(":")[-1][:-1]))
                                 tests_passed += 1
                             else:
-                                suffix = " (KAPALI OLMASINA RAĞMEN)" if ns == "net" else ""
-                                log_fn(f"  ✗ {name} Namespace: HOST İLE PAYLAŞILMIŞ!{suffix}")
-                                errors.append(f"{name} Namespace izole edilmemiş!")
+                                suffix = " (NET=0)" if ns == "net" else ""
+                                log_fn(t("ns_leaked", name=name, suffix=suffix))
+                                errors.append(f"{name} Namespace not isolated!")
                         except Exception as exc:
-                            log_fn(f"  ⚠ {name} Namespace: Kontrol Hatası! ({exc})")
+                            log_fn(t("ns_err", name=name, err=exc))
                             tests_unknown += 1
-                            errors.append(f"{name} Namespace hata: {exc}")
+                            errors.append(f"{name} Namespace error: {exc}")
 
                     tests_total += 1
                     try:
@@ -259,38 +427,52 @@ def run_diagnostics(
                                     ):
                                         leak_found = True
                                         log_fn(
-                                            f"  ✗ Mountinfo: Host {leak} dizini SIZMIŞ! ({root_path} -> {mount_point})"
+                                            t(
+                                                "mountinfo_leak",
+                                                leak=leak,
+                                                root=root_path,
+                                                mp=mount_point,
+                                            )
                                         )
-                                        errors.append(f"Host {leak} sızıntısı!")
+                                        errors.append(f"Host {leak} mount leak!")
 
                         if not leak_found:
-                            log_fn("  ✓ Mountinfo: Host özel dizinleri (/home, /root, vb.) izole.")
+                            log_fn(t("mountinfo_ok"))
                             tests_passed += 1
                     except Exception as exc:
-                        log_fn(f"  ⚠ Mountinfo İzolasyon: Kontrol edilemedi ({exc})")
+                        log_fn(t("mountinfo_err", err=exc))
                         tests_unknown += 1
-                        errors.append(f"Mountinfo testi hata: {exc}")
+                        errors.append(f"Mountinfo check error: {exc}")
 
                     tests_total += 1
                     try:
                         with open(f"/proc/{sandbox_pid}/mountinfo", "r", encoding="utf-8") as mf:
-                            mounts = mf.readlines()
+                            mounts = [m.split() for m in mf if len(m.split()) >= 5]
 
-                        root_mounts = [
-                            m.split()
-                            for m in mounts
-                            if len(m.split()) >= 5 and m.split()[4] == "/"
-                        ]
-                        if root_mounts and rootfs_path in root_mounts[0][3]:
-                            log_fn("  ✓ RootFS Mount: Root (/) mount tablosu doğrulandı.")
-                            tests_passed += 1
+                        if active_mode == "host":
+                            usr_ro = any(
+                                m[4] == "/usr" and "ro" in m[5].split(",")
+                                for m in mounts
+                            )
+                            home_tmp = any(m[4] == "/home/safebox" for m in mounts)
+                            if usr_ro and home_tmp:
+                                log_fn(t("host_root_mount_ok"))
+                                tests_passed += 1
+                            else:
+                                log_fn(t("host_root_mount_bad"))
+                                errors.append("Host RO mount isolation check failed.")
                         else:
-                            log_fn("  ✗ RootFS Mount: Hatalı izolasyon veya sızıntı var!")
-                            errors.append("Root mount izolasyonu başarısız.")
+                            root_mounts = [m for m in mounts if m[4] == "/"]
+                            if root_mounts and rootfs_path in root_mounts[0][3]:
+                                log_fn(t("root_mount_ok"))
+                                tests_passed += 1
+                            else:
+                                log_fn(t("root_mount_bad"))
+                                errors.append("RootFS root mount isolation failed.")
                     except Exception as exc:
-                        log_fn(f"  ⚠ RootFS Mount: Kontrol edilemedi ({exc})")
+                        log_fn(t("root_mount_err", err=exc))
                         tests_unknown += 1
-                        errors.append(f"Root mount testi hata: {exc}")
+                        errors.append(f"Root mount check error: {exc}")
 
                     tests_total += 1
                     try:
@@ -301,22 +483,16 @@ def run_diagnostics(
                             timeout=3,
                         )
                         if "nsenter:" in home_access.stderr:
-                            log_fn(
-                                f"  ⚠ Filesystem /home: nsenter çalıştırılamadı ({home_access.stderr.strip()})"
-                            )
+                            log_fn(t("fs_home_nsenter", err=home_access.stderr.strip()))
                             tests_unknown += 1
                         elif home_access.returncode != 0:
-                            log_fn(
-                                f"  ✓ Filesystem: Guest içinden /home/{current_user} erişilemez durumda."
-                            )
+                            log_fn(t("fs_home_ok", user=current_user))
                             tests_passed += 1
                         else:
-                            log_fn(
-                                f"  ✗ Filesystem: Guest içinden /home/{current_user} okunabiliyor!"
-                            )
-                            errors.append("Gerçek /home erişim sızıntısı!")
+                            log_fn(t("fs_home_leak", user=current_user))
+                            errors.append("Guest can read host /home!")
                     except Exception as exc:
-                        log_fn(f"  ⚠ Filesystem /home: Gerçek erişim testi yapılamadı ({exc})")
+                        log_fn(t("fs_home_err", err=exc))
                         tests_unknown += 1
 
                     tests_total += 1
@@ -328,7 +504,7 @@ def run_diagnostics(
                             timeout=3,
                         )
                         if dev_proc.returncode != 0:
-                            log_fn(f"  ⚠ Filesystem /dev: okunamadı ({dev_proc.stderr.strip()})")
+                            log_fn(t("fs_dev_unreadable", err=dev_proc.stderr.strip()))
                             tests_unknown += 1
                         else:
                             dev_access = dev_proc.stdout
@@ -342,17 +518,13 @@ def run_diagnostics(
 
                             dev_leak = any(host_dev in dev_access.split() for host_dev in host_devs)
                             if dev_leak:
-                                log_fn(
-                                    "  ✗ Filesystem: /dev altında host donanımları (disk/gpu) okunabiliyor!"
-                                )
-                                errors.append("/dev gerçek erişim izolasyonu başarısız!")
+                                log_fn(t("fs_dev_leak"))
+                                errors.append("/dev isolation failed!")
                             else:
-                                log_fn(
-                                    "  ✓ Filesystem: /dev izole; host disk/gpu cihazları görünmüyor."
-                                )
+                                log_fn(t("fs_dev_ok"))
                                 tests_passed += 1
                     except Exception as exc:
-                        log_fn(f"  ⚠ Filesystem /dev: Gerçek erişim testi yapılamadı ({exc})")
+                        log_fn(t("fs_dev_err", err=exc))
                         tests_unknown += 1
 
                     tests_total += 1
@@ -373,20 +545,18 @@ def run_diagnostics(
                             timeout=3,
                         )
                         if host_proc.returncode != 0:
-                            log_fn(f"  ⚠ UTS: Hostname okunamadı ({host_proc.stderr.strip()})")
+                            log_fn(t("uts_unreadable", err=host_proc.stderr.strip()))
                             tests_unknown += 1
                         else:
                             hostname_check = host_proc.stdout.strip()
                             if hostname_check == "safebox-sandbox":
-                                log_fn("  ✓ UTS: Hostname 'safebox-sandbox' olarak doğrulandı.")
+                                log_fn(t("uts_ok"))
                                 tests_passed += 1
                             else:
-                                log_fn(
-                                    f"  ✗ UTS: Hostname sızıntısı! Beklenen: safebox-sandbox, Bulunan: '{hostname_check}'"
-                                )
-                                errors.append(f"Hostname sızıntısı: {hostname_check}")
+                                log_fn(t("uts_bad", found=hostname_check))
+                                errors.append(f"Hostname leak: {hostname_check}")
                     except Exception as exc:
-                        log_fn(f"  ⚠ UTS: Hostname kontrol edilemedi ({exc})")
+                        log_fn(t("uts_err", err=exc))
                         tests_unknown += 1
 
                     tests_total += 2
@@ -400,30 +570,28 @@ def run_diagnostics(
 
                         no_new_privs = status_map.get("NoNewPrivs")
                         if no_new_privs == "1":
-                            log_fn("  ✓ Güvenlik Bayrağı: NoNewPrivs=1 etkin.")
+                            log_fn(t("nnp_ok"))
                             tests_passed += 1
                         else:
-                            log_fn(f"  ✗ Güvenlik Bayrağı: NoNewPrivs beklenmedik değer ({no_new_privs})")
+                            log_fn(t("nnp_bad", val=no_new_privs))
                             errors.append(f"NoNewPrivs={no_new_privs}")
 
                         seccomp_mode = status_map.get("Seccomp")
                         if not seccomp_enabled:
-                            log_fn(
-                                f"  ✓ Seccomp BPF: PASS - Kullanıcı tercihiyle devre dışı (Seccomp={seccomp_mode})."
-                            )
+                            log_fn(t("seccomp_off", val=seccomp_mode))
                             tests_passed += 1
                         elif seccomp_mode == "2":
-                            log_fn("  ✓ Seccomp BPF: Filtre etkin (Seccomp=2 / FILTER).")
+                            log_fn(t("seccomp_ok"))
                             tests_passed += 1
                         else:
-                            log_fn(f"  ✗ Seccomp BPF: Filtre etkin değil! (Seccomp={seccomp_mode})")
-                            errors.append(f"Seccomp etkin değil (Seccomp={seccomp_mode})")
+                            log_fn(t("seccomp_bad", val=seccomp_mode))
+                            errors.append(f"Seccomp inactive (Seccomp={seccomp_mode})")
                     except Exception as exc:
-                        log_fn(f"  ⚠ Seccomp / NoNewPrivs doğrulanamadı ({exc})")
+                        log_fn(t("seccomp_err", err=exc))
                         tests_unknown += 2
             else:
-                log_fn("✗ Sandbox Runtime: FAIL (Çalışan bir oturum yok)")
-                errors.append("Sandbox başlatılamadı.")
+                log_fn(t("runtime_none"))
+                errors.append("Sandbox is not running.")
                 if is_ultra:
                     log_fn("  ⚠ Cgroup: UNKNOWN")
                     log_fn("  ⚠ Namespace: UNKNOWN")
@@ -433,7 +601,7 @@ def run_diagnostics(
                     tests_total += 17
                     tests_unknown += 17
         except Exception as exc:
-            msg = f"✗ Arka Plan Kontrolü hatası: {exc}"
+            msg = t("runtime_err", err=exc)
             log_fn(msg)
             errors.append(msg)
             tests_unknown += 1
@@ -441,14 +609,20 @@ def run_diagnostics(
         if tests_total > 0:
             tests_failed = tests_total - tests_passed - tests_unknown
             log_fn(
-                f"\n[SONUÇ] PASS: {tests_passed} | FAIL: {tests_failed} | UNKNOWN: {tests_unknown} (Toplam: {tests_total} Test)"
+                t(
+                    "summary",
+                    passed=tests_passed,
+                    failed=tests_failed,
+                    unknown=tests_unknown,
+                    total=tests_total,
+                )
             )
             if is_ultra and errors:
-                log_fn("--- Ultra Detaylı Hata Listesi ---")
+                log_fn(t("ultra_err_header"))
                 for err in errors:
                     log_fn(err)
                 log_fn("----------------------------------")
         else:
-            log_fn("\n[SONUÇ] Test yapılamadı.")
+            log_fn(t("no_tests"))
     finally:
         on_complete_fn()

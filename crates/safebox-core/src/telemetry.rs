@@ -43,6 +43,8 @@ pub(crate) fn write_state_json(
     let payload = format!(
         "{{\n\
          \x20 \"version\": \"{}\",\n\
+         \x20 \"mode\": \"{}\",\n\
+         \x20 \"desktop\": \"{}\",\n\
          \x20 \"core_pid\": {},\n\
          \x20 \"core_starttime\": {},\n\
          \x20 \"xephyr_pid\": {},\n\
@@ -57,6 +59,8 @@ pub(crate) fn write_state_json(
          \x20 \"seccomp\": {}\n\
          }}\n",
         json_escape(VERSION),
+        cfg.mode.as_str(),
+        cfg.desktop.display_label(),
         core_pid,
         core_starttime.map_or_else(|| "null".to_string(), |t| t.to_string()),
         xephyr_pid.map_or_else(|| "null".to_string(), |p| p.to_string()),
@@ -464,6 +468,16 @@ fn build_status_json_payload(
     let core_pid = if running { state_core_pid } else { None };
     let xephyr_pid = if running { state_xephyr_pid } else { None };
     let display = if running { state_display } else { None };
+    let desktop = if running {
+        extract_json_string(&state_raw, "desktop").unwrap_or_else(|| "Cinnamon 2D".to_string())
+    } else {
+        "Cinnamon 2D".to_string()
+    };
+    let mode = if running {
+        extract_json_string(&state_raw, "mode")
+    } else {
+        None
+    };
     let resolution = if running {
         extract_json_string(&state_raw, "resolution")
     } else {
@@ -513,7 +527,8 @@ fn build_status_json_payload(
     format!(
         "{{\n\
          \x20 \"version\": \"{}\",\n\
-         \x20 \"desktop\": \"Cinnamon 2D\",\n\
+         \x20 \"desktop\": \"{}\",\n\
+         \x20 \"mode\": {},\n\
          \x20 \"running\": {running},\n\
          \x20 \"engine_alive\": {engine_alive},\n\
          \x20 \"bwrap_alive\": {bwrap_alive},\n\
@@ -549,6 +564,8 @@ fn build_status_json_payload(
          \x20 \"cgroup_error\": {}\n\
          }}",
         json_escape(VERSION),
+        json_escape(&desktop),
+        opt_str(mode),
         json_escape(&rootfs.to_string_lossy()),
         json_escape(&paths.runtime_dir.to_string_lossy()),
         opt_u32(active_child_pid),
@@ -582,12 +599,14 @@ pub(crate) fn run_status(json: bool, rootfs: &Path) -> i32 {
         Path::new("/proc"),
         Path::new("/sys/fs/cgroup"),
     );
+    let desktop_name =
+        extract_json_string(&payload, "desktop").unwrap_or_else(|| "Cinnamon 2D".to_string());
     if json {
         println!("{payload}");
     } else if let Some(pid) = extract_json_u32(&payload, "child_pid") {
-        println!("SafeBox Durumu: Çalışıyor (PID: {pid})\nMasaüstü: Cinnamon 2D");
+        println!("SafeBox Durumu: Çalışıyor (PID: {pid})\nMasaüstü: {desktop_name}");
     } else {
-        println!("SafeBox Durumu: Hazır (Çalışan oturum yok)\nMasaüstü: Cinnamon 2D");
+        println!("SafeBox Durumu: Hazır (Çalışan oturum yok)\nMasaüstü: {desktop_name}");
     }
     sys::EXIT_OK
 }
@@ -616,7 +635,7 @@ mod tests {
         fs::write(paths.runtime_dir.join("safebox-heartbeat"), b"alive\n").unwrap();
         fs::write(
             &paths.state_json,
-            r#"{"core_pid": 4000, "xephyr_pid": 4001, "display": ":10", "ram_gb": 4, "cpu_cores": 2, "resolution": "1366x768", "share_folder": true, "audio": false, "net": true, "seccomp": true}"#,
+            r#"{"mode": "host", "desktop": "Openbox", "core_pid": 4000, "xephyr_pid": 4001, "display": ":10", "ram_gb": 4, "cpu_cores": 2, "resolution": "1366x768", "share_folder": true, "audio": false, "net": true, "seccomp": true}"#,
         )
         .unwrap();
         fs::write(
@@ -654,6 +673,12 @@ mod tests {
             Some("2".into())
         );
         assert_eq!(extract_json_string(&active, "display"), Some(":10".into()));
+        assert_eq!(extract_json_string(&active, "mode"), Some("host".into()));
+        assert_eq!(
+            extract_json_string(&active, "desktop"),
+            Some("Openbox".into())
+        );
+        assert_eq!(extract_json_string(&idle, "mode"), None);
         assert_eq!(extract_json_string(&idle, "cgroup_error"), None);
         assert_eq!(extract_json_string(&active, "cgroup_error"), None);
         let _ = fs::remove_dir_all(&tmp);

@@ -19,12 +19,11 @@ depends=(
   'systemd'
   'util-linux'
   'xorg-server-xephyr'
-  'xorg-xdpyinfo'
   'xorg-xlsclients'
 )
 makedepends=('rust' 'cargo')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/winexee/safebox/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('c1f54a8e900dd19755b8caa664c03a59d32ac6798c34413831345b62c1081d00')
+sha256sums=('017c7c22b87d8d54cb44f4be99f5f1341e614ed1f4ff29bfc8d20db7928f4fda')
 
 build() {
   cd "$srcdir/$pkgname-$pkgver"

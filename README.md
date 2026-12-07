@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
 [![Release](https://img.shields.io/badge/Release-v2.1.1-brightgreen.svg)](https://github.com/winexee/safebox/releases)
-[![Rust](https://img.shields.io/badge/Rust-1.75+-black.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.82+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
 [![safebox](https://snapcraft.io/safebox/badge.svg)](https://snapcraft.io/safebox)
@@ -31,7 +31,7 @@ SafeBox, Linux üzerinde şüpheli dosyaları incelemek, güvenli ortamda gezinm
 * **Yanıt Vermeyen Sanal Alan Watchdog'u:** Motor ve Xephyr masaüstü yanıtını ayrı izler, 2 adımlı histerezis ile takılmalarda kurtarma seçeneği sunar (veri kaybını önlemek için sessiz otomatik kapatma yapmaz).
 * **Tek Tıklamalı Güvenlik Profilleri:** Strict, Balanced ve Dev profilleriyle oturum bazlı güvenlik ayarlarını hızlıca seçin; Genel Bakış'ta etkin profili görün.
 * **Canlı Kaynak İzleme:** Cgroup v2 `memory.current` ve `cpu.stat` üzerinden CPU/bellek kullanımını izleyin; telemetry kullanılamıyorsa açık hata bildirilir.
-* **Dosya İçe Aktarma (`--import-file`):** En fazla `256 MiB` boyutlu tek bir dosyayı özel, salt okunur bağlama (`/home/safebox/SafeBox-Import/...`) ile SafeBox oturumuna aktarın.
+* **Dosya İçe Aktarma (`--import-file`):** En fazla `256 MiB` boyutlu tek bir dosyayı özel, salt okunur bağlama (`/home/safebox/Imported/<dosya>`) ile SafeBox oturumuna aktarın.
 
 ### 🖥️ Kullanıcı Deneyimi (Python/GTK4 + Libadwaita + Bash)
 * **SafeBox Masaüstü (`safebox_gui.py`, `safebox_gui_state.py`, `safebox_diagnostics.py`):** GTK4 ve Libadwaita ile oluşturulmuş, Koyu/Açık/Sistem tema destekli Türkçe/İngilizce arayüzde RAM/CPU sınırlarını, Seccomp, ağ, ses ve paylaşım izinlerini yönetin; `safebox-core status --json` üzerinden engellemesiz (non-blocking) canlı durumu izleyin.
@@ -52,7 +52,7 @@ SafeBox, Linux üzerinde şüpheli dosyaları incelemek, güvenli ortamda gezinm
 
 ```bash
 sudo apt update
-sudo apt install build-essential cargo rustc bubblewrap xserver-xephyr dbus-x11 python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 debootstrap pkexec openbox x11-utils
+sudo apt install build-essential cargo rustc bubblewrap xserver-xephyr dbus-x11 python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 librsvg2-common debootstrap pkexec openbox x11-utils
 ```
 
 ### 2. Kaynaktan Derleme ve Kurulum

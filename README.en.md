@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
 [![Release](https://img.shields.io/badge/Release-v2.1.1-brightgreen.svg)](https://github.com/winexee/safebox/releases)
-[![Rust](https://img.shields.io/badge/Rust-1.75+-black.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.82+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
 
@@ -29,7 +29,7 @@ SafeBox is a **Rust-powered**, **Bubblewrap**-based Linux **container (namespace
 - **Unresponsive Sandbox Watchdog:** Tracks engine and Xephyr desktop heartbeats separately with 2-strike GUI hysteresis and offers recovery without silent auto-kills.
 - **One-Click Security Profiles:** Quickly apply session-only **Strict**, **Balanced**, or **Dev** settings (with live profile badge and explicit Seccomp-off warning).
 - **Live Resource Monitor:** Displays cgroup v2 CPU% and memory usage in the interface with explicit `cgroup_error` diagnostics if cgroup v2 telemetry is unavailable.
-- **File Import (`--import-file`):** Stages a single regular file (up to `256 MiB`) privately (`0600`) and mounts it read-only inside SafeBox (`/home/safebox/SafeBox-Import/<filename>`).
+- **File Import (`--import-file`):** Stages a single regular file (up to `256 MiB`) privately (`0600`) and mounts it read-only inside SafeBox (`/home/safebox/Imported/<filename>`).
 - **Python/GTK4 + Libadwaita Desktop & Bash Guest Init:** Modular bilingual UI (`safebox_gui.py`, `safebox_gui_state.py`, `safebox_diagnostics.py`) with Dark/Light/System themes and non-blocking telemetry polling, paired with a `shellcheck`-clean Bash guest entrypoint (`guest-init`).
 
 ---
@@ -40,7 +40,7 @@ SafeBox is a **Rust-powered**, **Bubblewrap**-based Linux **container (namespace
 
 ```bash
 sudo apt update
-sudo apt install build-essential cargo rustc bubblewrap xserver-xephyr dbus-x11 python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 debootstrap pkexec openbox x11-utils
+sudo apt install build-essential cargo rustc bubblewrap xserver-xephyr dbus-x11 python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 librsvg2-common debootstrap pkexec openbox x11-utils
 ```
 
 ### 2. Build & Install from Source

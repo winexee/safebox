@@ -215,6 +215,38 @@ fn cli_help_version_and_invalid_inputs() {
 }
 
 #[test]
+fn cli_invalid_flag_prints_error_once_and_exits_108() {
+    let bin = bin_path();
+    let tmp = std::env::temp_dir().join(format!("safebox_cli_once_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let home = tmp.join("home");
+    let xdg = tmp.join("xdg");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&xdg).unwrap();
+
+    let out = Command::new(&bin)
+        .arg("--unknown-flag")
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", &xdg)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(108));
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.matches("[HATA]").count(),
+        1,
+        "expected single [HATA] line on stderr, got: {stderr:?}"
+    );
+
+    let engine_log =
+        fs::read_to_string(home.join(".local/share/safebox/safebox-engine.log")).unwrap();
+    assert_eq!(engine_log.matches("[HATA]").count(), 1);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
     // Run inside bwrap user+mount namespace with tmpfs /tmp so mock Xephyr sockets
     // never collide with host /tmp/.X11-unix.

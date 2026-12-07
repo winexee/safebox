@@ -14,7 +14,7 @@ use std::process;
 
 use config::{parse_args, CliAction, RuntimePaths, VERSION};
 use lifecycle::{
-    ensure_runtime_dirs, exec_bwrap_bridge, run_engine, stop_active_sandbox, EngineLog,
+    ensure_runtime_dirs, exec_bwrap_bridge, log_early_error, run_engine, stop_active_sandbox,
 };
 use telemetry::run_status;
 
@@ -58,10 +58,7 @@ fn main() {
         Err(err_msg) => {
             let paths = RuntimePaths::from_env();
             let _ = ensure_runtime_dirs(&paths);
-            if let Some(mut log) = EngineLog::open_append(&paths.engine_log) {
-                log.line(&err_msg);
-            }
-            eprintln!("{err_msg}");
+            log_early_error(&paths.engine_log, &err_msg);
             sys::EXIT_INVALID_ARGS
         }
     };

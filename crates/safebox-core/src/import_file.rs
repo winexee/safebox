@@ -1,6 +1,6 @@
 //! Single-file import validation and private read-only staging.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -52,18 +52,18 @@ fn stage_import_file_with_limits(
     available_space_override: Option<u64>,
 ) -> Result<PathBuf, String> {
     let _ = validate_import_filename(source)?;
-    let resolved = fs::canonicalize(source).map_err(|error| {
-        format!(
-            "Could not resolve import file {}: {error}",
-            source.display()
-        )
-    })?;
-    let meta = fs::metadata(&resolved).map_err(|error| {
+    let meta = fs::symlink_metadata(source).map_err(|error| {
         format!(
             "Could not inspect import file {}: {error}",
             source.display()
         )
     })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "Import source cannot be a symlink: {}",
+            source.display()
+        ));
+    }
     if !meta.is_file() {
         return Err(format!(
             "Import source is not a regular file: {}",
@@ -94,7 +94,10 @@ fn stage_import_file_with_limits(
         ));
     }
 
-    let input = File::open(&resolved)
+    let input = OpenOptions::new()
+        .read(true)
+        .custom_flags(sys::O_NONBLOCK | sys::O_NOFOLLOW)
+        .open(source)
         .map_err(|error| format!("Could not open import file {}: {error}", source.display()))?;
     if !input
         .metadata()
@@ -152,6 +155,7 @@ mod tests {
     use super::*;
     use crate::config::{DesktopEnvironment, SandboxConfig, SandboxMode};
     use crate::mounts::build_bwrap_args;
+    use std::fs::File;
     use std::process;
 
     #[test]
@@ -258,6 +262,55 @@ mod tests {
         guard.cleanup();
         assert!(!paths.imported_file.exists());
         assert!(!paths.imported_file_tmp.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn import_file_rejects_fifo_without_blocking() {
+        let tmp = std::env::temp_dir().join(format!("safebox_import_fifo_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let fifo = tmp.join("named_pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo runs");
+        assert!(status.success());
+
+        let paths = RuntimePaths::for_test_base(&tmp);
+        let err = stage_import_file(&fifo, &paths).unwrap_err();
+        assert!(err.contains("not a regular file"), "unexpected err: {err}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn import_file_rejects_symlinks_to_files_and_directories() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = std::env::temp_dir().join(format!("safebox_import_symlink_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let target_file = tmp.join("real.txt");
+        fs::write(&target_file, b"real payload").unwrap();
+        let target_dir = tmp.join("real_dir");
+        fs::create_dir_all(&target_dir).unwrap();
+
+        let file_symlink = tmp.join("file_link.txt");
+        let dir_symlink = tmp.join("dir_link");
+        let dangling_symlink = tmp.join("dangling_link.txt");
+        symlink(&target_file, &file_symlink).unwrap();
+        symlink(&target_dir, &dir_symlink).unwrap();
+        symlink(tmp.join("missing.txt"), &dangling_symlink).unwrap();
+
+        let paths = RuntimePaths::for_test_base(&tmp);
+        for candidate in [&file_symlink, &dir_symlink, &dangling_symlink] {
+            let err = stage_import_file(candidate, &paths).unwrap_err();
+            assert!(err.contains("symlink"), "unexpected err: {err}");
+            assert!(!paths.imported_file.exists());
+            assert!(!paths.imported_file_tmp.exists());
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

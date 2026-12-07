@@ -57,6 +57,7 @@ parts:
       - adwaita-icon-theme
       - gsettings-desktop-schemas
       - bubblewrap
+      - openbox
       - librsvg2-common
       - xserver-xephyr
       - x11-utils
@@ -77,3 +78,6 @@ parts:
       - -README.en.md
       - -CHANGELOG.md
       - -SECURITY.md
+      - -packaging
+      - -LICENSE
+      - -usr/share/safebox/__pycache__
