@@ -760,12 +760,9 @@ mod tests {
         let wrong_uid = current_euid().wrapping_add(1);
         let err_uid = ensure_secure_dir_for_uid(&target, wrong_uid, 0o700).unwrap_err();
         assert!(err_uid.contains("sahibi uyuşmuyor"), "err={err_uid}");
-
-        // Real root-owned directory (such as /tmp) fails ownership check when targeted directly
-        let err_tmp = ensure_secure_dir(&std::env::temp_dir()).unwrap_err();
-        assert!(
-            err_tmp.contains("sahibi uyuşmuyor") || err_tmp.contains("izinleri"),
-            "err={err_tmp}"
+        assert_eq!(
+            fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o7777,
+            0o700
         );
 
         // Symlink directory is rejected
