@@ -2,9 +2,10 @@
 //! so safebox-core builds completely offline with zero external crates.
 
 use std::ffi::CString;
-use std::fs::File;
-use std::io;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -35,6 +36,10 @@ const SIGKILL_NUM: i32 = 9;
 const SIGTERM_NUM: i32 = 15;
 const SIG_ERR: usize = usize::MAX;
 pub const O_NONBLOCK: i32 = 0o4000;
+#[cfg(target_arch = "aarch64")]
+pub const O_DIRECTORY: i32 = 0o40000;
+#[cfg(not(target_arch = "aarch64"))]
+pub const O_DIRECTORY: i32 = 0o200000;
 #[cfg(target_arch = "aarch64")]
 pub const O_NOFOLLOW: i32 = 0o100000;
 #[cfg(not(target_arch = "aarch64"))]
@@ -79,6 +84,7 @@ extern "C" {
     fn access(pathname: *const u8, mode: i32) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn getuid() -> u32;
+    fn geteuid() -> u32;
     fn dup2(oldfd: i32, newfd: i32) -> i32;
     fn close(fd: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
@@ -184,6 +190,422 @@ pub fn is_socket_file(path: &Path) -> bool {
 
 pub fn current_uid() -> u32 {
     unsafe { getuid() }
+}
+
+pub fn current_euid() -> u32 {
+    unsafe { geteuid() }
+}
+
+/// Ensures `path` exists as a non-symlink directory owned by `current_euid()` with strict `0700` mode.
+/// Never modifies permissions or ownership of parent directories.
+pub fn ensure_secure_dir(path: &Path) -> Result<(), String> {
+    ensure_secure_dir_for_uid(path, current_euid(), 0o700)
+}
+
+/// Ensures `path` exists as a non-symlink directory owned by `expected_uid` with strict `mode`.
+pub(crate) fn ensure_secure_dir_for_uid(
+    path: &Path,
+    expected_uid: u32,
+    mode: u32,
+) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Güvensiz symlink dizin reddedildi: {}",
+                    path.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "Dizin beklenirken dizin olmayan hedef bulundu: {}",
+                    path.display()
+                ));
+            }
+            if meta.uid() != expected_uid {
+                return Err(format!(
+                    "Dizin sahibi uyuşmuyor ({}: uid={}, beklenen={expected_uid})",
+                    path.display(),
+                    meta.uid()
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent).map_err(|err| {
+                    format!("Üst dizin hazırlanamadı ({}): {err}", parent.display())
+                })?;
+            }
+            match DirBuilder::new().mode(mode).create(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(format!("Dizin oluşturulamadı ({}): {err}", path.display()));
+                }
+            }
+        }
+        Err(e) => {
+            return Err(format!("Dizin incelenemedi ({}): {e}", path.display()));
+        }
+    }
+
+    let pre_meta = fs::symlink_metadata(path).map_err(|e| {
+        format!(
+            "Dizin doğrulama öncesi incelenemedi ({}): {e}",
+            path.display()
+        )
+    })?;
+    if pre_meta.file_type().is_symlink() {
+        return Err(format!(
+            "Güvensiz symlink dizin reddedildi: {}",
+            path.display()
+        ));
+    }
+    if !pre_meta.is_dir() {
+        return Err(format!(
+            "Dizin beklenirken dizin olmayan hedef bulundu: {}",
+            path.display()
+        ));
+    }
+    if pre_meta.uid() != expected_uid {
+        return Err(format!(
+            "Dizin sahibi uyuşmuyor ({}: uid={}, beklenen={expected_uid})",
+            path.display(),
+            pre_meta.uid()
+        ));
+    }
+
+    let dir_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_DIRECTORY | O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("Dizin güvenli biçimde açılamadı ({}): {e}", path.display()))?;
+    let fd_meta = dir_file
+        .metadata()
+        .map_err(|e| format!("Açık dizin metadata'sı okunamadı ({}): {e}", path.display()))?;
+    if !fd_meta.is_dir() {
+        return Err(format!("Açılan hedef dizin değil: {}", path.display()));
+    }
+    if fd_meta.uid() != expected_uid {
+        return Err(format!(
+            "Açılan dizin sahibi uyuşmuyor ({}: uid={}, beklenen={expected_uid})",
+            path.display(),
+            fd_meta.uid()
+        ));
+    }
+    if fd_meta.dev() != pre_meta.dev() || fd_meta.ino() != pre_meta.ino() {
+        return Err(format!(
+            "Dizin kimliği açılış sırasında değişti (TOCTOU): {}",
+            path.display()
+        ));
+    }
+
+    if (fd_meta.permissions().mode() & 0o7777) != mode {
+        dir_file
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| {
+                format!(
+                    "Dizin izinleri {:04o} olarak ayarlanamadı ({}): {e}",
+                    mode,
+                    path.display()
+                )
+            })?;
+        let verified = dir_file
+            .metadata()
+            .map_err(|e| format!("Dizin izinleri doğrulanamadı ({}): {e}", path.display()))?;
+        let actual_mode = verified.permissions().mode() & 0o7777;
+        if actual_mode != mode {
+            return Err(format!(
+                "Dizin izinleri beklenen {:04o} değil ({actual_mode:04o}): {}",
+                mode,
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates an existing directory for read-only inspection without creating or modifying permissions.
+/// Returns `Ok(false)` when `path` does not exist.
+pub(crate) fn validate_existing_dir_for_read_for_uid(
+    path: &Path,
+    expected_uid: u32,
+) -> Result<bool, String> {
+    let pre_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("Dizin incelenemedi ({}): {e}", path.display())),
+    };
+    if pre_meta.file_type().is_symlink() {
+        return Err(format!(
+            "Güvensiz symlink dizin reddedildi: {}",
+            path.display()
+        ));
+    }
+    if !pre_meta.is_dir() {
+        return Err(format!(
+            "Dizin beklenirken dizin olmayan hedef bulundu: {}",
+            path.display()
+        ));
+    }
+    if pre_meta.uid() != expected_uid {
+        return Err(format!(
+            "Dizin sahibi uyuşmuyor ({}: uid={}, beklenen={expected_uid})",
+            path.display(),
+            pre_meta.uid()
+        ));
+    }
+    let dir_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_DIRECTORY | O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("Dizin açılamadı ({}): {e}", path.display()))?;
+    let fd_meta = dir_file
+        .metadata()
+        .map_err(|e| format!("Dizin metadata'sı okunamadı ({}): {e}", path.display()))?;
+    if !fd_meta.is_dir()
+        || fd_meta.uid() != expected_uid
+        || fd_meta.dev() != pre_meta.dev()
+        || fd_meta.ino() != pre_meta.ino()
+    {
+        return Err(format!("Dizin doğrulaması başarısız: {}", path.display()));
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_secure_file_for_uid(
+    path: &Path,
+    expected_uid: u32,
+    mode: u32,
+    read: bool,
+    write: bool,
+    append: bool,
+    truncate: bool,
+    create: bool,
+) -> Result<File, String> {
+    let pre_identity = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Güvensiz symlink dosya reddedildi: {}",
+                    path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "Düzenli dosya beklenirken özel dosya/dizin bulundu: {}",
+                    path.display()
+                ));
+            }
+            if meta.uid() != expected_uid {
+                return Err(format!(
+                    "Dosya sahibi uyuşmuyor ({}: uid={}, beklenen={expected_uid})",
+                    path.display(),
+                    meta.uid()
+                ));
+            }
+            Some((meta.dev(), meta.ino()))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if !create {
+                return Err(format!("Dosya bulunamadı: {}", path.display()));
+            }
+            None
+        }
+        Err(e) => {
+            return Err(format!("Dosya incelenemedi ({}): {e}", path.display()));
+        }
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.read(read)
+        .write(write)
+        .append(append)
+        .create(create)
+        .mode(mode)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("Dosya güvenli biçimde açılamadı ({}): {e}", path.display()))?;
+
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| format!("Açık dosya metadata'sı okunamadı ({}): {e}", path.display()))?;
+    if !fd_meta.is_file() {
+        return Err(format!(
+            "Açılan hedef düzenli dosya değil: {}",
+            path.display()
+        ));
+    }
+    if fd_meta.uid() != expected_uid {
+        return Err(format!(
+            "Açılan dosya sahibi uyuşmuyor ({}: uid={}, beklenen={expected_uid})",
+            path.display(),
+            fd_meta.uid()
+        ));
+    }
+    if let Some((pre_dev, pre_ino)) = pre_identity {
+        if fd_meta.dev() != pre_dev || fd_meta.ino() != pre_ino {
+            return Err(format!(
+                "Dosya kimliği açılış sırasında değişti (TOCTOU): {}",
+                path.display()
+            ));
+        }
+    }
+
+    if (fd_meta.permissions().mode() & 0o7777) != mode {
+        file.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| {
+                format!(
+                    "Dosya izinleri {:04o} olarak ayarlanamadı ({}): {e}",
+                    mode,
+                    path.display()
+                )
+            })?;
+        let verified = file
+            .metadata()
+            .map_err(|e| format!("Dosya izinleri doğrulanamadı ({}): {e}", path.display()))?;
+        let actual_mode = verified.permissions().mode() & 0o7777;
+        if actual_mode != mode {
+            return Err(format!(
+                "Dosya izinleri beklenen {:04o} değil ({actual_mode:04o}): {}",
+                mode,
+                path.display()
+            ));
+        }
+    }
+
+    if truncate {
+        file.set_len(0)
+            .map_err(|e| format!("Dosya sıfırlanamadı ({}): {e}", path.display()))?;
+        file.seek(io::SeekFrom::Start(0))
+            .map_err(|e| format!("Dosya konumu başa alınamadı ({}): {e}", path.display()))?;
+    }
+
+    Ok(file)
+}
+
+pub fn open_secure_append(path: &Path) -> Result<File, String> {
+    open_secure_file_for_uid(path, current_euid(), 0o600, false, true, true, false, true)
+}
+
+pub fn open_secure_write_truncate(path: &Path) -> Result<File, String> {
+    open_secure_file_for_uid(path, current_euid(), 0o600, false, true, false, true, true)
+}
+
+pub fn open_secure_lock_file(path: &Path) -> Result<File, String> {
+    open_secure_file_for_uid(path, current_euid(), 0o600, true, true, false, false, true)
+}
+
+pub fn write_secure_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file = open_secure_write_truncate(path)?;
+    file.write_all(bytes)
+        .and_then(|()| file.flush())
+        .map_err(|e| format!("Dosyaya yazılamadı ({}): {e}", path.display()))
+}
+
+pub(crate) fn open_secure_read_for_uid(
+    path: &Path,
+    expected_uid: u32,
+    required_mode: Option<u32>,
+) -> Result<Option<File>, String> {
+    let pre_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Dosya incelenemedi ({}): {e}", path.display())),
+    };
+    if pre_meta.file_type().is_symlink() {
+        return Err(format!(
+            "Güvensiz symlink dosya reddedildi: {}",
+            path.display()
+        ));
+    }
+    if !pre_meta.is_file() {
+        return Err(format!(
+            "Düzenli dosya beklenirken özel dosya/dizin bulundu: {}",
+            path.display()
+        ));
+    }
+    if pre_meta.uid() != expected_uid {
+        return Err(format!(
+            "Dosya sahibi uyuşmuyor ({}: uid={}, beklenen={expected_uid})",
+            path.display(),
+            pre_meta.uid()
+        ));
+    }
+
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "Dosya güvenli biçimde açılamadı ({}): {e}",
+                path.display()
+            ));
+        }
+    };
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| format!("Açık dosya metadata'sı okunamadı ({}): {e}", path.display()))?;
+    if !fd_meta.is_file() {
+        return Err(format!(
+            "Açılan hedef düzenli dosya değil: {}",
+            path.display()
+        ));
+    }
+    if fd_meta.uid() != expected_uid {
+        return Err(format!(
+            "Açılan dosya sahibi uyuşmuyor ({}: uid={}, beklenen={expected_uid})",
+            path.display(),
+            fd_meta.uid()
+        ));
+    }
+    if fd_meta.dev() != pre_meta.dev() || fd_meta.ino() != pre_meta.ino() {
+        return Err(format!(
+            "Dosya kimliği açılış sırasında değişti (TOCTOU): {}",
+            path.display()
+        ));
+    }
+    if let Some(expected_mode) = required_mode {
+        let actual_mode = fd_meta.permissions().mode() & 0o7777;
+        if actual_mode != expected_mode {
+            return Err(format!(
+                "Dosya izinleri beklenen {:04o} değil ({actual_mode:04o}): {}",
+                expected_mode,
+                path.display()
+            ));
+        }
+    }
+    Ok(Some(file))
+}
+
+pub fn read_secure_to_string_if_exists(path: &Path) -> Result<Option<String>, String> {
+    let Some(mut file) = open_secure_read_for_uid(path, current_euid(), None)? else {
+        return Ok(None);
+    };
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)
+        .map_err(|e| format!("Dosya okunamadı ({}): {e}", path.display()))?;
+    Ok(Some(contents))
+}
+
+pub fn remove_file_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn is_owned_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| {
+        !meta.file_type().is_symlink() && meta.is_file() && meta.uid() == current_euid()
+    })
 }
 
 pub fn online_cpu_count() -> usize {
@@ -298,5 +720,137 @@ mod tests {
     fn send_signal_ignores_zero_pid() {
         send_sigterm(0);
         send_sigkill(0);
+    }
+
+    #[test]
+    fn secure_dir_enforces_0700_rejects_symlinks_wrong_owner_and_leaves_parent_untouched() {
+        use std::os::unix::fs::symlink;
+
+        let tmp =
+            std::env::temp_dir().join(format!("safebox_core_sec_sys_dir_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let parent = tmp.join("parent_xdg");
+        fs::create_dir_all(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target = parent.join("safebox");
+        ensure_secure_dir(&target).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        // Parent $XDG_RUNTIME_DIR permissions must remain untouched (0755)
+        assert_eq!(
+            fs::symlink_metadata(&parent).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+
+        // Pre-existing directory with permissive 0755 is tightened to 0700 without deleting contents
+        let keep_file = target.join("keep.txt");
+        fs::write(&keep_file, b"ok").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_secure_dir(&target).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(fs::read(&keep_file).unwrap(), b"ok");
+
+        // Wrong owner fails closed without altering mode
+        let wrong_uid = current_euid().wrapping_add(1);
+        let err_uid = ensure_secure_dir_for_uid(&target, wrong_uid, 0o700).unwrap_err();
+        assert!(err_uid.contains("sahibi uyuşmuyor"), "err={err_uid}");
+
+        // Real root-owned directory (such as /tmp) fails ownership check when targeted directly
+        let err_tmp = ensure_secure_dir(&std::env::temp_dir()).unwrap_err();
+        assert!(
+            err_tmp.contains("sahibi uyuşmuyor") || err_tmp.contains("izinleri"),
+            "err={err_tmp}"
+        );
+
+        // Symlink directory is rejected
+        let real_dir = tmp.join("real_dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        let sym_dir = tmp.join("sym_dir");
+        symlink(&real_dir, &sym_dir).unwrap();
+        let err_sym = ensure_secure_dir(&sym_dir).unwrap_err();
+        assert!(err_sym.contains("symlink"), "err={err_sym}");
+
+        // Regular file at directory path is rejected
+        let file_not_dir = tmp.join("regular_file");
+        fs::write(&file_not_dir, b"x").unwrap();
+        let err_file = ensure_secure_dir(&file_not_dir).unwrap_err();
+        assert!(err_file.contains("dizin olmayan"), "err={err_file}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn secure_file_enforces_0600_rejects_symlinks_fifos_and_wrong_owner() {
+        use std::os::unix::fs::symlink;
+
+        let tmp =
+            std::env::temp_dir().join(format!("safebox_core_sec_sys_file_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // New file gets 0600
+        let fpath = tmp.join("artifact.dat");
+        write_secure_file(&fpath, b"hello").unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&fpath).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+
+        // Pre-existing 0644 file is tightened to 0600 on open
+        fs::set_permissions(&fpath, fs::Permissions::from_mode(0o644)).unwrap();
+        write_secure_file(&fpath, b"updated").unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&fpath).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+        assert_eq!(fs::read(&fpath).unwrap(), b"updated");
+
+        // Wrong owner fails BEFORE truncating or changing permissions
+        fs::set_permissions(&fpath, fs::Permissions::from_mode(0o644)).unwrap();
+        let wrong_uid = current_euid().wrapping_add(1);
+        let err_uid =
+            open_secure_file_for_uid(&fpath, wrong_uid, 0o600, false, true, false, true, true)
+                .unwrap_err();
+        assert!(err_uid.contains("sahibi uyuşmuyor"), "err={err_uid}");
+        assert_eq!(fs::read(&fpath).unwrap(), b"updated");
+        assert_eq!(
+            fs::symlink_metadata(&fpath).unwrap().permissions().mode() & 0o7777,
+            0o644
+        );
+
+        // Symlink target is rejected without touching target contents
+        let target = tmp.join("victim.txt");
+        fs::write(&target, b"preserve").unwrap();
+        let sym = tmp.join("link.txt");
+        symlink(&target, &sym).unwrap();
+        assert!(write_secure_file(&sym, b"overwrite").is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"preserve");
+
+        // FIFO target is rejected without blocking
+        let fifo = tmp.join("fifo.pipe");
+        let st = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo runs");
+        assert!(st.success());
+        assert!(write_secure_file(&fifo, b"nope").is_err());
+        assert!(open_secure_read_for_uid(&fifo, current_euid(), None).is_err());
+
+        // Secure read rejects wrong mode when required_mode is Some(0o600)
+        assert!(open_secure_read_for_uid(&fpath, current_euid(), Some(0o600)).is_err());
+        fs::set_permissions(&fpath, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            open_secure_read_for_uid(&fpath, current_euid(), Some(0o600))
+                .unwrap()
+                .is_some()
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

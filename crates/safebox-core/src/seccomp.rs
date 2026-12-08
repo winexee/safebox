@@ -1,8 +1,9 @@
 //! Pure-Rust classic BPF (cBPF) seccomp program generator for Bubblewrap (--seccomp FD).
 //! Produces `struct sock_filter[]` bytecode offline without C headers or FFI dependencies.
 
-use std::fs;
 use std::path::Path;
+
+use crate::sys;
 
 const SCMP_ACT_ALLOW: u32 = 0x7FFF_0000;
 const SCMP_ACT_KILL: u32 = 0x0000_0000;
@@ -260,16 +261,26 @@ pub fn build_bpf_for_arch(arch: TargetArch) -> Result<Vec<u8>, String> {
 pub fn write_current_arch_bpf(output_path: &Path) -> Result<(), String> {
     let arch = TargetArch::current()?;
     let bytes = build_bpf_for_arch(arch)?;
-    if let Some(parent) = output_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Seccomp dizini oluşturulamadı: {e}"))?;
-    }
-    fs::write(output_path, &bytes)
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "Seccomp BPF çıktısı geçerli bir üst dizin içermelidir: {}",
+                output_path.display()
+            )
+        })?;
+    sys::ensure_secure_dir(parent)
+        .map_err(|e| format!("Seccomp dizini güvenli biçimde hazırlanamadı: {e}"))?;
+    sys::write_secure_file(output_path, &bytes)
         .map_err(|e| format!("Seccomp BPF yazılamadı ({}): {e}", output_path.display()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     fn decode_insns(bytes: &[u8]) -> Vec<SockFilter> {
@@ -541,5 +552,67 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(String::from_utf8_lossy(&out.stdout).contains("RUST_SECCOMP_OK"));
+    }
+
+    #[test]
+    fn write_current_arch_bpf_enforces_0600_and_rejects_symlinks_and_fifos() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = std::env::temp_dir().join(format!("safebox_core_sec_bpf_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let rt_dir = tmp.join("safebox");
+        fs::create_dir_all(&rt_dir).unwrap();
+        fs::set_permissions(&rt_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bpf_path = rt_dir.join("safebox-seccomp.bpf");
+        write_current_arch_bpf(&bpf_path).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&rt_dir).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(&bpf_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
+
+        // Pre-existing permissive 0644 BPF file is tightened back to 0600
+        fs::set_permissions(&bpf_path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_current_arch_bpf(&bpf_path).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&bpf_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
+
+        // Symlink BPF target is rejected without overwriting target
+        let target = tmp.join("victim.bpf");
+        fs::write(&target, b"victim").unwrap();
+        fs::remove_file(&bpf_path).unwrap();
+        symlink(&target, &bpf_path).unwrap();
+        assert!(write_current_arch_bpf(&bpf_path).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"victim");
+
+        // Symlink parent directory is rejected
+        let sym_parent = tmp.join("sym_parent");
+        symlink(&rt_dir, &sym_parent).unwrap();
+        assert!(write_current_arch_bpf(&sym_parent.join("filter.bpf")).is_err());
+
+        // FIFO target is rejected without blocking
+        fs::remove_file(&bpf_path).unwrap();
+        let st = Command::new("mkfifo")
+            .arg(&bpf_path)
+            .status()
+            .expect("mkfifo runs");
+        assert!(st.success());
+        assert!(write_current_arch_bpf(&bpf_path).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

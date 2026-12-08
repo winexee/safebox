@@ -8,30 +8,56 @@ on:
   workflow_call:
 
 jobs:
-  validate-and-test:
-    runs-on: ubuntu-24.04
+  ubuntu-test:
+    name: Ubuntu (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            require_gui_smoke: "true"
+            require_bwrap_unittest: "true"
+          - os: ubuntu-22.04
+            # Ubuntu 22.04 ships gir1.2-adw-1 1.1.x, whereas SafeBoxGUI uses
+            # Libadwaita >= 1.4 widgets (NavigationSplitView, ToolbarView,
+            # SpinRow, SwitchRow, Breakpoint). Rust/bwrap/unit/import checks
+            # run in full; gui_smoke.py is gated honestly on Adw >= 1.4.
+            require_gui_smoke: "false"
+            require_bwrap_unittest: "false"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
 
       - name: Install runtime and lint dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential \
             bubblewrap \
+            xserver-xephyr \
+            x11-utils \
             dbus-x11 \
+            openbox \
+            debootstrap \
+            pkexec \
             python3-gi \
             python3-gi-cairo \
             gir1.2-gtk-4.0 \
             gir1.2-adw-1 \
+            librsvg2-common \
             adwaita-icon-theme \
             gsettings-desktop-schemas \
             xvfb \
+            xauth \
             appstream \
             shellcheck
 
-      - name: Setup Rust toolchain
+      # Ubuntu 22.04 and 24.04 apt rustc (<= 1.75) is below SafeBox's 1.82+ MSRV
+      # (Option::is_none_or / Result::is_ok_and), so use rustup stable toolchain.
+      - name: Setup Rust toolchain (MSRV 1.82+)
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -42,18 +68,37 @@ jobs:
       - name: Run Rust clippy lints
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Enable unprivileged user namespaces for Bubblewrap
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Enable unprivileged user namespaces where AppArmor restricts them
+        run: |
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          else
+            echo "kernel.apparmor_restrict_unprivileged_userns sysctl not present; skipping"
+          fi
 
-      - name: Run Rust workspace tests
+      - name: Run Rust workspace tests (live bwrap + seccomp)
         run: |
           echo "Security test environment:"
           uname -a
+          rustc --version
           echo "Bubblewrap: $(command -v bwrap || echo unavailable)"
-          SAFEBOX_REQUIRE_SECCOMP_BWRAP=1 cargo test --workspace -- --nocapture
+          SAFEBOX_REQUIRE_SECCOMP_BWRAP=1 cargo test --workspace --offline --locked -- --nocapture
 
       - name: Build release binaries offline
         run: cargo build --release --offline --locked --workspace
+
+      - name: Verify runtime tool and GTK4/Libadwaita import availability
+        run: |
+          for tool in bwrap Xephyr xlsclients dbus-daemon dbus-run-session openbox debootstrap pkexec appstreamcli; do
+            command -v "$tool"
+          done
+          python3 - <<'PY'
+          import gi
+          gi.require_version("Gtk", "4.0")
+          gi.require_version("Adw", "1")
+          from gi.repository import Adw, Gtk
+          print(f"GTK {Gtk.get_major_version()}.{Gtk.get_minor_version()}, Adw {Adw.get_major_version()}.{Adw.get_minor_version()}")
+          PY
 
       - name: Run shellcheck
         run: |
@@ -62,6 +107,7 @@ jobs:
             usr/share/safebox/guest-init \
             usr/share/safebox/safebox-guest-blocker \
             packaging/arch/update-checksum.sh
+          shellcheck -s bash -e SC2034,SC2154,SC2164 packaging/arch/PKGBUILD
 
       - name: Run Python byte-compilation check
         run: |
@@ -70,6 +116,162 @@ jobs:
             usr/share/safebox/safebox_gui_state.py \
             usr/share/safebox/safebox_diagnostics.py \
             tests/test_safebox.py \
+            tests/test_sandbox_integration.py \
+            tests/check_version_consistency.py \
+            tests/gui_smoke.py
+
+      - name: Run cross-file version consistency check
+        run: python3 tests/check_version_consistency.py
+
+      - name: Run Python integration and packaging tests
+        env:
+          REQUIRE_BWRAP_UNITTEST: ${{ matrix.require_bwrap_unittest }}
+        run: |
+          if [ "$REQUIRE_BWRAP_UNITTEST" = "true" ]; then
+            env -u DISPLAY -u WAYLAND_DISPLAY SAFEBOX_REQUIRE_SECCOMP_BWRAP=1 python3 -m unittest discover -s tests -v
+          else
+            env -u DISPLAY -u WAYLAND_DISPLAY python3 -m unittest discover -s tests -v
+          fi
+
+      - name: Run headless GTK4/Libadwaita GUI smoke test
+        env:
+          REQUIRE_GUI_SMOKE: ${{ matrix.require_gui_smoke }}
+        run: |
+          adw_ok="$(python3 - <<'PY'
+          import gi
+          gi.require_version("Adw", "1")
+          from gi.repository import Adw
+          print("1" if (Adw.get_major_version(), Adw.get_minor_version()) >= (1, 4) else "0")
+          PY
+          )"
+          if [ "$adw_ok" = "1" ]; then
+            NO_AT_BRIDGE=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1280x800x24" \
+              dbus-run-session -- python3 tests/gui_smoke.py
+          elif [ "$REQUIRE_GUI_SMOKE" = "true" ]; then
+            echo "ERROR: Libadwaita >= 1.4 is required for tests/gui_smoke.py on this runner" >&2
+            exit 1
+          else
+            echo "SKIPPED: tests/gui_smoke.py requires Libadwaita >= 1.4; Ubuntu 22.04 ships 1.1.x."
+          fi
+
+  debian-container:
+    # Uses Debian 13 (Trixie), which provides rustc 1.85+ (>= 1.82 MSRV) and
+    # gir1.2-adw-1 1.7+ (>= 1.4 required by SafeBoxGUI). Debian 12 (Bookworm)
+    # only ships rustc 1.63 and gir1.2-adw-1 1.2.2, which fail MSRV and GUI.
+    name: Debian (debian:trixie container)
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie
+    steps:
+      - name: Install Debian packages and build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git \
+            curl \
+            ca-certificates \
+            build-essential \
+            debhelper \
+            dpkg-dev \
+            cargo \
+            rustc \
+            bubblewrap \
+            xserver-xephyr \
+            x11-utils \
+            dbus-x11 \
+            openbox \
+            debootstrap \
+            pkexec \
+            python3-gi \
+            python3-gi-cairo \
+            gir1.2-gtk-4.0 \
+            gir1.2-adw-1 \
+            librsvg2-common \
+            adwaita-icon-theme \
+            gsettings-desktop-schemas \
+            xvfb \
+            xauth \
+            appstream \
+            shellcheck
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Verify Debian packaging metadata and distro rustc MSRV
+        run: |
+          /usr/bin/rustc --version
+          python3 - <<'PY'
+          import re, subprocess
+          out = subprocess.check_output(["/usr/bin/rustc", "--version"], text=True)
+          m = re.search(r"rustc\s+(\d+)\.(\d+)\.(\d+)", out)
+          assert m, f"Unexpected rustc --version output: {out}"
+          ver = tuple(int(g) for g in m.groups())
+          assert ver >= (1, 82, 0), f"Debian rustc {ver} is below 1.82.0 MSRV"
+          print(f"Debian apt rustc MSRV OK: {ver[0]}.{ver[1]}.{ver[2]}")
+          PY
+          dpkg-parsechangelog
+          dpkg-checkbuilddeps
+
+      - name: Setup Rust toolchain (rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Run Rust formatting check
+        run: cargo fmt --check
+
+      - name: Run Rust clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Probe container capabilities and run Rust workspace tests
+        run: |
+          echo "Container environment (no systemd PID 1; systemd-run --user --scope unavailable):"
+          uname -a
+          rustc --version
+          if bwrap --unshare-user --ro-bind / / --dev /dev --proc /proc /bin/true >/dev/null 2>&1; then
+            echo "Container userns/bwrap probe: available"
+          else
+            echo "Container userns/bwrap probe: restricted in container runtime (live bwrap tests will skip honestly)"
+          fi
+          cargo test --workspace --offline --locked -- --nocapture
+
+      - name: Build release binaries offline
+        run: cargo build --release --offline --locked --workspace
+
+      - name: Verify runtime tool and GTK4/Libadwaita import availability
+        run: |
+          for tool in bwrap Xephyr xlsclients dbus-daemon dbus-run-session openbox debootstrap pkexec appstreamcli; do
+            command -v "$tool"
+          done
+          python3 - <<'PY'
+          import gi
+          gi.require_version("Gtk", "4.0")
+          gi.require_version("Adw", "1")
+          from gi.repository import Adw, Gtk
+          ver = (Adw.get_major_version(), Adw.get_minor_version())
+          assert ver >= (1, 4), f"Expected Adw >= 1.4, got {ver}"
+          print(f"GTK {Gtk.get_major_version()}.{Gtk.get_minor_version()}, Adw {ver[0]}.{ver[1]}")
+          PY
+
+      - name: Run shellcheck
+        run: |
+          shellcheck --severity=style \
+            usr/bin/safebox \
+            usr/share/safebox/guest-init \
+            usr/share/safebox/safebox-guest-blocker \
+            packaging/arch/update-checksum.sh
+          shellcheck -s bash -e SC2034,SC2154,SC2164 packaging/arch/PKGBUILD
+
+      - name: Run Python byte-compilation check
+        run: |
+          python3 -m py_compile \
+            usr/share/safebox/safebox_gui.py \
+            usr/share/safebox/safebox_gui_state.py \
+            usr/share/safebox/safebox_diagnostics.py \
+            tests/test_safebox.py \
+            tests/test_sandbox_integration.py \
             tests/check_version_consistency.py \
             tests/gui_smoke.py
 
@@ -83,3 +285,141 @@ jobs:
         run: |
           NO_AT_BRIDGE=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1280x800x24" \
             dbus-run-session -- python3 tests/gui_smoke.py
+
+  archlinux-container:
+    # All packages including debootstrap (Arch [extra]) install from official repos.
+    name: Arch Linux (archlinux:latest container)
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install Arch Linux packages
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel \
+            git \
+            curl \
+            ca-certificates \
+            rust \
+            bubblewrap \
+            xorg-server-xephyr \
+            xorg-xlsclients \
+            dbus \
+            gtk4 \
+            libadwaita \
+            openbox \
+            librsvg \
+            adwaita-icon-theme \
+            gsettings-desktop-schemas \
+            polkit \
+            python \
+            python-gobject \
+            python-cairo \
+            shellcheck \
+            xorg-server-xvfb \
+            appstream \
+            debootstrap
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Run Rust formatting check
+        run: cargo fmt --check
+
+      - name: Run Rust clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Probe container capabilities and run Rust workspace tests
+        run: |
+          echo "Container environment (no systemd PID 1; systemd-run --user --scope unavailable):"
+          uname -a
+          rustc --version
+          if bwrap --unshare-user --ro-bind / / --dev /dev --proc /proc /bin/true >/dev/null 2>&1; then
+            echo "Container userns/bwrap probe: available"
+          else
+            echo "Container userns/bwrap probe: restricted in container runtime (live bwrap tests will skip honestly)"
+          fi
+          cargo test --workspace --offline --locked -- --nocapture
+
+      - name: Build release binaries offline
+        run: cargo build --release --offline --locked --workspace
+
+      - name: Verify runtime tool and GTK4/Libadwaita import availability
+        run: |
+          for tool in bwrap Xephyr xlsclients dbus-daemon dbus-run-session openbox debootstrap pkexec appstreamcli; do
+            command -v "$tool"
+          done
+          python3 - <<'PY'
+          import gi
+          gi.require_version("Gtk", "4.0")
+          gi.require_version("Adw", "1")
+          from gi.repository import Adw, Gtk
+          ver = (Adw.get_major_version(), Adw.get_minor_version())
+          assert ver >= (1, 4), f"Expected Adw >= 1.4, got {ver}"
+          print(f"GTK {Gtk.get_major_version()}.{Gtk.get_minor_version()}, Adw {ver[0]}.{ver[1]}")
+          PY
+
+      - name: Run shellcheck and PKGBUILD syntax check
+        run: |
+          bash -n packaging/arch/PKGBUILD
+          shellcheck --severity=style \
+            usr/bin/safebox \
+            usr/share/safebox/guest-init \
+            usr/share/safebox/safebox-guest-blocker \
+            packaging/arch/update-checksum.sh
+          shellcheck -s bash -e SC2034,SC2154,SC2164 packaging/arch/PKGBUILD
+
+      - name: Run Python byte-compilation check
+        run: |
+          python3 -m py_compile \
+            usr/share/safebox/safebox_gui.py \
+            usr/share/safebox/safebox_gui_state.py \
+            usr/share/safebox/safebox_diagnostics.py \
+            tests/test_safebox.py \
+            tests/test_sandbox_integration.py \
+            tests/check_version_consistency.py \
+            tests/gui_smoke.py
+
+      - name: Run cross-file version consistency check
+        run: python3 tests/check_version_consistency.py
+
+      - name: Run Python integration and packaging tests
+        run: env -u DISPLAY -u WAYLAND_DISPLAY python3 -m unittest discover -s tests -v
+
+      - name: Run headless GTK4/Libadwaita GUI smoke test
+        run: |
+          NO_AT_BRIDGE=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1280x800x24" \
+            dbus-run-session -- python3 tests/gui_smoke.py
+
+  arm64-cross-build:
+    name: ARM64 / AArch64 Cross-Compile (Static Only — No Live Runtime)
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install AArch64 cross-compiler toolchain
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu \
+            file
+
+      - name: Setup Rust toolchain with aarch64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Run ARM64 clippy static check
+        run: cargo clippy --target aarch64-unknown-linux-gnu --workspace --all-targets -- -D warnings
+
+      - name: Build ARM64 release binaries offline (cross-compile only)
+        run: |
+          cargo build --release --offline --locked --workspace --target aarch64-unknown-linux-gnu
+          file target/aarch64-unknown-linux-gnu/release/safebox-core target/aarch64-unknown-linux-gnu/release/safebox-setup
+          echo "Static ARM64/AArch64 cross-compilation succeeded (note: no live ARM64 runtime, bwrap, Xephyr, or GUI tests run on x86_64)."

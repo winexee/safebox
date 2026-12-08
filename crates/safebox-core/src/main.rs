@@ -57,8 +57,12 @@ fn main() {
         Ok(CliAction::Run(cfg)) => run_engine(cfg),
         Err(err_msg) => {
             let paths = RuntimePaths::from_env();
-            let _ = ensure_runtime_dirs(&paths);
-            log_early_error(&paths.engine_log, &err_msg);
+            if let Err(dir_err) = ensure_runtime_dirs(&paths) {
+                eprintln!("{err_msg}");
+                eprintln!("[HATA] Çalışma dizinleri hazırlanamadı: {dir_err}");
+            } else {
+                log_early_error(&paths.engine_log, &err_msg);
+            }
             sys::EXIT_INVALID_ARGS
         }
     };

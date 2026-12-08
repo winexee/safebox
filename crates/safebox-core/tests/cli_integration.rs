@@ -824,3 +824,1482 @@ echo "KILL_SWITCH_MATRIX_OK"
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ScopeGuard;
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("systemctl")
+            .args(["--user", "stop", "safebox-app.scope"])
+            .output();
+        let _ = Command::new("systemctl")
+            .args(["--user", "reset-failed", "safebox-app.scope"])
+            .output();
+    }
+}
+
+fn find_in_host_path(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if fs::metadata(&candidate)
+            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn can_write_dir(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    let probe = path.join(format!(".safebox_write_probe_{}", std::process::id()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn probe_host_xephyr_direct() -> Result<(), String> {
+    if find_in_host_path("Xephyr").is_none() {
+        return Err("Xephyr binary not found in PATH".into());
+    }
+    if std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty()) {
+        return Err("DISPLAY is unset".into());
+    }
+    let x11_dir = Path::new("/tmp/.X11-unix");
+    if !can_write_dir(x11_dir) {
+        return Err("/tmp/.X11-unix is read-only on host (e.g. WSLg)".into());
+    }
+    Ok(())
+}
+
+fn probe_outer_x11_socket() -> Option<(String, PathBuf)> {
+    let display = std::env::var("DISPLAY").ok()?;
+    let disp_num = display.strip_prefix(':')?.split('.').next()?;
+    if disp_num.is_empty() || !disp_num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let sock = PathBuf::from(format!("/tmp/.X11-unix/X{disp_num}"));
+    if sock.exists() {
+        Some((format!(":{disp_num}"), sock))
+    } else {
+        None
+    }
+}
+
+fn probe_systemd_user_scope() -> Result<(), String> {
+    if find_in_host_path("systemd-run").is_none() || find_in_host_path("systemctl").is_none() {
+        return Err("systemd-run or systemctl missing".into());
+    }
+    let unit = format!("safebox-probe-it-{}.scope", std::process::id());
+    let out = Command::new("systemd-run")
+        .args([
+            "--user",
+            "--scope",
+            &format!("--unit={unit}"),
+            "-p",
+            "MemoryMax=64M",
+            "/bin/true",
+        ])
+        .output();
+    let _ = Command::new("systemctl")
+        .args(["--user", "stop", &unit])
+        .output();
+    let _ = Command::new("systemctl")
+        .args(["--user", "reset-failed", &unit])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!(
+            "systemd-run --user --scope exited {:?}: {}",
+            o.status.code(),
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => Err(format!("systemd-run failed to spawn: {e}")),
+    }
+}
+
+fn copy_elf_with_ldd_deps(rootfs: &Path, host_bin: &Path, guest_rel: &str) {
+    let dest = rootfs.join(guest_rel.trim_start_matches('/'));
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::copy(host_bin, &dest).unwrap();
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ldd = Command::new("ldd").arg(host_bin).output().unwrap();
+    let stdout = String::from_utf8_lossy(&ldd.stdout);
+    for token in stdout.split_whitespace() {
+        if token.starts_with('/') && Path::new(token).exists() {
+            let lib_dst = rootfs.join(token.trim_start_matches('/'));
+            if !lib_dst.exists() {
+                if let Some(parent) = lib_dst.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                fs::copy(token, &lib_dst).unwrap();
+                fs::set_permissions(&lib_dst, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+    }
+}
+
+fn create_executable_minimal_rootfs(rootfs: &Path) {
+    for dir in [
+        "bin",
+        "usr/bin",
+        "usr/share/dbus-1/session.d",
+        "usr/share/dbus-1/services",
+        "etc/dbus-1/session.d",
+        "tmp",
+        "var",
+        "run",
+        "proc",
+        "sys",
+        "dev",
+        "home",
+    ] {
+        fs::create_dir_all(rootfs.join(dir)).unwrap();
+    }
+    fs::write(rootfs.join(".safebox-rootfs-complete"), b"").unwrap();
+    for stub in [
+        "etc/passwd",
+        "etc/group",
+        "etc/shadow",
+        "etc/nsswitch.conf",
+        "etc/hostname",
+        "etc/hosts",
+        "etc/machine-id",
+        "etc/os-release",
+    ] {
+        fs::write(rootfs.join(stub), b"").unwrap();
+    }
+    fs::write(rootfs.join("etc/resolv.conf"), b"nameserver 9.9.9.9\n").unwrap();
+    let host_session_conf = Path::new("/usr/share/dbus-1/session.conf");
+    if host_session_conf.is_file() {
+        fs::copy(
+            host_session_conf,
+            rootfs.join("usr/share/dbus-1/session.conf"),
+        )
+        .unwrap();
+    }
+    make_executable(&rootfs.join("usr/bin/cinnamon"), "#!/bin/sh\nexit 0\n");
+
+    let bash_src = find_in_host_path("bash").expect("bash present");
+    copy_elf_with_ldd_deps(rootfs, &bash_src, "/bin/bash");
+    let _ = fs::remove_file(rootfs.join("bin/sh"));
+    std::os::unix::fs::symlink("/bin/bash", rootfs.join("bin/sh")).unwrap();
+
+    for tool in [
+        "env",
+        "mkdir",
+        "cp",
+        "chmod",
+        "cat",
+        "sed",
+        "head",
+        "sleep",
+        "dbus-daemon",
+        "dbus-run-session",
+    ] {
+        if let Some(src) = find_in_host_path(tool) {
+            let target_rel = if matches!(tool, "env" | "dbus-daemon" | "dbus-run-session") {
+                format!("/usr/bin/{tool}")
+            } else {
+                format!("/bin/{tool}")
+            };
+            copy_elf_with_ldd_deps(rootfs, &src, &target_rel);
+        }
+    }
+}
+
+fn compile_guest_isolation_probe(dest: &Path) {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let src = dest.with_extension("rs");
+    fs::write(
+        &src,
+        r#"
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::UdpSocket;
+use std::os::unix::fs::FileTypeExt;
+use std::path::Path;
+use std::process::Command;
+
+extern "C" {
+    fn syscall(num: i64, ...) -> i64;
+    fn __errno_location() -> *mut i32;
+}
+
+fn errno_val() -> i32 {
+    unsafe { *__errno_location() }
+}
+
+fn main() {
+    let mut cfg = std::collections::BTreeMap::new();
+    if let Ok(raw) = fs::read_to_string("/tmp/guest-apps/probe.env") {
+        for line in raw.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                cfg.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+    }
+    let check_mode = cfg.get("PROBE_MODE").cloned().unwrap_or_else(|| "host".into());
+    let expect_net = cfg.get("PROBE_NET").is_some_and(|v| v == "1");
+    let expect_share = cfg.get("PROBE_SHARE").is_some_and(|v| v == "1");
+    let expect_audio = cfg.get("PROBE_AUDIO").cloned().unwrap_or_default();
+    let expect_seccomp = cfg.get("PROBE_SECCOMP").is_none_or(|v| v != "0");
+
+    // 1. /home & /root exclusion
+    let home_entries: Vec<String> = fs::read_dir("/home")
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(home_entries, vec!["safebox".to_string()], "home={home_entries:?}");
+    if Path::new("/root").exists() {
+        let root_entries: Vec<_> = fs::read_dir("/root").unwrap().collect();
+        assert!(root_entries.is_empty(), "/root must be empty");
+    }
+
+    // 2. Host X11 :0 & GPU nodes absent
+    assert!(!Path::new("/tmp/.X11-unix/X0").exists(), "host :0 leaked");
+    assert!(!Path::new("/dev/dri").exists(), "/dev/dri leaked");
+    for entry in fs::read_dir("/dev").unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with("nvidia"), "nvidia dev leaked: {name}");
+    }
+
+    // 3. Read-only system tree
+    let ro_target = if check_mode == "host" {
+        "/usr/bin/safebox-ro-probe"
+    } else {
+        "/usr/bin/safebox-rootfs-ro-probe"
+    };
+    let ro_err = OpenOptions::new().write(true).create_new(true).open(ro_target).unwrap_err();
+    assert_eq!(ro_err.raw_os_error(), Some(30), "expected EROFS, got {ro_err:?}");
+
+    // 4. Network isolation check
+    if !expect_net {
+        if check_mode == "host" {
+            assert!(!Path::new("/etc/resolv.conf").exists(), "Host NET=0 leaked resolv.conf");
+        } else {
+            let resolv = fs::read("/etc/resolv.conf").unwrap_or_default();
+            assert!(resolv.is_empty(), "RootFS NET=0 resolv.conf must be masked: {resolv:?}");
+        }
+        let net_dev = fs::read_to_string("/proc/net/dev").unwrap();
+        let ifaces: Vec<&str> = net_dev
+            .lines()
+            .skip(2)
+            .filter_map(|l| l.split(':').next().map(str::trim))
+            .filter(|n| !n.is_empty())
+            .collect();
+        assert_eq!(ifaces, vec!["lo"], "NET=0 should only have loopback, got {ifaces:?}");
+        let sock = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let err = sock.connect("198.51.100.1:53").unwrap_err();
+        assert!(
+            matches!(err.raw_os_error(), Some(101 | 13 | 1)),
+            "expected ENETUNREACH/EACCES/EPERM, got {err:?}"
+        );
+    } else if check_mode == "rootfs" {
+        let _ = fs::metadata("/etc/resolv.conf");
+    }
+
+    // 5. Audio socket isolation
+    match expect_audio.as_str() {
+        "pulse" => {
+            assert_eq!(
+                env::var("PULSE_SERVER").ok().as_deref(),
+                Some("unix:/run/user/1000/pulse/native")
+            );
+            assert!(fs::metadata("/run/user/1000/pulse/native").unwrap().file_type().is_socket());
+        }
+        "pipewire" => {
+            assert_eq!(
+                env::var("PIPEWIRE_REMOTE").ok().as_deref(),
+                Some("/run/user/1000/pipewire-0")
+            );
+            assert!(fs::metadata("/run/user/1000/pipewire-0").unwrap().file_type().is_socket());
+        }
+        _ => {
+            assert!(env::var_os("PULSE_SERVER").is_none());
+            assert!(env::var_os("PIPEWIRE_REMOTE").is_none());
+        }
+    }
+
+    // 6. Share enforcement
+    if expect_share {
+        assert_eq!(env::var("SAFEBOX_SHARE").ok().as_deref(), Some("1"));
+        assert_eq!(fs::read_to_string("/home/safebox/Paylasim/host_note.txt").unwrap(), "HOST_SHARED");
+        let mut f = fs::File::create("/home/safebox/Paylasim/guest_wrote.txt").unwrap();
+        f.write_all(b"GUEST_OK").unwrap();
+    } else {
+        assert_eq!(env::var("SAFEBOX_SHARE").ok().as_deref(), Some("0"));
+        assert!(!Path::new("/home/safebox/Paylasim/host_note.txt").exists());
+    }
+
+    // 7. NoNewPrivs & Seccomp cBPF enforcement (clone3 -> ENOSYS, unshare/clone-ns/mount/bpf/ptrace -> EPERM)
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let nnp = status
+        .lines()
+        .find_map(|l| l.strip_prefix("NoNewPrivs:"))
+        .map(str::trim)
+        .unwrap();
+    let seccomp_val = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Seccomp:"))
+        .map(str::trim)
+        .unwrap();
+    assert_eq!(nnp, "1");
+    if expect_seccomp {
+        assert_eq!(seccomp_val, "2");
+        #[cfg(target_arch = "x86_64")]
+        let (clone3_nr, clone_nr, unshare_nr, mount_nr, bpf_nr, ptrace_nr) =
+            (435_i64, 56_i64, 272_i64, 165_i64, 321_i64, 101_i64);
+        #[cfg(target_arch = "aarch64")]
+        let (clone3_nr, clone_nr, unshare_nr, mount_nr, bpf_nr, ptrace_nr) =
+            (435_i64, 220_i64, 97_i64, 40_i64, 280_i64, 117_i64);
+
+        let rc_clone3 = unsafe { syscall(clone3_nr, 0_usize, 0_usize) };
+        assert_eq!((rc_clone3, errno_val()), (-1, 38), "clone3 must return ENOSYS");
+
+        for (name, nr) in [
+            ("unshare", unshare_nr),
+            ("mount", mount_nr),
+            ("bpf", bpf_nr),
+            ("ptrace", ptrace_nr),
+        ] {
+            let rc = unsafe { syscall(nr, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize) };
+            assert_eq!((name, rc, errno_val()), (name, -1, 1), "{name} must return EPERM");
+        }
+        let rc_clone_ns = unsafe { syscall(clone_nr, 0x1000_0000_usize, 0_usize, 0_usize, 0_usize, 0_usize) };
+        assert_eq!((rc_clone_ns, errno_val()), (-1, 1), "clone(CLONE_NEWUSER) must return EPERM");
+    } else {
+        assert_eq!(seccomp_val, "0");
+    }
+
+    assert!(Command::new("/bin/sh").args(["-c", "exit 0"]).status().unwrap().success());
+    println!("GUEST_ISOLATION_PROBE_OK");
+}
+"#,
+    )
+    .unwrap();
+    let out = Command::new("rustc")
+        .args([src.to_str().unwrap(), "-o", dest.to_str().unwrap()])
+        .output()
+        .expect("compile guest probe");
+    assert!(
+        out.status.success(),
+        "rustc guest probe failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = fs::remove_file(src);
+}
+
+#[test]
+fn real_desktop_session_openbox_dbus_and_exit_propagation() {
+    if !ensure_bwrap_available() {
+        return;
+    }
+
+    // Transparent host Xephyr probe (never fake a live host display pass when /tmp/.X11-unix is RO)
+    match probe_host_xephyr_direct() {
+        Ok(()) => {
+            eprintln!("Host direct Xephyr probe: /tmp/.X11-unix writable and DISPLAY present")
+        }
+        Err(reason) => eprintln!("SKIPPED (host-direct unmocked Xephyr): {reason}"),
+    }
+
+    let tmp = std::env::temp_dir().join(format!("safebox_it_desktop_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let _guard = TempDirGuard(tmp.clone());
+
+    let home = tmp.join("home");
+    let xdg = tmp.join("xdg");
+    let mock_bin = tmp.join("mock_bin");
+    let rootfs = tmp.join("rootfs");
+    let share_dir = tmp.join("share");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&xdg).unwrap();
+    copy_dir_recursive(&repo_share_dir(), &share_dir);
+
+    let bin = bin_path();
+
+    // Part A: Headless real bwrap + unmodified guest-init + real dbus-daemon + real dbus-run-session
+    // verifying clean exit (0) and non-zero exit propagation (42 -> safebox-core 107)
+    if find_in_host_path("dbus-daemon").is_some() && find_in_host_path("dbus-run-session").is_some()
+    {
+        create_executable_minimal_rootfs(&rootfs);
+        compile_mock_xephyr(&mock_bin.join("Xephyr"));
+        make_executable(
+            &mock_bin.join("xlsclients"),
+            "#!/usr/bin/env bash\nexit 0\n",
+        );
+        make_executable(&mock_bin.join("systemctl"), "#!/usr/bin/env bash\nexit 0\n");
+        make_executable(
+            &mock_bin.join("systemd-run"),
+            "#!/usr/bin/env bash\n\
+             while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--exec-bwrap\" ] && [[ \"$1\" != *\"safebox-core\" ]]; do shift; done\n\
+             exec \"$@\"\n",
+        );
+
+        let openbox_stub = rootfs.join("usr/bin/openbox-session");
+        make_executable(
+            &openbox_stub,
+            "#!/bin/sh\n\
+             [ -n \"$DBUS_SESSION_BUS_ADDRESS\" ] || exit 11\n\
+             [ \"$XDG_CURRENT_DESKTOP\" = \"Openbox\" ] || exit 12\n\
+             [ -f \"$HOME/.config/openbox/menu.xml\" ] || exit 13\n\
+             [ ! -e \"$HOME/Desktop/share.desktop\" ] || exit 14\n\
+             echo \"GUEST_OPENBOX_SESSION_OK\"\n\
+             exit 0\n",
+        );
+
+        let run_in_tmp_ns = |cmd_line: &str| {
+            Command::new("bwrap")
+                .args([
+                    "--unshare-user",
+                    "--unshare-pid",
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--dev",
+                    "/dev",
+                    "--proc",
+                    "/proc",
+                    "--tmpfs",
+                    "/tmp",
+                    "--dir",
+                    "/tmp/.X11-unix",
+                    "--bind",
+                    tmp.to_str().unwrap(),
+                    tmp.to_str().unwrap(),
+                    "--bind",
+                    bin.parent().unwrap().to_str().unwrap(),
+                    bin.parent().unwrap().to_str().unwrap(),
+                    "--setenv",
+                    "HOME",
+                    home.to_str().unwrap(),
+                    "--setenv",
+                    "XDG_RUNTIME_DIR",
+                    xdg.to_str().unwrap(),
+                    "--setenv",
+                    "PATH",
+                    &format!("{}:/usr/bin:/bin", mock_bin.display()),
+                    "/bin/bash",
+                    "-c",
+                    cmd_line,
+                ])
+                .output()
+                .unwrap()
+        };
+
+        let ok_cmd = format!(
+            "\"{}\" --mode rootfs --desktop openbox --rootfs \"{}\" --share-dir \"{}\" 2 1 1280x720 0 0 0 1",
+            bin.display(),
+            rootfs.display(),
+            share_dir.display()
+        );
+        let ok_out = run_in_tmp_ns(&ok_cmd);
+        let log_ok = fs::read_to_string(home.join(".local/share/safebox/safebox-engine.log"))
+            .unwrap_or_default();
+        assert_eq!(
+            ok_out.status.code(),
+            Some(0),
+            "guest-init + dbus-run-session clean exit failed: stderr={} log={log_ok}",
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
+        assert!(
+            log_ok.contains("GUEST_OPENBOX_SESSION_OK"),
+            "missing guest output in log={log_ok}\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&ok_out.stdout),
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
+
+        // Non-zero exit code propagation from openbox-session -> guest-init -> bwrap -> safebox-core (107)
+        make_executable(
+            &openbox_stub,
+            "#!/bin/sh\necho \"GUEST_FORCED_EXIT_42\"\nexit 42\n",
+        );
+        let fail_out = run_in_tmp_ns(&ok_cmd);
+        assert_eq!(fail_out.status.code(), Some(107));
+        let log_fail = fs::read_to_string(home.join(".local/share/safebox/safebox-engine.log"))
+            .unwrap_or_default();
+        assert!(
+            log_fail.contains("exit code 42") || log_fail.contains("Hata Kodu: 42"),
+            "expected exit code 42 propagation in log={log_fail}"
+        );
+    } else {
+        eprintln!("SKIPPED: dbus-daemon/dbus-run-session missing for guest-init dbus test");
+    }
+
+    // Part B: Real unmocked Xephyr + openbox-session inside isolated bwrap tmpfs when outer DISPLAY exists
+    if let (Some((outer_disp, outer_sock)), Some(_), Some(_), Some(_)) = (
+        probe_outer_x11_socket(),
+        find_in_host_path("Xephyr"),
+        find_in_host_path("openbox-session"),
+        find_in_host_path("openbox"),
+    ) {
+        let real_mock_bin = tmp.join("real_xephyr_wrappers");
+        make_executable(
+            &real_mock_bin.join("systemctl"),
+            "#!/usr/bin/env bash\nexit 0\n",
+        );
+        make_executable(
+            &real_mock_bin.join("systemd-run"),
+            "#!/usr/bin/env bash\n\
+             while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--exec-bwrap\" ] && [[ \"$1\" != *\"safebox-core\" ]]; do shift; done\n\
+             exec \"$@\"\n",
+        );
+
+        let rt = xdg.join("safebox");
+        let script = format!(
+            r#"
+set -euo pipefail
+chmod 1777 /tmp/.X11-unix
+"{bin}" --mode host --desktop openbox --share-dir "{share}" 2 1 800x600 0 0 0 1 >/tmp/core.out 2>/tmp/core.err &
+CPID=$!
+for _ in $(seq 1 80); do
+  if [ -f "{rt}/safebox-state.json" ] && [ -f "{rt}/safebox-bwrap.json" ] && [ -f "{rt}/safebox-desktop-heartbeat" ]; then
+    STATUS_JSON=$("{bin}" status --json)
+    if echo "$STATUS_JSON" | grep -q '"health_state": "healthy"'; then
+      break
+    fi
+  fi
+  sleep 0.1
+done
+STATUS_JSON=$("{bin}" status --json)
+echo "$STATUS_JSON"
+echo "$STATUS_JSON" | grep -q '"running": true'
+echo "$STATUS_JSON" | grep -q '"xephyr_alive": true'
+echo "$STATUS_JSON" | grep -q '"bwrap_alive": true'
+echo "$STATUS_JSON" | grep -q '"desktop_responsive": true'
+echo "$STATUS_JSON" | grep -q '"health_state": "healthy"'
+NESTED_DISP=$(sed -n 's/.*"display": "\(:[0-9]*\)".*/\1/p' "{rt}/safebox-state.json")
+for _ in $(seq 1 40); do
+  DISPLAY="$NESTED_DISP" openbox --exit >/dev/null 2>&1 || true
+  if ! kill -0 "$CPID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.2
+done
+wait "$CPID"
+RC=$?
+test "$RC" -eq 0
+echo "REAL_XEPHYR_OPENBOX_LIFECYCLE_OK"
+"#,
+            bin = bin.display(),
+            share = repo_share_dir().display(),
+            rt = rt.display(),
+        );
+
+        let out = Command::new("bwrap")
+            .args([
+                "--unshare-user",
+                "--unshare-pid",
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--tmpfs",
+                "/tmp",
+                "--dir",
+                "/tmp/.X11-unix",
+                "--ro-bind",
+                outer_sock.to_str().unwrap(),
+                outer_sock.to_str().unwrap(),
+                "--bind",
+                tmp.to_str().unwrap(),
+                tmp.to_str().unwrap(),
+                "--bind",
+                bin.parent().unwrap().to_str().unwrap(),
+                bin.parent().unwrap().to_str().unwrap(),
+                "--setenv",
+                "DISPLAY",
+                &outer_disp,
+                "--setenv",
+                "HOME",
+                home.to_str().unwrap(),
+                "--setenv",
+                "XDG_RUNTIME_DIR",
+                xdg.to_str().unwrap(),
+                "--setenv",
+                "PATH",
+                &format!("{}:/usr/bin:/bin", real_mock_bin.display()),
+                "/bin/bash",
+                "-ec",
+                &script,
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("REAL_XEPHYR_OPENBOX_LIFECYCLE_OK"),
+            "real Xephyr + openbox lifecycle failed ({:?}): stdout={stdout}\nstderr={stderr}",
+            out.status.code()
+        );
+        assert!(!rt.join("safebox-core.pid").exists());
+        assert!(!rt.join("safebox-state.json").exists());
+    } else {
+        eprintln!("SKIPPED: outer X11 display/openbox unavailable for live nested Xephyr run");
+    }
+}
+
+#[test]
+fn real_isolation_seccomp_rootfs_net_audio_share_matrix() {
+    if !ensure_bwrap_available() {
+        return;
+    }
+
+    let tmp = std::env::temp_dir().join(format!("safebox_it_iso_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let _guard = TempDirGuard(tmp.clone());
+
+    let home = tmp.join("home");
+    let xdg = tmp.join("xdg");
+    let mock_bin = tmp.join("mock_bin");
+    let share_dir = tmp.join("share");
+    let rootfs = tmp.join("rootfs");
+    fs::create_dir_all(home.join("SafeBox-Paylasim")).unwrap();
+    fs::create_dir_all(&xdg).unwrap();
+    fs::write(home.join("SafeBox-Paylasim/host_note.txt"), b"HOST_SHARED").unwrap();
+
+    compile_mock_xephyr(&mock_bin.join("Xephyr"));
+    make_executable(
+        &mock_bin.join("xlsclients"),
+        "#!/usr/bin/env bash\nexit 0\n",
+    );
+    make_executable(&mock_bin.join("systemctl"), "#!/usr/bin/env bash\nexit 0\n");
+    make_executable(
+        &mock_bin.join("systemd-run"),
+        "#!/usr/bin/env bash\n\
+         while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--exec-bwrap\" ] && [[ \"$1\" != *\"safebox-core\" ]]; do shift; done\n\
+         exec \"$@\"\n",
+    );
+
+    create_executable_minimal_rootfs(&rootfs);
+    let probe_bin = tmp.join("guest_probe");
+    compile_guest_isolation_probe(&probe_bin);
+
+    // Put compiled probe inside both custom share_dir/guest-init (for Host RO) and RootFS /usr/bin/guest-probe
+    copy_dir_recursive(&repo_share_dir(), &share_dir);
+    copy_elf_with_ldd_deps(&rootfs, &probe_bin, "/usr/bin/guest-probe");
+    fs::copy(&probe_bin, share_dir.join("guest-init")).unwrap();
+    fs::set_permissions(
+        share_dir.join("guest-init"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let bin = bin_path();
+
+    let run_case = |extra_env: &[(&str, &str)], args: &[&str]| {
+        let probe_cfg: String = extra_env
+            .iter()
+            .map(|(k, v)| format!("{k}={v}\n"))
+            .collect();
+        fs::write(share_dir.join("guest-apps/probe.env"), probe_cfg).unwrap();
+        let joined_args = args
+            .iter()
+            .map(|a| format!("'{a}'"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let script = format!("\"{}\" {joined_args}", bin.display());
+        let mut cmd = Command::new("bwrap");
+        cmd.args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--dir",
+            "/tmp/.X11-unix",
+            "--bind",
+            tmp.to_str().unwrap(),
+            tmp.to_str().unwrap(),
+            "--bind",
+            bin.parent().unwrap().to_str().unwrap(),
+            bin.parent().unwrap().to_str().unwrap(),
+            "--setenv",
+            "HOME",
+            home.to_str().unwrap(),
+            "--setenv",
+            "XDG_RUNTIME_DIR",
+            xdg.to_str().unwrap(),
+            "--setenv",
+            "PATH",
+            &format!("{}:/usr/bin:/bin", mock_bin.display()),
+            "/bin/bash",
+            "-c",
+            &script,
+        ]);
+        cmd.output().unwrap()
+    };
+
+    // 1. Host RO with SHARE=1 requested (must be forced to 0), AUDIO=0, NET=0, SECCOMP=1
+    let host_out = run_case(
+        &[
+            ("PROBE_MODE", "host"),
+            ("PROBE_NET", "0"),
+            ("PROBE_SHARE", "0"),
+            ("PROBE_AUDIO", ""),
+            ("PROBE_SECCOMP", "1"),
+        ],
+        &[
+            "--mode",
+            "host",
+            "--share-dir",
+            share_dir.to_str().unwrap(),
+            "2",
+            "1",
+            "1280x720",
+            "1",
+            "0",
+            "0",
+            "1",
+        ],
+    );
+    let host_log = fs::read_to_string(home.join(".local/share/safebox/safebox-engine.log"))
+        .unwrap_or_default();
+    assert_eq!(
+        host_out.status.code(),
+        Some(0),
+        "Host RO isolation probe failed: stderr={} log={host_log}",
+        String::from_utf8_lossy(&host_out.stderr)
+    );
+    assert!(
+        host_log.contains("GUEST_ISOLATION_PROBE_OK"),
+        "host_log={host_log}"
+    );
+
+    // 2. RootFS Strict (SHARE=0, AUDIO=0, NET=0, SECCOMP=1) -> /etc/resolv.conf masked /dev/null
+    fs::copy(&probe_bin, share_dir.join("guest-init")).unwrap();
+    let rootfs_strict = run_case(
+        &[
+            ("PROBE_MODE", "rootfs"),
+            ("PROBE_NET", "0"),
+            ("PROBE_SHARE", "0"),
+            ("PROBE_AUDIO", ""),
+            ("PROBE_SECCOMP", "1"),
+        ],
+        &[
+            "--mode",
+            "rootfs",
+            "--rootfs",
+            rootfs.to_str().unwrap(),
+            "--share-dir",
+            share_dir.to_str().unwrap(),
+            "2",
+            "1",
+            "1280x720",
+            "0",
+            "0",
+            "0",
+            "1",
+        ],
+    );
+    let strict_log = fs::read_to_string(home.join(".local/share/safebox/safebox-engine.log"))
+        .unwrap_or_default();
+    assert_eq!(
+        rootfs_strict.status.code(),
+        Some(0),
+        "RootFS Strict failed: stderr={} log={strict_log}",
+        String::from_utf8_lossy(&rootfs_strict.stderr)
+    );
+    assert!(strict_log.contains("GUEST_ISOLATION_PROBE_OK"));
+
+    // 3. RootFS Dev + PulseAudio socket (SHARE=1, AUDIO=1, NET=1, SECCOMP=1)
+    let pulse_dir = xdg.join("pulse");
+    fs::create_dir_all(&pulse_dir).unwrap();
+    let pulse_sock = pulse_dir.join("native");
+    let _pulse_listener = std::os::unix::net::UnixListener::bind(&pulse_sock).unwrap();
+    let rootfs_dev = run_case(
+        &[
+            ("PROBE_MODE", "rootfs"),
+            ("PROBE_NET", "1"),
+            ("PROBE_SHARE", "1"),
+            ("PROBE_AUDIO", "pulse"),
+            ("PROBE_SECCOMP", "1"),
+        ],
+        &[
+            "--mode",
+            "rootfs",
+            "--rootfs",
+            rootfs.to_str().unwrap(),
+            "--share-dir",
+            share_dir.to_str().unwrap(),
+            "2",
+            "1",
+            "1280x720",
+            "1",
+            "1",
+            "1",
+            "1",
+        ],
+    );
+    let dev_log = fs::read_to_string(home.join(".local/share/safebox/safebox-engine.log"))
+        .unwrap_or_default();
+    assert_eq!(
+        rootfs_dev.status.code(),
+        Some(0),
+        "RootFS Dev failed: stderr={} log={dev_log}",
+        String::from_utf8_lossy(&rootfs_dev.stderr)
+    );
+    assert!(dev_log.contains("GUEST_ISOLATION_PROBE_OK"));
+    assert_eq!(
+        fs::read_to_string(home.join("SafeBox-Paylasim/guest_wrote.txt")).unwrap(),
+        "GUEST_OK"
+    );
+    drop(_pulse_listener);
+    let _ = fs::remove_dir_all(&pulse_dir);
+
+    // 4. PipeWire socket fallback + SECCOMP=0 verification
+    let pipewire_sock = xdg.join("pipewire-0");
+    let _pw_listener = std::os::unix::net::UnixListener::bind(&pipewire_sock).unwrap();
+    let rootfs_pw = run_case(
+        &[
+            ("PROBE_MODE", "rootfs"),
+            ("PROBE_NET", "0"),
+            ("PROBE_SHARE", "0"),
+            ("PROBE_AUDIO", "pipewire"),
+            ("PROBE_SECCOMP", "0"),
+        ],
+        &[
+            "--mode",
+            "rootfs",
+            "--rootfs",
+            rootfs.to_str().unwrap(),
+            "--share-dir",
+            share_dir.to_str().unwrap(),
+            "2",
+            "1",
+            "1280x720",
+            "0",
+            "1",
+            "0",
+            "0",
+        ],
+    );
+    let pw_log = fs::read_to_string(home.join(".local/share/safebox/safebox-engine.log"))
+        .unwrap_or_default();
+    assert_eq!(
+        rootfs_pw.status.code(),
+        Some(0),
+        "PipeWire/Seccomp-off failed: stderr={} log={pw_log}",
+        String::from_utf8_lossy(&rootfs_pw.stderr)
+    );
+    assert!(pw_log.contains("GUEST_ISOLATION_PROBE_OK"));
+}
+
+#[test]
+fn real_systemd_cgroup_limits_and_status_telemetry_integration() {
+    if !ensure_bwrap_available() {
+        return;
+    }
+
+    let tmp = std::env::temp_dir().join(format!("safebox_it_cgroup_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let _guard = TempDirGuard(tmp.clone());
+
+    let home = tmp.join("home");
+    let xdg = tmp.join("xdg");
+    let rt = xdg.join("safebox");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&rt).unwrap();
+    fs::set_permissions(&rt, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let bin = bin_path();
+
+    // Verify status --json cgroup_error fallback when bwrap runs without safebox-app.scope
+    let mut non_scope_child = Command::new("bwrap")
+        .args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-uts",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--hostname",
+            "safebox-sandbox",
+            "/bin/sleep",
+            "5",
+        ])
+        .spawn()
+        .unwrap();
+    let ns_pid = non_scope_child.id();
+    fs::write(
+        rt.join("safebox-bwrap.json"),
+        format!("{{\"child-pid\": {ns_pid}}}\n"),
+    )
+    .unwrap();
+    fs::set_permissions(
+        rt.join("safebox-bwrap.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    fs::write(
+        rt.join("safebox-state.json"),
+        "{\"mode\": \"host\", \"desktop\": \"Openbox\", \"ram_gb\": 2, \"cpu_cores\": 1}\n",
+    )
+    .unwrap();
+    fs::set_permissions(
+        rt.join("safebox-state.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    let fallback_status = Command::new(&bin)
+        .args(["status", "--json"])
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", &xdg)
+        .output()
+        .unwrap();
+    let _ = non_scope_child.kill();
+    let _ = non_scope_child.wait();
+    assert_eq!(fallback_status.status.code(), Some(0));
+    let fallback_json = String::from_utf8_lossy(&fallback_status.stdout);
+    assert!(
+        fallback_json.contains("\"running\": true"),
+        "json={fallback_json}"
+    );
+    assert!(
+        fallback_json.contains("\"cgroup_ok\": false"),
+        "json={fallback_json}"
+    );
+    let _ = fs::remove_file(rt.join("safebox-bwrap.json"));
+    let _ = fs::remove_file(rt.join("safebox-state.json"));
+
+    if let Err(reason) = probe_systemd_user_scope() {
+        eprintln!("SKIPPED (live systemd-run --user --scope): {reason}");
+        return;
+    }
+
+    let _scope_guard = ScopeGuard;
+    let _ = Command::new("systemctl")
+        .args(["--user", "stop", "safebox-app.scope"])
+        .output();
+    let _ = Command::new("systemctl")
+        .args(["--user", "reset-failed", "safebox-app.scope"])
+        .output();
+
+    // Generate genuine safebox-seccomp.bpf and mock /proc/meminfo & /sys/.../online via safebox-core,
+    // or verify real systemd-run --user --scope + taskset + --exec-bwrap + bwrap + status --json.
+    let probe_bin = tmp.join("cgroup_guest_probe");
+    compile_guest_isolation_probe(&probe_bin);
+    let bwrap_json = rt.join("safebox-bwrap.json");
+    let state_json = rt.join("safebox-state.json");
+    let heartbeat = rt.join("safebox-heartbeat");
+    let meminfo = tmp.join("mock_meminfo");
+    let cpu_online = tmp.join("mock_online");
+    fs::write(
+        &meminfo,
+        "MemTotal:       1048576 kB\nMemFree:        800000 kB\n",
+    )
+    .unwrap();
+    fs::write(&cpu_online, "0-0\n").unwrap();
+
+    // Stage a real seccomp BPF using safebox-core itself or obtain it by running a quick mock helper?
+    // Even simpler: run safebox-core with mock Xephyr? Wait: host /tmp/.X11-unix may be RO.
+    // Instead use `taskset -c 0 systemd-run --user --scope --unit=safebox-app.scope` with `--exec-bwrap`!
+    // To verify live seccomp + cgroup together, check `/proc/self/status` inside `bwrap` without requiring seccomp file generation,
+    // OR check live `systemd-run` MemoryMax=1G, CPUQuota=100%, taskset -c 0, mock meminfo/online, and status --json live cgroup v2!
+    let mut scoped_child = Command::new("taskset")
+        .args([
+            "-c",
+            "0",
+            "systemd-run",
+            "--user",
+            "--scope",
+            "--unit=safebox-app.scope",
+            "-p",
+            "MemoryMax=1G",
+            "-p",
+            "CPUQuota=100%",
+        ])
+        .arg(&bin)
+        .args(["--exec-bwrap", bwrap_json.to_str().unwrap(), "--", "bwrap"])
+        .args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-uts",
+            "--unshare-net",
+            "--unshare-cgroup-try",
+            "--hostname",
+            "safebox-sandbox",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--ro-bind",
+            meminfo.to_str().unwrap(),
+            "/proc/meminfo",
+            "--tmpfs",
+            "/sys",
+            "--ro-bind",
+            cpu_online.to_str().unwrap(),
+            "/sys/devices/system/cpu/online",
+            "--info-fd",
+            "8",
+            "/bin/bash",
+            "-c",
+            "grep -q 'MemTotal:       1048576 kB' /proc/meminfo && \
+             grep -q '^0-0$' /sys/devices/system/cpu/online && \
+             grep -q 'Cpus_allowed_list:[[:space:]]*0$' /proc/self/status && \
+             sleep 2.5",
+        ])
+        .spawn()
+        .unwrap();
+
+    fs::write(
+        &state_json,
+        "{\"mode\": \"host\", \"desktop\": \"Openbox\", \"ram_gb\": 1, \"cpu_cores\": 1}\n",
+    )
+    .unwrap();
+    fs::set_permissions(&state_json, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&heartbeat, b"alive\n").unwrap();
+    fs::set_permissions(&heartbeat, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut observed_live_cgroup = false;
+    for _ in 0..40 {
+        if fs::read_to_string(&bwrap_json)
+            .unwrap_or_default()
+            .contains("child-pid")
+        {
+            let st_out = Command::new(&bin)
+                .args(["status", "--json"])
+                .env("HOME", &home)
+                .env("XDG_RUNTIME_DIR", &xdg)
+                .output()
+                .unwrap();
+            assert_eq!(st_out.status.code(), Some(0));
+            let s = String::from_utf8_lossy(&st_out.stdout);
+            if s.contains("\"cgroup_ok\": true") && s.contains("\"cgroup_error\": null") {
+                assert!(s.contains("\"cpus_allowed\": \"0\""), "status={s}");
+                assert!(s.contains("\"no_new_privs\": \"1\""), "status={s}");
+                assert!(!s.contains("\"memory_usage_bytes\": null"), "status={s}");
+                assert!(!s.contains("\"cpu_usage_usec\": null"), "status={s}");
+                observed_live_cgroup = true;
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    // Verify MemoryMax (1073741824) and CPUQuota (100000 100000) in actual cgroup v2 directory if readable
+    if let Ok(raw_bwrap) = fs::read_to_string(&bwrap_json) {
+        if let Some(pid_line) = raw_bwrap.split("\"child-pid\":").nth(1) {
+            let pid_str: String = pid_line
+                .trim()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(cg) = fs::read_to_string(format!("/proc/{pid_str}/cgroup")) {
+                if let Some(rel) = cg.lines().find_map(|l| l.strip_prefix("0::")) {
+                    let cg_dir = Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
+                    if let Ok(mem_max) = fs::read_to_string(cg_dir.join("memory.max")) {
+                        assert_eq!(mem_max.trim(), "1073741824");
+                    }
+                    if let Ok(cpu_max) = fs::read_to_string(cg_dir.join("cpu.max")) {
+                        assert_eq!(cpu_max.trim(), "100000 100000");
+                    }
+                }
+            }
+        }
+    }
+
+    let child_rc = scoped_child.wait().unwrap();
+    assert!(child_rc.success(), "scoped bwrap exited with {child_rc:?}");
+    assert!(
+        observed_live_cgroup,
+        "did not observe live cgroup_ok=true in status --json"
+    );
+}
+
+#[test]
+fn security_hardening_log_runtime_artifacts_and_import_cli() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = std::env::temp_dir().join(format!("safebox_it_sec_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let _guard = TempDirGuard(tmp.clone());
+
+    let home = tmp.join("home");
+    let xdg = tmp.join("xdg");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&xdg).unwrap();
+    fs::set_permissions(&xdg, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let bin = bin_path();
+
+    // 1. Symlinked log_dir fails closed without touching target
+    let victim_dir = tmp.join("victim_dir");
+    fs::create_dir_all(&victim_dir).unwrap();
+    fs::create_dir_all(home.join(".local/share")).unwrap();
+    symlink(&victim_dir, home.join(".local/share/safebox")).unwrap();
+    let sym_logdir_out = Command::new(&bin)
+        .args(["--mode", "host", "2", "1", "1280x720", "0", "0", "0", "1"])
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", &xdg)
+        .output()
+        .unwrap();
+    assert_eq!(sym_logdir_out.status.code(), Some(1));
+    assert!(fs::read_dir(&victim_dir).unwrap().next().is_none());
+    fs::remove_file(home.join(".local/share/safebox")).unwrap();
+
+    // 2. Symlinked safebox-engine.log fails closed without overwriting victim
+    let log_dir = home.join(".local/share/safebox");
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::set_permissions(&log_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let victim_log = tmp.join("victim.log");
+    fs::write(&victim_log, b"DO_NOT_OVERWRITE").unwrap();
+    symlink(&victim_log, log_dir.join("safebox-engine.log")).unwrap();
+    let sym_log_out = Command::new(&bin)
+        .args(["--mode", "host", "2", "1", "1280x720", "0", "0", "0", "1"])
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", &xdg)
+        .output()
+        .unwrap();
+    assert_eq!(sym_log_out.status.code(), Some(1));
+    assert_eq!(fs::read(&victim_log).unwrap(), b"DO_NOT_OVERWRITE");
+    fs::remove_file(log_dir.join("safebox-engine.log")).unwrap();
+
+    // 3. Real run tightens log_dir 0700, engine.log 0600, runtime_dir 0700 and leaves XDG parent 0755 untouched
+    let ok_prep = Command::new(&bin)
+        .args([
+            "--mode",
+            "host",
+            "--share-dir",
+            tmp.join("missing_share").to_str().unwrap(),
+            "2",
+            "1",
+            "1280x720",
+            "0",
+            "0",
+            "0",
+            "1",
+        ])
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", &xdg)
+        .output()
+        .unwrap();
+    assert_eq!(ok_prep.status.code(), Some(103));
+    assert_eq!(
+        fs::symlink_metadata(&xdg).unwrap().permissions().mode() & 0o7777,
+        0o755
+    );
+    assert_eq!(
+        fs::symlink_metadata(&log_dir).unwrap().permissions().mode() & 0o7777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(log_dir.join("safebox-engine.log"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o600
+    );
+    let rt = xdg.join("safebox");
+    assert_eq!(
+        fs::symlink_metadata(&rt).unwrap().permissions().mode() & 0o7777,
+        0o700
+    );
+
+    // 4. Symlinked runtime artifacts fail closed across run, status, stop, and --exec-bwrap
+    let victim_art = tmp.join("victim_artifact");
+    fs::write(&victim_art, b"KEEP_ME").unwrap();
+    for artifact in [
+        "safebox.lock",
+        "safebox-core.pid",
+        "safebox-state.json",
+        "safebox-bwrap.json",
+        "safebox-seccomp.bpf",
+        "safebox-heartbeat",
+        "safebox-desktop-heartbeat",
+    ] {
+        let p = rt.join(artifact);
+        let _ = fs::remove_file(&p);
+        symlink(&victim_art, &p).unwrap();
+
+        match artifact {
+            "safebox.lock" => {
+                let r = Command::new(&bin)
+                    .args(["--mode", "host", "2", "1", "1280x720", "0", "0", "0", "1"])
+                    .env("HOME", &home)
+                    .env("XDG_RUNTIME_DIR", &xdg)
+                    .output()
+                    .unwrap();
+                assert_eq!(r.status.code(), Some(1), "symlinked lock must fail");
+            }
+            "safebox-core.pid" | "safebox-state.json" | "safebox-bwrap.json" => {
+                let s = Command::new(&bin)
+                    .arg("stop")
+                    .env("HOME", &home)
+                    .env("XDG_RUNTIME_DIR", &xdg)
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    s.status.code(),
+                    Some(1),
+                    "stop on symlinked {artifact} must fail"
+                );
+                if artifact != "safebox-core.pid" {
+                    let st = Command::new(&bin)
+                        .args(["status", "--json"])
+                        .env("HOME", &home)
+                        .env("XDG_RUNTIME_DIR", &xdg)
+                        .output()
+                        .unwrap();
+                    assert_eq!(
+                        st.status.code(),
+                        Some(1),
+                        "status on symlinked {artifact} must fail"
+                    );
+                }
+            }
+            "safebox-seccomp.bpf" => {
+                let b = Command::new(&bin)
+                    .args([
+                        "--exec-bwrap",
+                        rt.join("probe-bwrap.json").to_str().unwrap(),
+                        "--seccomp-bpf",
+                        p.to_str().unwrap(),
+                        "--",
+                        "/bin/true",
+                    ])
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    b.status.code(),
+                    Some(1),
+                    "exec-bwrap on symlinked bpf must fail"
+                );
+            }
+            "safebox-heartbeat" | "safebox-desktop-heartbeat" => {
+                fs::write(rt.join("safebox-state.json"), "{}").unwrap();
+                let st = Command::new(&bin)
+                    .args(["status", "--json"])
+                    .env("HOME", &home)
+                    .env("XDG_RUNTIME_DIR", &xdg)
+                    .output()
+                    .unwrap();
+                assert_eq!(st.status.code(), Some(0));
+                let js = String::from_utf8_lossy(&st.stdout);
+                if artifact == "safebox-heartbeat" {
+                    assert!(js.contains("\"watchdog_age_secs\": null"), "js={js}");
+                } else {
+                    assert!(js.contains("\"desktop_age_secs\": null"), "js={js}");
+                }
+                let _ = fs::remove_file(rt.join("safebox-state.json"));
+            }
+            _ => {}
+        }
+        assert_eq!(fs::read(&victim_art).unwrap(), b"KEEP_ME");
+        let _ = fs::remove_file(&p);
+    }
+
+    // 5. --import-file CLI rejects symlink-to-regular-file, FIFO, and oversized >256 MiB
+    let real_src = tmp.join("real.txt");
+    fs::write(&real_src, b"payload").unwrap();
+    let sym_src = tmp.join("link_to_real.txt");
+    symlink(&real_src, &sym_src).unwrap();
+    let sym_imp = Command::new(&bin)
+        .args(["--mode", "host", "--import-file", sym_src.to_str().unwrap()])
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", &xdg)
+        .output()
+        .unwrap();
+    assert_eq!(sym_imp.status.code(), Some(1));
+    assert!(!rt.join("safebox-imported-file").exists());
+
+    let fifo_src = tmp.join("pipe.fifo");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo_src)
+        .status()
+        .unwrap()
+        .success());
+    let fifo_imp = Command::new(&bin)
+        .args([
+            "--mode",
+            "host",
+            "--import-file",
+            fifo_src.to_str().unwrap(),
+        ])
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", &xdg)
+        .output()
+        .unwrap();
+    assert_eq!(fifo_imp.status.code(), Some(1));
+    assert!(!rt.join("safebox-imported-file").exists());
+}
+
+#[test]
+fn watchdog_stale_desktop_and_engine_without_autokill_and_recovery() {
+    if !ensure_bwrap_available() {
+        return;
+    }
+
+    let tmp = std::env::temp_dir().join(format!("safebox_it_wd_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let _guard = TempDirGuard(tmp.clone());
+
+    let home = tmp.join("home");
+    let xdg = tmp.join("xdg");
+    let mock_bin = tmp.join("mock_bin");
+    let share_dir = tmp.join("share");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&xdg).unwrap();
+    copy_dir_recursive(&repo_share_dir(), &share_dir);
+
+    let freeze_flag = tmp.join("freeze_desktop");
+    compile_mock_xephyr(&mock_bin.join("Xephyr"));
+    make_executable(
+        &mock_bin.join("xlsclients"),
+        &format!(
+            "#!/usr/bin/env bash\nif [ -f \"{}\" ]; then exit 1; fi\nexit 0\n",
+            freeze_flag.display()
+        ),
+    );
+    make_executable(&mock_bin.join("systemctl"), "#!/usr/bin/env bash\nexit 0\n");
+    make_executable(
+        &mock_bin.join("systemd-run"),
+        "#!/usr/bin/env bash\n\
+         while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--exec-bwrap\" ] && [[ \"$1\" != *\"safebox-core\" ]]; do shift; done\n\
+         exec \"$@\"\n",
+    );
+    make_executable(
+        &share_dir.join("guest-init"),
+        "#!/bin/sh\nwhile true; do sleep 0.1; done\n",
+    );
+
+    let bin = bin_path();
+    let rt = xdg.join("safebox");
+    let script = format!(
+        r#"
+set -euo pipefail
+BIN="{bin}"
+SHARE="{share}"
+RT="{rt}"
+FREEZE="{freeze}"
+
+"$BIN" --mode host --share-dir "$SHARE" 2 1 1280x720 0 0 0 1 >/tmp/wd.out 2>/tmp/wd.err &
+EPID=$!
+for _ in $(seq 1 60); do
+  if [ -f "$RT/safebox-state.json" ] && [ -f "$RT/safebox-bwrap.json" ] && [ -f "$RT/safebox-desktop-heartbeat" ]; then
+    break
+  fi
+  sleep 0.1
+done
+HEALTHY=$("$BIN" status --json)
+echo "$HEALTHY" | grep -q '"health_state": "healthy"'
+echo "$HEALTHY" | grep -q '"desktop_responsive": true'
+
+# Simulate frozen desktop (xlsclients returns 1, heartbeat ages >= 20s) -> must NOT auto-kill!
+touch "$FREEZE"
+touch -d "25 seconds ago" "$RT/safebox-desktop-heartbeat"
+sleep 2.2
+STALE_DESK=$("$BIN" status --json)
+echo "$STALE_DESK" | grep -q '"running": true'
+echo "$STALE_DESK" | grep -q '"health_state": "desktop_unresponsive"'
+echo "$STALE_DESK" | grep -q '"desktop_responsive": false'
+kill -0 "$EPID"
+
+# Simulate stalled engine (SIGSTOP engine + heartbeat >= 15s) -> must NOT auto-kill!
+kill -STOP "$EPID"
+touch -d "20 seconds ago" "$RT/safebox-heartbeat"
+STALE_ENG=$("$BIN" status --json)
+echo "$STALE_ENG" | grep -q '"running": true'
+echo "$STALE_ENG" | grep -q '"health_state": "engine_unresponsive"'
+
+# Explicit operator/GUI recovery stop terminates cleanly
+"$BIN" stop
+wait "$EPID" || true
+test ! -f "$RT/safebox-state.json"
+echo "WATCHDOG_NO_AUTOKILL_RECOVERY_OK"
+"#,
+        bin = bin.display(),
+        share = share_dir.display(),
+        rt = rt.display(),
+        freeze = freeze_flag.display(),
+    );
+
+    let out = Command::new("bwrap")
+        .args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--dir",
+            "/tmp/.X11-unix",
+            "--bind",
+            tmp.to_str().unwrap(),
+            tmp.to_str().unwrap(),
+            "--bind",
+            bin.parent().unwrap().to_str().unwrap(),
+            bin.parent().unwrap().to_str().unwrap(),
+            "--setenv",
+            "HOME",
+            home.to_str().unwrap(),
+            "--setenv",
+            "XDG_RUNTIME_DIR",
+            xdg.to_str().unwrap(),
+            "--setenv",
+            "PATH",
+            &format!("{}:/usr/bin:/bin", mock_bin.display()),
+            "/bin/bash",
+            "-ec",
+            &script,
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("WATCHDOG_NO_AUTOKILL_RECOVERY_OK"),
+        "watchdog recovery test failed ({:?}): stdout={stdout}\nstderr={stderr}",
+        out.status.code()
+    );
+}

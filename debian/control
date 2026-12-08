@@ -1,3 +1,7 @@
+# SafeBox Rust MSRV is 1.82+ (Option::is_none_or / Result::is_ok_and).
+# Keep cargo/rustc unversioned in Build-Depends so builders using rustup
+# (e.g. Ubuntu 24.04 release CI, where apt rustc is 1.75) still pass dpkg-checkbuilddeps;
+# Debian 13 (Trixie)+ provides rustc >= 1.85 natively.
 Source: safebox
 Section: utils
 Priority: optional
@@ -15,15 +19,20 @@ Depends: ${misc:Depends},
          dbus-x11,
          python3,
          python3-gi,
+         python3-gi-cairo,
          gir1.2-gtk-4.0,
-         gir1.2-adw-1,
+         gir1.2-adw-1 (>= 1.4),
          librsvg2-common,
+         adwaita-icon-theme,
+         gsettings-desktop-schemas,
          debootstrap,
          pkexec | policykit-1,
          openbox,
          x11-utils,
          util-linux,
          systemd
+Recommends: pulseaudio-utils | pipewire-pulse,
+            xterm | x-terminal-emulator
 Description: Namespace tabanlı izole konteyner masaüstü ortamı
  SafeBox; Bubblewrap, Xephyr ve Openbox/IceWM/XFCE/Cinnamon oturumlarını
  birleştirerek Salt Okunur Ana Sistem veya İzole RootFS modunda çalışan

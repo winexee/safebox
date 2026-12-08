@@ -11,37 +11,53 @@
 
 SafeBox is a **Rust-powered**, **Bubblewrap**-based Linux **container (namespace)** desktop workspace designed to inspect untrusted files, browse in an ephemeral environment, and keep the host filesystem protected.
 
-**v2.1.1:** Hardened Emergency Kill Switch / watchdog / `--import-file` / seccomp checks, modularized Rust core & GUI diagnostics, explicit cgroup v2 error telemetry, and `SECURITY.md`.
+**v2.1.1:** Hardened log/runtime permissions (`0700`/`0600` + `O_NOFOLLOW`), `--import-file` TOCTOU and `0600 -> 0400` staging, atomic `safebox-setup` `.old` rollback and lockfile security, Emergency Kill Switch / watchdog / seccomp checks, explicit cgroup v2 error telemetry, and multi-distro CI verification.
 
-> ⚠️ **WARNING - Isolation Boundaries:** SafeBox is **NOT** a Virtual Machine (VM). It shares the host Linux kernel and does not provide hardware virtualization. GPU device nodes (`/dev/dri`, NVIDIA) and the host X11 display are not passed through. Host Read-Only mode mounts selected system paths read-only and uses disposable home, `/tmp`, `/var`, and `/run` directories inside Xephyr (`-nolisten tcp`).
+> ⚠️ **WARNING - Isolation Boundaries:** SafeBox is **NOT** a Virtual Machine (VM). It shares the host Linux kernel and does not provide hardware virtualization. GPU device nodes (`/dev/dri`, `/dev/nvidia*`) and the host `:0` X11 display are not passed through. Host Read-Only mode mounts selected system paths read-only and uses disposable `/home/safebox`, `/tmp`, `/var`, and `/run` directories inside Xephyr (`-nolisten tcp`).
 
 ---
 
 ## ✨ Key Features & Polyglot Architecture
 
-- **Rust Core Engine (`crates/safebox-core`):** Compiled native binary with zero external crate dependencies (`cargo build --offline --locked`), modularized across `config`, `mounts`, `seccomp`, `import_file`, `lifecycle`, and `telemetry` to manage CLI validation, `flock`, signal/cleanup RAII guards, `Xephyr`, classic BPF seccomp generation (`x86_64` / `aarch64`), `--exec-bwrap` FD bridging, and `status --json`.
-- **Rust RootFS Installer (`crates/safebox-setup`):** Root-only `debootstrap` / `chroot` Cinnamon RootFS builder with critical path/unmarked-directory safety checks, RAII `Drop` mount cleanup, and `.old` backup rollback on failure.
+- **Rust Core Engine (`crates/safebox-core`):** Compiled native binary with zero external crate dependencies (`cargo build --offline --locked`), modularized across `config`, `mounts`, `seccomp`, `import_file`, `lifecycle`, `telemetry`, `mock`, and `sys` to manage CLI validation, `flock`, `0700` log/runtime directories (leaving parent `$XDG_RUNTIME_DIR` untouched), `0600` `O_NOFOLLOW` runtime artifacts, signal/cleanup RAII guards, `Xephyr`, classic BPF seccomp generation (`x86_64` / `aarch64`), `--exec-bwrap` FD bridging, and `status --json`.
+- **Rust RootFS Installer (`crates/safebox-setup`):** Root-only `debootstrap` / `chroot` Cinnamon RootFS builder with per-component symlink checks, ownership/permission validation, exclusive `.safebox-setup.lock`, atomic `rootfs -> .old -> .tmp -> rootfs` upgrade keeping working RootFS intact on failure, validated `.old` rollback, reverse-order fail-closed submount unmount, and `SIGHUP`/`SIGINT`/`SIGTERM` cleanup.
 - **Sandbox modes and desktops:** Instant Host Read-Only mode starts without a RootFS download; Isolated RootFS remains available as an advanced mode. Desktop selection supports Auto (Openbox, IceWM, XFCE, Cinnamon) and explicit sessions.
 - **Namespace Isolation:** Separates User, PID, UTS, IPC, Cgroup (`--unshare-cgroup-try`), and optional Network namespaces via Bubblewrap (`bwrap`).
-- **Seccomp BPF Filtering:** Denies high-risk syscalls (`unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl`, `ptrace`, etc.) with `-EPERM`; filters namespace flags on `clone`, and returns `ENOSYS` for `clone3` so libc can fall back to the filtered `clone` syscall.
-- **Fail-Closed Resource Limits:** Enforces Cgroup v2 `MemoryMax`, `CPUQuota`, and dynamic CPU affinity (`taskset`) through `systemd-run --user --scope`.
-- **Emergency Kill Switch:** `safebox-core stop` acquires an exclusive lock, validates PID identity (`/proc/<pid>/stat` starttime/exe/scope), and terminates the sandbox cleanly (`SIGTERM` -> `SIGKILL`).
-- **Unresponsive Sandbox Watchdog:** Tracks engine and Xephyr desktop heartbeats separately with 2-strike GUI hysteresis and offers recovery without silent auto-kills.
-- **One-Click Security Profiles:** Quickly apply session-only **Strict**, **Balanced**, or **Dev** settings (with live profile badge and explicit Seccomp-off warning).
+- **Seccomp BPF Filtering:** Denies high-risk syscalls (`unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl`, `ptrace`, etc.) with `-EPERM`; filters namespace flags on `clone`, and returns `ENOSYS` for `clone3` so libc can fall back to the filtered `clone` syscall (`x86_64` and `aarch64`).
+- **Fail-Closed Resource Limits:** Enforces Cgroup v2 `MemoryMax`, `CPUQuota`, and dynamic CPU affinity (`taskset`) through `systemd-run --user --scope` (`exit 107`).
+- **Emergency Kill Switch:** `safebox-core stop` acquires an exclusive `safebox-stop.lock`, validates PID identity (`/proc/<pid>/stat` `starttime`, executable, `cmdline`, `safebox-app.scope`), and terminates the sandbox cleanly (`SIGTERM` -> `SIGKILL`).
+- **Unresponsive Sandbox Watchdog:** Tracks engine (`15s`) and Xephyr desktop (`20s`) heartbeats separately with 2-strike GUI hysteresis and offers recovery without silent auto-kills.
+- **One-Click Security Profiles:** Quickly apply session-only **Strict**, **Balanced**, or **Dev** settings (with live profile badge and explicit Seccomp-off warning; permissions are never persisted in `settings.json`).
 - **Live Resource Monitor:** Displays cgroup v2 CPU% and memory usage in the interface with explicit `cgroup_error` diagnostics if cgroup v2 telemetry is unavailable.
-- **File Import (`--import-file`):** Stages a single regular file (up to `256 MiB`) privately (`0600`) and mounts it read-only inside SafeBox (`/home/safebox/Imported/<filename>`).
+- **File Import (`--import-file`):** Validates a single regular host file (`<= 256 MiB`, `16 MiB` free headroom, `O_NOFOLLOW | O_NONBLOCK`, `(dev, ino)` + bounded size/byte-count TOCTOU checks; symlinks/FIFOs rejected), stages via a `0600` temp file finalized to `0400` (`fchmod`) inside `0700` `runtime_dir`, and mounts it `--ro-bind` at `/home/safebox/Imported/<filename>`.
 - **Python/GTK4 + Libadwaita Desktop & Bash Guest Init:** Modular bilingual UI (`safebox_gui.py`, `safebox_gui_state.py`, `safebox_diagnostics.py`) with Dark/Light/System themes and non-blocking telemetry polling, paired with a `shellcheck`-clean Bash guest entrypoint (`guest-init`).
+
+---
+
+## 📋 Supported Platforms & Architectures
+
+| Target | Status | Notes |
+|--------|--------|-------|
+| **Ubuntu 24.04 LTS+** | Full Support | Full runtime, cgroup v2, and GTK4/Libadwaita (`Adw >= 1.4`) GUI. Building from source requires Rust `1.82+` (use `rustup` where apt `rustc <= 1.75`). |
+| **Ubuntu 22.04 LTS** | Core / CLI | `safebox-core`, `safebox-setup`, `bwrap`, and Seccomp work cleanly; native apt `gir1.2-adw-1` (`1.1.7`) is below `SafeBoxGUI`'s `>= 1.4` API requirement (`NavigationSplitView`, `ToolbarView`, `SpinRow`, `SwitchRow`, `Breakpoint`). |
+| **Debian 13 (Trixie)+** | Full Support | Native `rustc 1.85.1` (`>= 1.82` MSRV) and `gir1.2-adw-1 1.7.6` (`>= 1.4`) support full source builds and GUI. Debian 12 (Bookworm) ships `rustc 1.63` and `Adw 1.2.2` and is not natively compatible. |
+| **Arch Linux (`x86_64`)** | Supported | Official `[core]` / `[extra]` packages (`debootstrap` is in official `[extra]`; requires `librsvg` and `python-cairo`). See [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD). |
+| **ARM64 (`aarch64`)** | Static Cross-Compile Only | `safebox-core` (including `aarch64` seccomp cBPF in `seccomp.rs`) and `safebox-setup` pass `aarch64-unknown-linux-gnu` CI `clippy` and release cross-builds; **live ARM64 runtime has not been tested on hardware**. |
 
 ---
 
 ## 🚀 Build & Installation
 
-### 1. Install Dependencies & Rust Toolchain
+### 1. Install Dependencies & Rust Toolchain (MSRV: Rust 1.82+)
+
+On Ubuntu 24.04+ / Debian 13 (Trixie)+:
 
 ```bash
 sudo apt update
-sudo apt install build-essential cargo rustc bubblewrap xserver-xephyr dbus-x11 python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 librsvg2-common debootstrap pkexec openbox x11-utils
+sudo apt install build-essential bubblewrap xserver-xephyr x11-utils dbus-x11 openbox debootstrap pkexec python3 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 librsvg2-common adwaita-icon-theme gsettings-desktop-schemas
 ```
+
+> **Rust 1.82+ Note:** Debian 13 (`trixie`)+ provides `rustc >= 1.85` via apt. On Ubuntu 22.04/24.04 (where apt `rustc` is `<= 1.75`), install the stable toolchain via [rustup](https://rustup.rs/) before building from source.
 
 ### 2. Build & Install from Source
 
@@ -67,6 +83,8 @@ Instant Host Read-Only mode is the default and does not download a RootFS. To us
 sudo safebox-setup
 ```
 
+*(For non-interactive setup, run `sudo safebox-setup --yes`. `--distro` accepts only `noble` and `jammy`.)*
+
 ---
 
 ## 💻 Usage & Automated Tests
@@ -77,17 +95,19 @@ Launch the GTK4 + Libadwaita desktop:
 safebox
 ```
 
-Network access, audio sockets, and the shared host folder are disabled by default. Enable only the access needed for a session.
+Network access, audio sockets, and the shared host folder are disabled by default (and writable sharing is always disabled in Instant Host Read-Only mode). Enable only the access needed for a session.
 
 Run Rust, ShellCheck, and Python verification suites locally:
 
 ```bash
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
-SAFEBOX_REQUIRE_SECCOMP_BWRAP=1 cargo test --workspace
+SAFEBOX_REQUIRE_SECCOMP_BWRAP=1 cargo test --workspace --offline --locked
 cargo build --release --offline --locked --workspace
 shellcheck --severity=style usr/bin/safebox usr/share/safebox/guest-init usr/share/safebox/safebox-guest-blocker packaging/arch/update-checksum.sh
-python3 tests/check_version_consistency.py
+shellcheck -s bash -e SC2034,SC2154,SC2164 packaging/arch/PKGBUILD
+python3 -m py_compile usr/share/safebox/safebox_gui.py usr/share/safebox/safebox_gui_state.py usr/share/safebox/safebox_diagnostics.py tests/test_safebox.py tests/test_sandbox_integration.py tests/check_version_consistency.py tests/gui_smoke.py
+python3 tests/check_version_consistency.py --tag v2.1.1
 env -u DISPLAY -u WAYLAND_DISPLAY python3 -m unittest discover -s tests -v
 NO_AT_BRIDGE=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- python3 tests/gui_smoke.py
 ```
@@ -102,6 +122,7 @@ For full security guarantees, threat model details, and vulnerability reporting,
 - **Seccomp Denylist:** Blocks dangerous kernel/namespace/debug syscalls by default while keeping desktop apps working; it does not replace VM isolation.
 - **X11 / Xephyr:** Host `:0` X11 socket is not bound into the container; only the isolated Xephyr (`-nolisten tcp`) socket is mounted.
 - **Audio Sockets:** When enabled (`Audio=1`), host PulseAudio or PipeWire sockets are bind-mounted, exposing host audio/microphone access surface.
+- **Logs & Runtime Artifacts:** Guest session changes vanish on exit. Host `log_dir` (`~/.local/share/safebox`, `0700`), `safebox-engine.log` (`0600`, `O_NOFOLLOW`), `runtime_dir` (`$XDG_RUNTIME_DIR/safebox`, `0700`, leaving `$XDG_RUNTIME_DIR` parent untouched), and runtime files (`0600`) enforce UID/symlink checks; `--import-file` stages via `0600` temp -> `0400` final read-only bind.
 - **Snap Confinement:** Uses `confinement: classic` intentionally so Bubblewrap, `systemd-run`, and `pkexec` can manage namespaces and `/var/lib/safebox/rootfs`.
 
 ---

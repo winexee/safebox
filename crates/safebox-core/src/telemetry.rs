@@ -1,6 +1,7 @@
 //! Runtime status, cgroup resource telemetry, /proc inspection, and JSON helpers.
 
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process;
 use std::time::SystemTime;
@@ -35,7 +36,7 @@ pub(crate) fn write_state_json(
     effective_cores: usize,
     disp: &str,
     xephyr_pid: Option<u32>,
-) {
+) -> Result<(), String> {
     let core_pid = process::id();
     let proc_root = Path::new("/proc");
     let core_starttime = read_proc_starttime(proc_root, core_pid);
@@ -74,7 +75,7 @@ pub(crate) fn write_state_json(
         cfg.net,
         cfg.seccomp
     );
-    let _ = fs::write(path, payload);
+    sys::write_secure_file(path, payload.as_bytes())
 }
 
 fn extract_json_raw_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
@@ -115,7 +116,11 @@ pub(crate) fn extract_json_string(json: &str, key: &str) -> Option<String> {
 }
 
 pub(crate) fn file_age_secs(path: &Path) -> Option<u32> {
-    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != sys::current_euid() {
+        return None;
+    }
+    let modified = meta.modified().ok()?;
     let age = SystemTime::now().duration_since(modified).ok()?.as_secs();
     Some(age.min(u32::MAX as u64) as u32)
 }
@@ -305,12 +310,12 @@ fn missing_host_mode_requirements() -> Vec<&'static str> {
         .collect()
 }
 
-fn build_status_json_payload(
+fn try_build_status_json_payload(
     paths: &RuntimePaths,
     rootfs: &Path,
     proc_root: &Path,
     cgroup_root: &Path,
-) -> String {
+) -> Result<String, String> {
     let rootfs_ok = validate_rootfs(rootfs);
     let host_mode_missing = missing_host_mode_requirements();
     let host_mode_ok = host_mode_missing.is_empty();
@@ -322,8 +327,16 @@ fn build_status_json_payload(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    let bwrap_raw = fs::read_to_string(&paths.bwrap_json).unwrap_or_default();
-    let state_raw = fs::read_to_string(&paths.state_json).unwrap_or_default();
+    let runtime_exists =
+        sys::validate_existing_dir_for_read_for_uid(&paths.runtime_dir, sys::current_euid())?;
+    let (bwrap_raw, state_raw) = if runtime_exists {
+        (
+            sys::read_secure_to_string_if_exists(&paths.bwrap_json)?.unwrap_or_default(),
+            sys::read_secure_to_string_if_exists(&paths.state_json)?.unwrap_or_default(),
+        )
+    } else {
+        (String::new(), String::new())
+    };
 
     let state_core_pid = extract_json_u32(&state_raw, "core_pid");
     let state_core_starttime = extract_json_u64(&state_raw, "core_starttime");
@@ -524,7 +537,7 @@ fn build_status_json_payload(
         )
     };
 
-    format!(
+    let payload = format!(
         "{{\n\
          \x20 \"version\": \"{}\",\n\
          \x20 \"desktop\": \"{}\",\n\
@@ -588,17 +601,34 @@ fn build_status_json_payload(
         opt_u64(memory_usage_bytes),
         opt_u64(cpu_usage_usec),
         opt_str(cgroup_error),
-    )
+    );
+    Ok(payload)
+}
+
+#[cfg(test)]
+fn build_status_json_payload(
+    paths: &RuntimePaths,
+    rootfs: &Path,
+    proc_root: &Path,
+    cgroup_root: &Path,
+) -> String {
+    try_build_status_json_payload(paths, rootfs, proc_root, cgroup_root).unwrap()
 }
 
 pub(crate) fn run_status(json: bool, rootfs: &Path) -> i32 {
     let paths = RuntimePaths::from_env();
-    let payload = build_status_json_payload(
+    let payload = match try_build_status_json_payload(
         &paths,
         rootfs,
         Path::new("/proc"),
         Path::new("/sys/fs/cgroup"),
-    );
+    ) {
+        Ok(payload) => payload,
+        Err(error) => {
+            eprintln!("[ERROR] SafeBox çalışma zamanı durumu güvenli biçimde okunamadı: {error}");
+            return 1;
+        }
+    };
     let desktop_name =
         extract_json_string(&payload, "desktop").unwrap_or_else(|| "Cinnamon 2D".to_string());
     if json {
@@ -840,6 +870,87 @@ mod tests {
             extract_json_string(&bwrap_dead, "health_state"),
             Some("degraded".into())
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn state_json_enforces_0600_and_status_handles_fresh_host_and_rejects_symlinks() {
+        use crate::config::{DesktopEnvironment, SandboxMode};
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = std::env::temp_dir().join(format!("safebox_core_sec_tele_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let paths = RuntimePaths::for_test_base(&tmp);
+        let proc_root = tmp.join("proc");
+        let cgroup_root = tmp.join("cgroup");
+
+        // Fresh host without runtime_dir stays read-only and reports idle cleanly
+        assert!(!paths.runtime_dir.exists());
+        let fresh =
+            try_build_status_json_payload(&paths, &tmp.join("rootfs"), &proc_root, &cgroup_root)
+                .unwrap();
+        assert_eq!(extract_json_bool(&fresh, "running"), Some(false));
+        assert!(!paths.runtime_dir.exists());
+
+        // write_state_json enforces 0600 and rejects symlinks
+        fs::create_dir_all(&paths.runtime_dir).unwrap();
+        let cfg = SandboxConfig {
+            mode: SandboxMode::Host,
+            desktop: DesktopEnvironment::Auto,
+            ram_gb: 2,
+            cpu_cores: 2,
+            resolution: "1280x720".into(),
+            share_folder: false,
+            audio: false,
+            net: false,
+            seccomp: true,
+            rootfs: tmp.join("rootfs"),
+            share_dir: tmp.join("share"),
+            import_file: None,
+        };
+        write_state_json(&paths.state_json, &cfg, 2, ":10", None).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&paths.state_json)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
+
+        let victim = tmp.join("victim_state.json");
+        fs::write(&victim, b"preserve").unwrap();
+        fs::remove_file(&paths.state_json).unwrap();
+        symlink(&victim, &paths.state_json).unwrap();
+        assert!(write_state_json(&paths.state_json, &cfg, 2, ":10", None).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"preserve");
+
+        // status rejects symlinked state_json and symlinked heartbeat age
+        assert!(try_build_status_json_payload(
+            &paths,
+            &tmp.join("rootfs"),
+            &proc_root,
+            &cgroup_root
+        )
+        .is_err());
+        fs::remove_file(&paths.state_json).unwrap();
+        symlink(&victim, &paths.engine_heartbeat).unwrap();
+        assert_eq!(file_age_secs(&paths.engine_heartbeat), None);
+
+        // status rejects symlinked runtime_dir
+        fs::remove_dir_all(&paths.runtime_dir).unwrap();
+        let real_rt = tmp.join("real_rt");
+        fs::create_dir_all(&real_rt).unwrap();
+        symlink(&real_rt, &paths.runtime_dir).unwrap();
+        assert!(try_build_status_json_payload(
+            &paths,
+            &tmp.join("rootfs"),
+            &proc_root,
+            &cgroup_root
+        )
+        .is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

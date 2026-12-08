@@ -12,9 +12,13 @@ SafeBox is a Linux **namespace and seccomp-BPF container desktop** powered by Bu
 
 | Version / Target | Status | Notes |
 |------------------|--------|-------|
-| **SafeBox `2.1.x`** | Supported | Current release branch |
-| **SafeBox `< 2.1.0`** | Unsupported | Upgrade to `2.1.x` for hardened kill switch, watchdog, and seccomp fixes |
-| **Host OS** | Supported on Ubuntu 24.04 LTS / 22.04 LTS, Debian, Arch Linux | Requires Linux user namespaces, Bubblewrap (`bwrap`), `Xephyr`, `systemd --user` with Cgroup v2 (`cpu` & `memory` controllers), and GTK4/Libadwaita for GUI |
+| **SafeBox `2.1.x`** | Supported | Current release branch (`2.1.1`) |
+| **SafeBox `< 2.1.0`** | Unsupported | Upgrade to `2.1.x` for hardened kill switch, watchdog, file/dir permission hardening, RootFS atomic rollback, and seccomp fixes |
+| **Ubuntu 24.04 LTS+** | Supported (Full Runtime & GUI) | Requires Linux user namespaces, Bubblewrap (`bwrap`), `Xephyr`, `systemd --user` with Cgroup v2 (`cpu` & `memory` controllers), and GTK4/Libadwaita (`>= 1.4`); source builds require Rust `1.82+` (`rustup` if apt `rustc <= 1.75`) |
+| **Ubuntu 22.04 LTS** | Supported (Core / CLI only) | `safebox-core`, `safebox-setup`, `bwrap`, and Seccomp work; native apt `gir1.2-adw-1` (`1.1.7`) lacks `>= 1.4` APIs used by `SafeBoxGUI` |
+| **Debian 13 (Trixie)+** | Supported (Full Runtime & GUI) | Native `rustc 1.85.1` (`>= 1.82` MSRV) and `gir1.2-adw-1 1.7.6` (`>= 1.4`); Debian 12 (Bookworm) lacks both natively |
+| **Arch Linux (`x86_64`)** | Supported | Official `[core]`/`[extra]` packages (`debootstrap` in `[extra]`, `librsvg`, `python-cairo`, `gtk4`, `libadwaita`, `bubblewrap`, `xorg-server-xephyr`, `openbox`, `systemd`) |
+| **ARM64 (`aarch64`)** | Static Cross-Compile Only | `safebox-core` (with `aarch64` seccomp cBPF) and `safebox-setup` pass CI static cross-compilation; **live ARM64 runtime is unverified** |
 
 ---
 
@@ -41,24 +45,34 @@ SafeBox follows **fail-closed, least-privilege defaults** in both CLI and GUI:
 | Control | Default | Behavior |
 |---------|---------|----------|
 | **Seccomp BPF (`seccomp`)** | **Enabled (`true`)** | Denies high-risk syscalls (`unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl`, `ptrace`, etc.) with `-EPERM`; rejects namespace-creation flags on `clone` and returns `-ENOSYS` on `clone3` (`x86_64` and `aarch64`). |
-| **Network (`net`)** | **Disabled (`false`)** | Unshares the network namespace (`--unshare-net`) and omits host `/etc/resolv.conf` unless explicitly enabled. |
+| **Network (`net`)** | **Disabled (`false`)** | Unshares the network namespace (`--unshare-net`) and omits/masks `/etc/resolv.conf` (`/dev/null` bind in RootFS mode) unless explicitly enabled. |
 | **Audio (`audio`)** | **Disabled (`false`)** | PulseAudio and PipeWire sockets are not mounted into the guest unless enabled. |
-| **Writable Share (`shared_folder`)** | **Disabled (`false`)** | Even when requested in GUI, disabled automatically in Instant Host Read-Only mode. |
-| **GPU / Host X11 (`DRI`, `:0`)** | **Disabled (not configurable)** | Host GPU nodes (`/dev/dri`, NVIDIA) and host `:0` X11 sockets are never bound into the container. |
+| **Writable Share (`shared_folder`)** | **Disabled (`false`)** | Even when requested via CLI or GUI, disabled automatically (`SAFEBOX_SHARE=0`) in Instant Host Read-Only mode. |
+| **GPU / Host X11 (`DRI`, `:0`)** | **Disabled (not configurable)** | Host GPU nodes (`/dev/dri`, `/dev/nvidia*`) and host `:0` X11 sockets are never bound into the container. |
 | **Permission Persistence** | **Never saved** | Security-expanding permissions are session-only (`default_user_settings()` and `load_user_settings()` discard permission fields). |
-| **File Import (`--import-file`)** | **Private & Read-Only** | Validates regular host files (`<= 256 MiB`, requires `16 MiB` free headroom), copies to a `0600` per-user temporary file, and mounts it `--ro-bind` at `/home/safebox/Imported/<filename>`. |
+| **File Import (`--import-file`)** | **Private & Read-Only** | Rejects symlinks, FIFOs, and non-regular files via `symlink_metadata` + `O_NOFOLLOW \| O_NONBLOCK`; enforces `<= 256 MiB` limit, `16 MiB` free disk headroom, `(dev, ino)` & bounded byte-count/post-copy size TOCTOU checks; stages via `0600` temp file (`.safebox-imported-file.tmp`) -> `0400` (`fchmod`) finalized copy (`safebox-imported-file`) inside `0700` `runtime_dir` and binds `--ro-bind` at `/home/safebox/Imported/<filename>`. |
+| **Host Log & Runtime Files** | **Strict `0700` / `0600` + `O_NOFOLLOW`** | `log_dir` (`~/.local/share/safebox`) and `runtime_dir` (`$XDG_RUNTIME_DIR/safebox`) enforce `!symlink`, `uid == euid`, and `0700` while leaving parent `$XDG_RUNTIME_DIR` permissions untouched. `safebox-engine.log` and all runtime artifacts (`safebox.lock`, `safebox-stop.lock`, `safebox-state.json`, `safebox-bwrap.json`, `safebox-seccomp.bpf`, `safebox-core.pid`, `safebox-heartbeat`, `safebox-desktop-heartbeat`, `xephyr-closed`) enforce `O_NOFOLLOW \| O_NONBLOCK`, regular-file/`uid`/`(dev, ino)` checks, and `0600` mode, failing closed on tampering. |
 
 ---
 
 ## Host Read-Only vs. Isolated RootFS Isolation Differences
 
 - **Instant Host Read-Only Mode (`--mode host`, default):**
-  - Binds curated host system paths (`/usr`, `/bin`, `/lib*`, `/sbin`) and selected non-sensitive `/etc` entries **read-only**, omitting or masking sensitive credential paths (`/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`, `/etc/ssl/private`).
+  - Binds curated host system paths (`/usr`, `/bin`, `/lib*`, `/sbin`) and selected non-sensitive `/etc` entries **read-only**, omitting or masking sensitive credential paths (`/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`, `/etc/ssl/private`) and validating symlinks against escapes.
   - Excludes `/home`, `/root`, `/mnt`, `/media`, and host removable/block devices.
   - Because host binaries and global configuration under `/usr` and allowlisted `/etc` entries are readable inside the sandbox, **any sensitive data placed in world-readable host system directories or `/usr` could be readable by guest processes** (though not writable).
 - **Isolated RootFS Mode (`--mode rootfs`):**
   - Boots an isolated Debian/Ubuntu filesystem tree installed under `/var/lib/safebox/rootfs` (mounted `--ro-bind`).
-  - Does not expose host `/usr` packages or host `/etc` configuration files (except resolver `/etc/resolv.conf` and, when present, `/run/systemd/resolve` when `NET=1`), and optionally supports a writable `~/SafeBox-Paylasim` bind when explicitly enabled.
+  - Does not expose host `/usr` packages or host `/etc` configuration files (except resolver `/etc/resolv.conf` and, when present, `/run/systemd/resolve` when `NET=1`; masks `etc/resolv.conf` with `/dev/null` when `NET=0`), and optionally supports a writable `~/SafeBox-Paylasim` bind when explicitly enabled.
+
+---
+
+## RootFS Provisioning Security (`safebox-setup`)
+
+- **Path & Symlink Validation:** Inspects every component of target and parent paths (`inspect_path_components_no_symlinks` + `canonicalize` match) and blocks forbidden system directories (including `/`, `/home`, `/root`, `/usr`, `/etc`, `/var/lib`, `/var/run`, `/efi`, `/libx32`, `/lost+found`, etc., or symlinks targeting them).
+- **Ownership, Permissions & Concurrency Lock:** Enforces `uid == euid` and non-group/world-writable permissions (`mode & 0o022 == 0`; markers disallow SUID/SGID `0o6022`), protects `.safebox-setup.lock` (`0600`, `O_NOFOLLOW | O_NONBLOCK`, `(dev, ino)` check, non-blocking `flock`), and refuses non-empty unmarked target directories upfront.
+- **Atomic Upgrade & Validated Rollback:** Keeps existing working `rootfs` intact through `apt-get`, `debootstrap`, and `chroot` stages inside private `.tmp`, rotating `rootfs -> .old -> .tmp -> rootfs` only after `.tmp` is unmounted, verified, and marked `.safebox-rootfs-complete`. `SetupGuard` validates `.old` backups (`!symlink`, owned dir, zero submounts, complete marker, no in-progress marker) before restoring and leaves corrupted `.old` data untouched rather than deleting user data.
+- **Fail-Closed Submount Unmount & Signals:** Parses `/proc/self/mountinfo` (failing closed if unreadable), unmounts submounts under `.tmp` in deepest/parent-child reverse dependency order, re-verifies `mountinfo` afterward (refusing `remove_dir_all` if any mount remains), and handles `SIGHUP`/`SIGINT`/`SIGTERM` (`exit 129/130/143`) deterministically before releasing `SetupLock`.
 
 ---
 
@@ -69,9 +83,10 @@ SafeBox follows **fail-closed, least-privilege defaults** in both CLI and GUI:
 3. **Enabling Network, Audio, or Writable Share:**
    - `NET=1` exposes host/LAN network interfaces and **Linux abstract Unix domain sockets** (`@\0...` sockets such as abstract Xorg/Xwayland or IPC sockets authenticated by `SO_PEERCRED` are network-namespace-scoped, not mount-namespace-scoped).
    - `AUDIO=1` exposes host PulseAudio/PipeWire sockets, permitting audio playback and potential host microphone capture.
-   - `SHARE=1` allows persistent host disk writes inside `~/SafeBox-Paylasim`.
+   - `SHARE=1` (RootFS mode only) allows persistent host disk writes inside `~/SafeBox-Paylasim`.
    - `SECCOMP=0` disables syscall filtering and substantially widens kernel attack surface; SafeBox displays an explicit warning badge when turned off.
-4. **Host Telemetry & Logs:** Guest session changes vanish when ephemeral tmpfs mounts exit, while host-side launcher logs (`~/.local/share/safebox/safebox-engine.log`) remain on the host user account for diagnostics.
+4. **Host Telemetry & Logs:** Guest session changes vanish when ephemeral tmpfs mounts exit, while host-side launcher logs (`~/.local/share/safebox/safebox-engine.log`, `0600`) remain on the host user account for diagnostics.
 5. **AppArmor User Namespace Restrictions (Ubuntu 24.04+):** If `kernel.apparmor_restrict_unprivileged_userns=1` blocks unprivileged Bubblewrap user namespaces, `bwrap` cannot initialize container namespaces unless permitted by the host distribution/profile.
-6. **Cgroup v2 Telemetry Requirement:** `safebox-core` enforces resource limits fail-closed via `systemd-run --user --scope` (`exit 107` if unavailable). Live memory/CPU telemetry requires readable cgroup v2 `memory.current` and `cpu.stat` (`0::` hierarchy); when missing, SafeBox surfaces an explicit `cgroup_error` instead of fabricating `0%` or `0 MiB`.
+6. **Cgroup v2 Telemetry & Enforcement Requirement:** `safebox-core` enforces resource limits fail-closed via `systemd-run --user --scope` (`exit 107` if unavailable). Live memory/CPU telemetry requires readable cgroup v2 `memory.current` and `cpu.stat` (`0::` hierarchy); when missing, SafeBox surfaces an explicit `cgroup_error` instead of fabricating `0%` or `0 MiB`.
 7. **Classic Snap Confinement:** Snap packages use `confinement: classic` by necessity because nested `bwrap` user namespaces, `systemd-run`, and `pkexec safebox-setup` cannot run cleanly under strict Snap confinement.
+8. **Watchdog & Emergency Stop:** `safebox-core` never silently auto-kills an unresponsive session; the GUI applies 2-strike hysteresis (`15s` engine / `20s` desktop) and lets the user invoke `safebox-core stop`, which verifies `/proc/<pid>` identity (`starttime`, executable, `cmdline`, `safebox-app.scope`) before `SIGTERM` -> `SIGKILL` escalation.

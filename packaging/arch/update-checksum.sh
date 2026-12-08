@@ -41,6 +41,11 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+if [ ! -f "$PKGBUILD_PATH" ]; then
+    echo "PKGBUILD not found: $PKGBUILD_PATH" >&2
+    exit 1
+fi
+
 pkgver="$(sed -n 's/^pkgver=//p' "$PKGBUILD_PATH" | head -n 1 | tr -d "'\"" )"
 url="$(sed -n 's/^url=//p' "$PKGBUILD_PATH" | head -n 1 | tr -d "'\"" )"
 if [ -z "$pkgver" ] || [ -z "$url" ]; then
@@ -57,6 +62,10 @@ cleanup() {
 trap cleanup EXIT
 
 if [ -n "$TARBALL_PATH" ]; then
+    if [ ! -f "$TARBALL_PATH" ]; then
+        echo "Tarball not found: $TARBALL_PATH" >&2
+        exit 1
+    fi
     target_tarball="$TARBALL_PATH"
 else
     tarball_url="${url%/}/archive/refs/tags/v${pkgver}.tar.gz"

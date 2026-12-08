@@ -1,4 +1,8 @@
 # Maintainer: winexee
+# Note: Only x86_64 is runtime-tested on Arch Linux. safebox-core also builds
+# for aarch64 (with seccomp support in crates/safebox-core/src/seccomp.rs),
+# verified only via static CI cross-compilation rather than live ARM64 runs.
+# debootstrap is available in the official Arch [extra] repository (not AUR).
 pkgname=safebox
 pkgver=2.1.1
 pkgrel=1
@@ -12,9 +16,11 @@ depends=(
   'debootstrap'
   'gtk4'
   'libadwaita'
+  'librsvg'
   'openbox'
   'polkit'
   'python'
+  'python-cairo'
   'python-gobject'
   'systemd'
   'util-linux'
@@ -27,7 +33,7 @@ sha256sums=('017c7c22b87d8d54cb44f4be99f5f1341e614ed1f4ff29bfc8d20db7928f4fda')
 
 build() {
   cd "$srcdir/$pkgname-$pkgver"
-  cargo build --release --locked --workspace
+  cargo build --release --offline --locked --workspace
 }
 
 package() {
@@ -39,6 +45,9 @@ package() {
 
   install -d "$pkgdir/usr/share/safebox"
   cp -a usr/share/safebox/. "$pkgdir/usr/share/safebox/"
+  find "$pkgdir/usr/share/safebox" -type d -name '__pycache__' -exec rm -rf {} +
+  chmod -R u+rwX,go+rX,go-w "$pkgdir/usr/share/safebox"
+
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 usr/share/applications/safebox.desktop \
     "$pkgdir/usr/share/applications/safebox.desktop"

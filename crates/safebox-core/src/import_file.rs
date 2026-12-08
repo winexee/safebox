@@ -2,7 +2,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Read;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::config::{RuntimePaths, IMPORT_FREE_SPACE_HEADROOM_BYTES, MAX_IMPORT_FILE_BYTES};
@@ -25,13 +25,17 @@ pub(crate) fn validate_import_filename(path: &Path) -> Result<String, String> {
 
 pub(crate) fn clear_import_files(paths: &RuntimePaths) -> std::io::Result<()> {
     for path in [&paths.imported_file, &paths.imported_file_tmp] {
-        match fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
+        sys::remove_file_if_exists(path)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImportHookPoint {
+    BeforeOpen,
+    BeforeCopy,
+    AfterCopy,
 }
 
 pub(crate) fn stage_import_file(source: &Path, paths: &RuntimePaths) -> Result<PathBuf, String> {
@@ -51,26 +55,47 @@ fn stage_import_file_with_limits(
     headroom_bytes: u64,
     available_space_override: Option<u64>,
 ) -> Result<PathBuf, String> {
+    stage_import_file_inner(
+        source,
+        paths,
+        max_bytes,
+        headroom_bytes,
+        available_space_override,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn stage_import_file_inner(
+    source: &Path,
+    paths: &RuntimePaths,
+    max_bytes: u64,
+    headroom_bytes: u64,
+    available_space_override: Option<u64>,
+    #[cfg(test)] mut hook: Option<&mut dyn FnMut(ImportHookPoint)>,
+) -> Result<PathBuf, String> {
     let _ = validate_import_filename(source)?;
-    let meta = fs::symlink_metadata(source).map_err(|error| {
+    let pre_meta = fs::symlink_metadata(source).map_err(|error| {
         format!(
             "Could not inspect import file {}: {error}",
             source.display()
         )
     })?;
-    if meta.file_type().is_symlink() {
+    if pre_meta.file_type().is_symlink() {
         return Err(format!(
             "Import source cannot be a symlink: {}",
             source.display()
         ));
     }
-    if !meta.is_file() {
+    if !pre_meta.is_file() {
         return Err(format!(
             "Import source is not a regular file: {}",
             source.display()
         ));
     }
-    let declared_size = meta.len();
+    let pre_dev = pre_meta.dev();
+    let pre_ino = pre_meta.ino();
+    let declared_size = pre_meta.len();
     if declared_size > max_bytes {
         return Err(format!(
             "Import file exceeds maximum allowed size ({declared_size} bytes > {max_bytes} bytes): {}",
@@ -78,9 +103,8 @@ fn stage_import_file_with_limits(
         ));
     }
 
-    fs::create_dir_all(&paths.runtime_dir)
-        .map_err(|error| format!("Could not prepare import runtime dir: {error}"))?;
-    let _ = fs::set_permissions(&paths.runtime_dir, fs::Permissions::from_mode(0o700));
+    sys::ensure_secure_dir(&paths.runtime_dir)
+        .map_err(|error| format!("Could not prepare secure import runtime dir: {error}"))?;
 
     let free_bytes = match available_space_override {
         Some(bytes) => bytes,
@@ -94,54 +118,143 @@ fn stage_import_file_with_limits(
         ));
     }
 
-    let input = OpenOptions::new()
-        .read(true)
-        .custom_flags(sys::O_NONBLOCK | sys::O_NOFOLLOW)
-        .open(source)
-        .map_err(|error| format!("Could not open import file {}: {error}", source.display()))?;
-    if !input
-        .metadata()
-        .map_err(|error| {
+    let result = (|| {
+        #[cfg(test)]
+        if let Some(cb) = hook.as_deref_mut() {
+            cb(ImportHookPoint::BeforeOpen);
+        }
+
+        let input = OpenOptions::new()
+            .read(true)
+            .custom_flags(sys::O_NONBLOCK | sys::O_NOFOLLOW)
+            .open(source)
+            .map_err(|error| format!("Could not open import file {}: {error}", source.display()))?;
+        let open_meta = input.metadata().map_err(|error| {
             format!(
                 "Could not inspect import file {}: {error}",
                 source.display()
             )
-        })?
-        .is_file()
-    {
-        return Err(format!(
-            "Import source is not a regular file: {}",
-            source.display()
-        ));
-    }
+        })?;
+        if !open_meta.is_file() {
+            return Err(format!(
+                "Import source is not a regular file: {}",
+                source.display()
+            ));
+        }
+        if open_meta.dev() != pre_dev || open_meta.ino() != pre_ino {
+            return Err(format!(
+                "Import source identity changed before open (TOCTOU): {}",
+                source.display()
+            ));
+        }
+        let open_size = open_meta.len();
+        if open_size > max_bytes {
+            return Err(format!(
+                "Import file exceeds maximum allowed size ({open_size} bytes > {max_bytes} bytes): {}",
+                source.display()
+            ));
+        }
+        if open_size != declared_size {
+            return Err(format!(
+                "Import source size drifted before open (TOCTOU: expected {declared_size} bytes, observed {open_size} bytes): {}",
+                source.display()
+            ));
+        }
 
-    clear_import_files(paths)
-        .map_err(|error| format!("Could not prepare import staging: {error}"))?;
-    let temporary = &paths.imported_file_tmp;
-    let staged = &paths.imported_file;
-    let result = (|| {
+        clear_import_files(paths)
+            .map_err(|error| format!("Could not prepare import staging: {error}"))?;
+        let temporary = &paths.imported_file_tmp;
+        let staged = &paths.imported_file;
         let mut output = OpenOptions::new()
             .write(true)
             .create_new(true)
+            .custom_flags(sys::O_NOFOLLOW | sys::O_NONBLOCK)
             .mode(0o600)
             .open(temporary)
             .map_err(|error| format!("Could not create import staging file: {error}"))?;
-        let mut bounded = input.take(max_bytes.saturating_add(1));
+        let out_meta = output
+            .metadata()
+            .map_err(|error| format!("Could not inspect import staging file: {error}"))?;
+        if !out_meta.is_file() || out_meta.uid() != sys::current_euid() {
+            return Err("Import staging file failed ownership/type verification".into());
+        }
+        if (out_meta.permissions().mode() & 0o7777) != 0o600 {
+            output
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|error| format!("Could not secure temporary import copy: {error}"))?;
+            let checked = output
+                .metadata()
+                .map_err(|error| format!("Could not verify temporary import copy: {error}"))?;
+            if (checked.permissions().mode() & 0o7777) != 0o600 {
+                return Err("Temporary import staging permissions are not 0600".into());
+            }
+        }
+
+        #[cfg(test)]
+        if let Some(cb) = hook.as_deref_mut() {
+            cb(ImportHookPoint::BeforeCopy);
+        }
+
+        let mut bounded = (&input).take(max_bytes.saturating_add(1));
         let copied = std::io::copy(&mut bounded, &mut output)
             .map_err(|error| format!("Could not copy import file: {error}"))?;
+
+        #[cfg(test)]
+        if let Some(cb) = hook.as_deref_mut() {
+            cb(ImportHookPoint::AfterCopy);
+        }
+
         if copied > max_bytes {
             return Err(format!(
                 "Import file grew beyond maximum allowed size ({max_bytes} bytes) while copying: {}",
                 source.display()
             ));
         }
+        let post_meta = input.metadata().map_err(|error| {
+            format!(
+                "Could not verify import file after copying {}: {error}",
+                source.display()
+            )
+        })?;
+        if !post_meta.is_file() || post_meta.dev() != pre_dev || post_meta.ino() != pre_ino {
+            return Err(format!(
+                "Import source identity changed during copy (TOCTOU): {}",
+                source.display()
+            ));
+        }
+        let post_size = post_meta.len();
+        if post_size != declared_size || copied != declared_size {
+            return Err(format!(
+                "Import source size drifted during copy (TOCTOU: expected {declared_size} bytes, copied {copied} bytes, current {post_size} bytes): {}",
+                source.display()
+            ));
+        }
+
         output
             .sync_all()
             .map_err(|error| format!("Could not sync import file: {error}"))?;
-        fs::set_permissions(temporary, fs::Permissions::from_mode(0o400))
+        output
+            .set_permissions(fs::Permissions::from_mode(0o400))
             .map_err(|error| format!("Could not protect import copy: {error}"))?;
+        let protected_meta = output
+            .metadata()
+            .map_err(|error| format!("Could not verify protected import copy: {error}"))?;
+        if (protected_meta.permissions().mode() & 0o7777) != 0o400 {
+            return Err("Failed to enforce 0400 permissions on import staging copy".into());
+        }
+        drop(output);
         fs::rename(temporary, staged)
             .map_err(|error| format!("Could not finalize import copy: {error}"))?;
+
+        let staged_meta = fs::symlink_metadata(staged)
+            .map_err(|error| format!("Could not verify finalized import copy: {error}"))?;
+        if staged_meta.file_type().is_symlink()
+            || !staged_meta.is_file()
+            || staged_meta.uid() != sys::current_euid()
+            || (staged_meta.permissions().mode() & 0o7777) != 0o400
+        {
+            return Err("Finalized import staging failed security verification".into());
+        }
         Ok(staged.clone())
     })();
     if result.is_err() {
@@ -311,6 +424,223 @@ mod tests {
             assert!(!paths.imported_file.exists());
             assert!(!paths.imported_file_tmp.exists());
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn import_file_rejects_toctou_identity_size_drift_and_cleans_up_on_copy_failure() {
+        use std::os::unix::fs::symlink;
+
+        let tmp =
+            std::env::temp_dir().join(format!("safebox_core_sec_import_toctou_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let xdg = tmp.join("xdg");
+        fs::create_dir_all(&xdg).unwrap();
+        fs::set_permissions(&xdg, fs::Permissions::from_mode(0o755)).unwrap();
+        let paths = RuntimePaths::from_home_and_xdg(tmp.join("home"), Some(xdg.clone()));
+
+        // 1. Identity swap (same byte length, different inode) between lstat and open is rejected
+        let source = tmp.join("doc.txt");
+        let replacement = tmp.join("replacement.txt");
+        fs::write(&source, b"payload-1234").unwrap();
+        fs::write(&replacement, b"swapped-1234").unwrap();
+        let mut hook_swap = |point: ImportHookPoint| {
+            if point == ImportHookPoint::BeforeOpen {
+                fs::remove_file(&source).unwrap();
+                fs::rename(&replacement, &source).unwrap();
+            }
+        };
+        let swap_err =
+            stage_import_file_inner(&source, &paths, 1024, 0, Some(4096), Some(&mut hook_swap))
+                .unwrap_err();
+        assert!(
+            swap_err.contains("identity changed before open"),
+            "err={swap_err}"
+        );
+        assert!(!paths.imported_file.exists());
+        assert!(!paths.imported_file_tmp.exists());
+        // Parent $XDG_RUNTIME_DIR permissions remained untouched while runtime_dir became 0700
+        assert_eq!(
+            fs::symlink_metadata(&xdg).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+        assert_eq!(
+            fs::symlink_metadata(&paths.runtime_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+
+        // 2. Size drift before open (same inode, appended in place) is rejected
+        fs::write(&source, b"12345").unwrap();
+        let mut hook_pre_grow = |point: ImportHookPoint| {
+            if point == ImportHookPoint::BeforeOpen {
+                let mut f = OpenOptions::new().append(true).open(&source).unwrap();
+                std::io::Write::write_all(&mut f, b"67890").unwrap();
+            }
+        };
+        let pre_grow_err = stage_import_file_inner(
+            &source,
+            &paths,
+            1024,
+            0,
+            Some(4096),
+            Some(&mut hook_pre_grow),
+        )
+        .unwrap_err();
+        assert!(
+            pre_grow_err.contains("size drifted before open"),
+            "err={pre_grow_err}"
+        );
+        assert!(!paths.imported_file.exists());
+        assert!(!paths.imported_file_tmp.exists());
+
+        // 3. Growth during copy (same inode, appended after open) is rejected & temp cleaned up
+        fs::write(&source, b"abcde").unwrap();
+        let mut hook_during_grow = |point: ImportHookPoint| {
+            if point == ImportHookPoint::BeforeCopy {
+                let mut f = OpenOptions::new().append(true).open(&source).unwrap();
+                std::io::Write::write_all(&mut f, b"FGHIJ").unwrap();
+            }
+        };
+        let copy_grow_err = stage_import_file_inner(
+            &source,
+            &paths,
+            1024,
+            0,
+            Some(4096),
+            Some(&mut hook_during_grow),
+        )
+        .unwrap_err();
+        assert!(
+            copy_grow_err.contains("size drifted during copy"),
+            "err={copy_grow_err}"
+        );
+        assert!(!paths.imported_file.exists());
+        assert!(!paths.imported_file_tmp.exists());
+
+        // 4. Truncation during copy (same inode, truncated after open) is rejected & temp cleaned up
+        fs::write(&source, b"abcdefghij").unwrap();
+        let mut hook_shrink = |point: ImportHookPoint| {
+            if point == ImportHookPoint::BeforeCopy {
+                let f = OpenOptions::new().write(true).open(&source).unwrap();
+                f.set_len(3).unwrap();
+            }
+        };
+        let shrink_err =
+            stage_import_file_inner(&source, &paths, 1024, 0, Some(4096), Some(&mut hook_shrink))
+                .unwrap_err();
+        assert!(
+            shrink_err.contains("size drifted during copy"),
+            "err={shrink_err}"
+        );
+        assert!(!paths.imported_file.exists());
+        assert!(!paths.imported_file_tmp.exists());
+
+        // 5. Swapped to symlink or FIFO between lstat and open fails without following or blocking
+        fs::write(&source, b"payload").unwrap();
+        let victim = tmp.join("victim.txt");
+        fs::write(&victim, b"secret!").unwrap();
+        let mut hook_symlink = |point: ImportHookPoint| {
+            if point == ImportHookPoint::BeforeOpen {
+                fs::remove_file(&source).unwrap();
+                symlink(&victim, &source).unwrap();
+            }
+        };
+        assert!(stage_import_file_inner(
+            &source,
+            &paths,
+            1024,
+            0,
+            Some(4096),
+            Some(&mut hook_symlink),
+        )
+        .is_err());
+
+        let fifo_tmp = tmp.join("fifo_src");
+        let st = std::process::Command::new("mkfifo")
+            .arg(&fifo_tmp)
+            .status()
+            .expect("mkfifo runs");
+        assert!(st.success());
+        let dummy = tmp.join("dummy.txt");
+        fs::write(&dummy, b"abc").unwrap();
+        let mut hook_fifo = |point: ImportHookPoint| {
+            if point == ImportHookPoint::BeforeOpen {
+                fs::remove_file(&dummy).unwrap();
+                fs::rename(&fifo_tmp, &dummy).unwrap();
+            }
+        };
+        assert!(
+            stage_import_file_inner(&dummy, &paths, 1024, 0, Some(4096), Some(&mut hook_fifo),)
+                .is_err()
+        );
+
+        // Previously staged imported_file is cleared when a subsequent copy fails mid-flight
+        let seed = tmp.join("seed.txt");
+        fs::write(&seed, b"seeded").unwrap();
+        stage_import_file(&seed, &paths).unwrap();
+        assert!(paths.imported_file.exists());
+        let mut hook_mid_fail = |point: ImportHookPoint| {
+            if point == ImportHookPoint::BeforeCopy {
+                let mut f = OpenOptions::new().append(true).open(&seed).unwrap();
+                std::io::Write::write_all(&mut f, b"-extra").unwrap();
+            }
+        };
+        assert!(stage_import_file_inner(
+            &seed,
+            &paths,
+            1024,
+            0,
+            Some(4096),
+            Some(&mut hook_mid_fail),
+        )
+        .is_err());
+        assert!(!paths.imported_file.exists());
+        assert!(!paths.imported_file_tmp.exists());
+
+        // 6. Concurrent identical-size reads succeed & exact disk headroom boundary passes/fails properly
+        let stable = tmp.join("stable.txt");
+        fs::write(&stable, b"0123456789").unwrap();
+        let mut hook_concurrent_read = |point: ImportHookPoint| {
+            if point == ImportHookPoint::BeforeCopy {
+                let mut buf = Vec::new();
+                let mut f = File::open(&stable).unwrap();
+                f.read_to_end(&mut buf).unwrap();
+                assert_eq!(buf, b"0123456789");
+            }
+        };
+        // 10 + 16 - 1 = 25 fails, 10 + 16 = 26 succeeds
+        assert!(stage_import_file_inner(&stable, &paths, 1024, 16, Some(25), None).is_err());
+        let ok_staged = stage_import_file_inner(
+            &stable,
+            &paths,
+            1024,
+            16,
+            Some(26),
+            Some(&mut hook_concurrent_read),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&ok_staged).unwrap(), b"0123456789");
+        assert_eq!(
+            fs::symlink_metadata(&ok_staged)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o400
+        );
+
+        // 7. Symlinked runtime_dir is rejected fail-closed
+        let bad_paths = RuntimePaths::for_test_base(&tmp.join("bad"));
+        let real_rt = tmp.join("real_rt");
+        fs::create_dir_all(&real_rt).unwrap();
+        fs::create_dir_all(&bad_paths.log_dir).unwrap();
+        symlink(&real_rt, &bad_paths.runtime_dir).unwrap();
+        assert!(stage_import_file(&stable, &bad_paths).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -9,6 +9,16 @@ use std::process::Command;
 use crate::config::{RuntimePaths, VERSION};
 use crate::sys;
 
+pub(crate) fn ensure_mock_dirs(paths: &RuntimePaths) -> Result<(), String> {
+    sys::ensure_secure_dir(&paths.etc_mock_dir)?;
+    sys::ensure_secure_dir(&paths.proc_mock_dir)?;
+    sys::ensure_secure_dir(&paths.sys_mock_dir)?;
+    sys::ensure_secure_dir(&paths.sys_mock_dir.join("devices"))?;
+    sys::ensure_secure_dir(&paths.sys_mock_dir.join("devices/system"))?;
+    sys::ensure_secure_dir(&paths.sys_mock_dir.join("devices/system/cpu"))?;
+    Ok(())
+}
+
 pub fn write_mock_environment(
     paths: &RuntimePaths,
     ram_gb: u32,
@@ -23,11 +33,14 @@ pub fn write_mock_environment(
             ),
         ));
     }
+    ensure_mock_dirs(paths).map_err(io::Error::other)?;
+
     let machine_id = generate_machine_id()?;
-    fs::write(
-        paths.etc_mock_dir.join("machine-id"),
-        format!("{machine_id}\n"),
-    )?;
+    sys::write_secure_file(
+        &paths.etc_mock_dir.join("machine-id"),
+        format!("{machine_id}\n").as_bytes(),
+    )
+    .map_err(io::Error::other)?;
 
     let os_release = format!(
         "NAME=\"SafeBox OS\"\n\
@@ -36,21 +49,26 @@ pub fn write_mock_environment(
          ID_LIKE=debian\n\
          PRETTY_NAME=\"SafeBox Hardened Workspace\"\n"
     );
-    fs::write(paths.etc_mock_dir.join("os-release"), os_release)?;
+    sys::write_secure_file(
+        &paths.etc_mock_dir.join("os-release"),
+        os_release.as_bytes(),
+    )
+    .map_err(io::Error::other)?;
 
     let meminfo = build_meminfo(ram_gb);
-    fs::write(paths.proc_mock_dir.join("meminfo"), meminfo)?;
+    sys::write_secure_file(&paths.proc_mock_dir.join("meminfo"), meminfo.as_bytes())
+        .map_err(io::Error::other)?;
 
     let (cpuinfo, stat) = build_cpu_and_stat(effective_cores, sys::unix_epoch_secs());
-    fs::write(paths.proc_mock_dir.join("cpuinfo"), cpuinfo)?;
-    fs::write(paths.proc_mock_dir.join("stat"), stat)?;
+    sys::write_secure_file(&paths.proc_mock_dir.join("cpuinfo"), cpuinfo.as_bytes())
+        .map_err(io::Error::other)?;
+    sys::write_secure_file(&paths.proc_mock_dir.join("stat"), stat.as_bytes())
+        .map_err(io::Error::other)?;
 
     let max_core = effective_cores.saturating_sub(1);
     let online_path = paths.sys_mock_dir.join("devices/system/cpu/online");
-    if let Some(parent) = online_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(online_path, format!("0-{max_core}\n"))?;
+    sys::write_secure_file(&online_path, format!("0-{max_core}\n").as_bytes())
+        .map_err(io::Error::other)?;
     Ok(())
 }
 
@@ -227,5 +245,59 @@ mod tests {
                 .count(),
             3
         );
+    }
+
+    #[test]
+    fn mock_environment_enforces_0700_dirs_0600_files_and_rejects_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp =
+            std::env::temp_dir().join(format!("safebox_core_sec_mock_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let paths = RuntimePaths::for_test_base(&tmp);
+
+        write_mock_environment(&paths, 4, 2).unwrap();
+        for dir in [
+            &paths.etc_mock_dir,
+            &paths.proc_mock_dir,
+            &paths.sys_mock_dir,
+            &paths.sys_mock_dir.join("devices/system/cpu"),
+        ] {
+            assert_eq!(
+                fs::symlink_metadata(dir).unwrap().permissions().mode() & 0o7777,
+                0o700
+            );
+        }
+        for file in [
+            paths.etc_mock_dir.join("machine-id"),
+            paths.etc_mock_dir.join("os-release"),
+            paths.proc_mock_dir.join("meminfo"),
+            paths.proc_mock_dir.join("cpuinfo"),
+            paths.proc_mock_dir.join("stat"),
+            paths.sys_mock_dir.join("devices/system/cpu/online"),
+        ] {
+            assert_eq!(
+                fs::symlink_metadata(&file).unwrap().permissions().mode() & 0o7777,
+                0o600
+            );
+        }
+
+        // Symlinked mock dir or mock file fails closed
+        let victim = tmp.join("victim.txt");
+        fs::write(&victim, b"preserve").unwrap();
+        let meminfo = paths.proc_mock_dir.join("meminfo");
+        fs::remove_file(&meminfo).unwrap();
+        symlink(&victim, &meminfo).unwrap();
+        assert!(write_mock_environment(&paths, 4, 2).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"preserve");
+
+        fs::remove_dir_all(&paths.etc_mock_dir).unwrap();
+        let real_dir = tmp.join("real_dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, &paths.etc_mock_dir).unwrap();
+        assert!(write_mock_environment(&paths, 4, 2).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

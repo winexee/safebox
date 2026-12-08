@@ -575,6 +575,7 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
             "usr/share/safebox/safebox_gui_state.py",
             "usr/share/safebox/safebox_diagnostics.py",
             "tests/test_safebox.py",
+            "tests/test_sandbox_integration.py",
             "tests/check_version_consistency.py",
             "tests/gui_smoke.py",
         ):

@@ -1,9 +1,9 @@
 //! Sandbox runtime lifecycle, Xephyr/bwrap execution, watchdog monitor, and emergency stop.
 
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -33,34 +33,50 @@ const STOP_LOCK_WAIT: Duration = Duration::from_secs(5);
 
 pub(crate) struct EngineLog {
     file: File,
+    write_error_reported: bool,
 }
 
 impl EngineLog {
-    pub(crate) fn open_append(path: &Path) -> Option<Self> {
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .ok()
-            .map(|file| Self { file })
+    pub(crate) fn open_append(path: &Path) -> Result<Self, String> {
+        Self::open_with(path, true)
     }
 
-    fn open_truncate(path: &Path) -> Option<Self> {
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .ok()
-            .map(|file| Self { file })
+    pub(crate) fn open_truncate(path: &Path) -> Result<Self, String> {
+        Self::open_with(path, false)
+    }
+
+    fn open_with(path: &Path, append: bool) -> Result<Self, String> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "Günlük dosyası geçerli bir üst dizin içermelidir: {}",
+                    path.display()
+                )
+            })?;
+        sys::ensure_secure_dir(parent)?;
+        let file = if append {
+            sys::open_secure_append(path)?
+        } else {
+            sys::open_secure_write_truncate(path)?
+        };
+        Ok(Self {
+            file,
+            write_error_reported: false,
+        })
     }
 
     pub(crate) fn line(&mut self, msg: &str) {
         if is_error_message(msg) {
             eprintln!("{msg}");
         }
-        let _ = writeln!(self.file, "{msg}");
-        let _ = self.file.flush();
+        if let Err(err) = writeln!(self.file, "{msg}").and_then(|()| self.file.flush()) {
+            if !self.write_error_reported {
+                eprintln!("[HATA] Günlük dosyasına yazılamadı: {err}");
+                self.write_error_reported = true;
+            }
+        }
     }
 
     fn try_clone_file(&self) -> Option<File> {
@@ -73,13 +89,20 @@ fn is_error_message(msg: &str) -> bool {
 }
 
 pub(crate) fn log_early_error(path: &Path, msg: &str) {
-    if let Some(mut log) = EngineLog::open_append(path) {
-        log.line(msg);
-        if !is_error_message(msg) {
-            eprintln!("{msg}");
+    match EngineLog::open_append(path) {
+        Ok(mut log) => {
+            log.line(msg);
+            if !is_error_message(msg) {
+                eprintln!("{msg}");
+            }
         }
-    } else {
-        eprintln!("{msg}");
+        Err(err) => {
+            eprintln!("{msg}");
+            eprintln!(
+                "[HATA] Günlük dosyası güvenli biçimde açılamadı ({}): {err}",
+                path.display()
+            );
+        }
     }
 }
 
@@ -138,10 +161,19 @@ impl RuntimeGuard {
     fn log_line(&mut self, msg: &str) {
         if let Some(log) = &mut self.log {
             log.line(msg);
-        } else if let Some(mut fallback) = EngineLog::open_append(&self.paths.engine_log) {
-            fallback.line(msg);
-        } else if is_error_message(msg) {
-            eprintln!("{msg}");
+        } else {
+            match EngineLog::open_append(&self.paths.engine_log) {
+                Ok(mut fallback) => fallback.line(msg),
+                Err(err) => {
+                    if is_error_message(msg) {
+                        eprintln!("{msg}");
+                    }
+                    eprintln!(
+                        "[HATA] Günlük dosyası güvenli biçimde açılamadı ({}): {err}",
+                        self.paths.engine_log.display()
+                    );
+                }
+            }
         }
     }
 
@@ -198,7 +230,10 @@ impl RuntimeGuard {
 }
 
 fn cleanup_runtime_artifacts(paths: &RuntimePaths) {
-    let state = fs::read_to_string(&paths.state_json).unwrap_or_default();
+    let state = sys::read_secure_to_string_if_exists(&paths.state_json)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     if let (Some(disp), Some(pid)) = (
         extract_json_string(&state, "display"),
         extract_json_u32(&state, "xephyr_pid"),
@@ -244,13 +279,10 @@ fn stop_user_scope() {
         .status();
 }
 
-pub(crate) fn ensure_runtime_dirs(paths: &RuntimePaths) -> std::io::Result<()> {
-    fs::create_dir_all(&paths.log_dir)?;
-    fs::create_dir_all(&paths.proc_mock_dir)?;
-    fs::create_dir_all(paths.sys_mock_dir.join("devices/system/cpu"))?;
-    fs::create_dir_all(&paths.etc_mock_dir)?;
-    fs::create_dir_all(&paths.runtime_dir)?;
-    let _ = fs::set_permissions(&paths.runtime_dir, fs::Permissions::from_mode(0o700));
+pub(crate) fn ensure_runtime_dirs(paths: &RuntimePaths) -> Result<(), String> {
+    sys::ensure_secure_dir(&paths.log_dir)?;
+    mock::ensure_mock_dirs(paths)?;
+    sys::ensure_secure_dir(&paths.runtime_dir)?;
     Ok(())
 }
 
@@ -259,12 +291,16 @@ pub(crate) fn exec_bwrap_bridge(
     seccomp_bpf: Option<&Path>,
     cmd: &[String],
 ) -> i32 {
-    let json_file = match OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(bwrap_json)
-    {
+    if let Some(parent) = bwrap_json.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Err(e) = sys::ensure_secure_dir(parent) {
+            eprintln!(
+                "[HATA] bwrap çalışma zamanı dizini güvenli değil ({}): {e}",
+                parent.display()
+            );
+            return 1;
+        }
+    }
+    let json_file = match sys::open_secure_write_truncate(bwrap_json) {
         Ok(f) => f,
         Err(e) => {
             eprintln!(
@@ -285,16 +321,34 @@ pub(crate) fn exec_bwrap_bridge(
     drop(json_file);
 
     let high_seccomp = if let Some(bpf_path) = seccomp_bpf {
-        let bpf_file = match File::open(bpf_path) {
-            Ok(f) => f,
-            Err(e) => {
+        if let Some(parent) = bpf_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Err(e) = sys::validate_existing_dir_for_read_for_uid(parent, sys::current_euid())
+            {
                 eprintln!(
-                    "[HATA] Seccomp BPF dosyası açılamadı ({}): {e}",
-                    bpf_path.display()
+                    "[HATA] Seccomp dizini güvenli değil ({}): {e}",
+                    parent.display()
                 );
                 return 1;
             }
-        };
+        }
+        let bpf_file =
+            match sys::open_secure_read_for_uid(bpf_path, sys::current_euid(), Some(0o600)) {
+                Ok(Some(f)) => f,
+                Ok(None) => {
+                    eprintln!(
+                        "[HATA] Seccomp BPF dosyası bulunamadı ({})",
+                        bpf_path.display()
+                    );
+                    return 1;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[HATA] Seccomp BPF dosyası güvenli biçimde açılamadı ({}): {e}",
+                        bpf_path.display()
+                    );
+                    return 1;
+                }
+            };
         let fd = match sys::dup_high_fd(bpf_file.as_raw_fd()) {
             Ok(fd) => fd,
             Err(e) => {
@@ -337,15 +391,20 @@ fn find_free_display() -> Option<String> {
 }
 
 fn remove_display_files_if_owned(lock_path: &Path, socket_path: &Path, pid: u32) {
-    let lock_pid = fs::read_to_string(lock_path)
+    let lock_pid = sys::read_secure_to_string_if_exists(lock_path)
         .ok()
+        .flatten()
         .and_then(|contents| contents.lines().next()?.trim().parse::<u32>().ok());
     if lock_pid != Some(pid) {
         return;
     }
 
     let _ = fs::remove_file(lock_path);
-    let _ = fs::remove_file(socket_path);
+    if fs::symlink_metadata(socket_path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.uid() == sys::current_euid())
+    {
+        let _ = fs::remove_file(socket_path);
+    }
 }
 
 fn launch_and_wait_xephyr(guard: &mut RuntimeGuard, disp: &str, resolution: &str) -> bool {
@@ -507,13 +566,7 @@ pub(crate) fn run_engine(cfg: SandboxConfig) -> i32 {
         return sys::EXIT_MISSING_ROOTFS;
     }
 
-    let lock_file = match OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&paths.lock_file)
-    {
+    let lock_file = match sys::open_secure_lock_file(&paths.lock_file) {
         Ok(f) => f,
         Err(e) => {
             log_early_error(
@@ -540,16 +593,39 @@ pub(crate) fn run_engine(cfg: SandboxConfig) -> i32 {
     }
 
     stop_user_scope();
-    let _ = fs::remove_file(&paths.bwrap_json);
-    let _ = fs::remove_file(&paths.state_json);
-    let _ = fs::remove_file(&paths.seccomp_bpf);
-    let _ = fs::remove_file(&paths.xephyr_closed_flag);
+    for stale in [
+        &paths.bwrap_json,
+        &paths.state_json,
+        &paths.seccomp_bpf,
+        &paths.xephyr_closed_flag,
+    ] {
+        if let Err(e) = sys::remove_file_if_exists(stale) {
+            log_early_error(
+                &paths.engine_log,
+                &format!(
+                    "[HATA] Eski çalışma zamanı dosyası temizlenemedi ({}): {e}",
+                    stale.display()
+                ),
+            );
+            return 1;
+        }
+    }
 
     let mut guard = RuntimeGuard::new(paths.clone());
+    guard.log = match EngineLog::open_truncate(&paths.engine_log) {
+        Ok(log) => Some(log),
+        Err(e) => {
+            eprintln!("[HATA] Günlük dosyası açılamadı: {e}");
+            return 1;
+        }
+    };
+    if let Err(e) =
+        sys::write_secure_file(&paths.pid_file, format!("{}\n", process::id()).as_bytes())
+    {
+        guard.log_line(&format!("[HATA] PID dosyası yazılamadı: {e}"));
+        return 1;
+    }
     guard.session_started = true;
-    let _ = fs::write(&paths.pid_file, format!("{}\n", process::id()));
-
-    guard.log = EngineLog::open_truncate(&paths.engine_log);
     let ts = sys::formatted_timestamp();
     guard.log_line(&format!(
         "=== [{ts}] SafeBox Engine v{VERSION} Başlatılıyor ==="
@@ -663,13 +739,16 @@ pub(crate) fn run_engine(cfg: SandboxConfig) -> i32 {
     guard.log_line("[BİLGİ] Sandbox başlatılıyor...");
     guard.log_line("[BİLGİ] Çalıştırma zinciri başlatılıyor...");
     guard.log_line("[BİLGİ] systemd-run ile deneniyor...");
-    write_state_json(
+    if let Err(e) = write_state_json(
         &paths.state_json,
         &cfg,
         effective_cores,
         &disp,
         guard.xephyr.as_ref().map(Child::id),
-    );
+    ) {
+        guard.log_line(&format!("[HATA] Durum dosyası yazılamadı: {e}"));
+        return 1;
+    }
 
     let mut cmd = Command::new(taskset_bin);
     cmd.args(["-c", &cpu_affinity]);
@@ -725,7 +804,7 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
     let heartbeat = guard.paths.engine_heartbeat.clone();
     let desktop_heartbeat = guard.paths.desktop_heartbeat.clone();
     let mut last_heartbeat = Instant::now();
-    let mut heartbeat_available = match fs::write(&heartbeat, b"alive\n") {
+    let mut heartbeat_available = match sys::write_secure_file(&heartbeat, b"alive\n") {
         Ok(()) => true,
         Err(error) => {
             guard.log_line(&format!(
@@ -738,6 +817,7 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
     let mut last_desktop_probe = Instant::now() - HEARTBEAT_INTERVAL;
     let mut desktop_probe: Option<(Child, Instant)> = None;
     let mut desktop_responsive_state: Option<bool> = None;
+    let mut desktop_heartbeat_error_reported = false;
 
     let abort_probe = |probe: &mut Option<(Child, Instant)>| {
         if let Some((mut child, _)) = probe.take() {
@@ -748,7 +828,7 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
 
     loop {
         if heartbeat_available && last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
-            if let Err(error) = fs::write(&heartbeat, b"alive\n") {
+            if let Err(error) = sys::write_secure_file(&heartbeat, b"alive\n") {
                 guard.log_line(&format!(
                     "[HATA] Watchdog heartbeat güncellenemedi: {error}"
                 ));
@@ -761,7 +841,16 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
             match probe_child.try_wait() {
                 Ok(Some(status)) => {
                     if status.success() {
-                        let _ = fs::write(&desktop_heartbeat, b"alive\n");
+                        if let Err(error) = sys::write_secure_file(&desktop_heartbeat, b"alive\n") {
+                            if !desktop_heartbeat_error_reported {
+                                guard.log_line(&format!(
+                                    "[HATA] Masaüstü heartbeat güncellenemedi: {error}"
+                                ));
+                                desktop_heartbeat_error_reported = true;
+                            }
+                        } else {
+                            desktop_heartbeat_error_reported = false;
+                        }
                         if desktop_responsive_state == Some(false) {
                             guard.log_line(
                                 "[BİLGİ] Masaüstü oturumu yeniden yanıt vermeye başladı.",
@@ -820,7 +909,7 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
             let pid = systemd_child.id();
             sys::send_sigterm(pid);
             let _ = wait_child_briefly(systemd_child, Duration::from_secs(2));
-            if guard.paths.xephyr_closed_flag.exists() {
+            if sys::is_owned_regular_file(&guard.paths.xephyr_closed_flag) {
                 return sys::EXIT_OK;
             }
             return sys::signal_exit_code(sig);
@@ -832,7 +921,13 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
                     abort_probe(&mut desktop_probe);
                     guard.xephyr = None;
                     guard.log_line("[BİLGİ] Xephyr kapandı. Sandbox durduruluyor...");
-                    let _ = fs::write(&guard.paths.xephyr_closed_flag, b"1\n");
+                    if let Err(error) =
+                        sys::write_secure_file(&guard.paths.xephyr_closed_flag, b"1\n")
+                    {
+                        guard.log_line(&format!(
+                            "[HATA] Xephyr kapanış bayrağı yazılamadı: {error}"
+                        ));
+                    }
                     stop_sandbox_child(systemd_child);
                     return sys::EXIT_OK;
                 }
@@ -863,7 +958,7 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
                 if status.success() {
                     return sys::EXIT_OK;
                 }
-                if guard.paths.xephyr_closed_flag.exists() {
+                if sys::is_owned_regular_file(&guard.paths.xephyr_closed_flag) {
                     guard.log_line(
                         "[BİLGİ] Xephyr penceresi kapatıldığı için oturum sonlandırıldı.",
                     );
@@ -946,24 +1041,20 @@ impl StopTarget {
     }
 }
 
-fn acquire_stop_lock(paths: &RuntimePaths) -> Option<File> {
-    fs::create_dir_all(&paths.runtime_dir).ok()?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&paths.stop_lock_file)
-        .ok()?;
+fn acquire_stop_lock(paths: &RuntimePaths) -> Result<File, String> {
+    sys::ensure_secure_dir(&paths.runtime_dir)?;
+    let lock = sys::open_secure_lock_file(&paths.stop_lock_file)?;
     let deadline = Instant::now() + STOP_LOCK_WAIT;
     while Instant::now() < deadline {
         match sys::try_flock_exclusive(&lock) {
-            Ok(true) => return Some(lock),
+            Ok(true) => return Ok(lock),
             Ok(false) => thread::sleep(Duration::from_millis(25)),
-            Err(_) => return None,
+            Err(e) => {
+                return Err(format!("Acil durdurma kilidi flock başarısız: {e}"));
+            }
         }
     }
-    None
+    Err("Acil durdurma kilidi zaman aşımına uğradı".into())
 }
 
 fn wait_targets_exit(proc_root: &Path, targets: &[StopTarget], timeout: Duration) -> bool {
@@ -1023,22 +1114,70 @@ pub(crate) fn stop_active_sandbox(paths: &RuntimePaths) -> i32 {
 }
 
 fn stop_active_sandbox_with_proc(paths: &RuntimePaths, proc_root: &Path) -> i32 {
-    if !paths.runtime_dir.exists() {
-        println!("No active SafeBox session. / Aktif SafeBox oturumu yok.");
-        return sys::EXIT_OK;
+    match fs::symlink_metadata(&paths.runtime_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != sys::current_euid()
+            {
+                eprintln!(
+                    "[ERROR] Unsafe SafeBox runtime directory: {} / Güvensiz SafeBox çalışma zamanı dizini: {}",
+                    paths.runtime_dir.display(),
+                    paths.runtime_dir.display()
+                );
+                return 1;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!("No active SafeBox session. / Aktif SafeBox oturumu yok.");
+            return sys::EXIT_OK;
+        }
+        Err(e) => {
+            eprintln!(
+                "[ERROR] Could not inspect SafeBox runtime directory ({}): {e}",
+                paths.runtime_dir.display()
+            );
+            return 1;
+        }
     }
-    let Some(_stop_lock) = acquire_stop_lock(paths) else {
-        eprintln!(
-            "[ERROR] Could not acquire SafeBox emergency stop lock. / SafeBox acil durdurma kilidi alınamadı."
-        );
-        return 1;
+    let _stop_lock = match acquire_stop_lock(paths) {
+        Ok(lock) => lock,
+        Err(err) => {
+            eprintln!(
+                "[ERROR] Could not acquire SafeBox emergency stop lock: {err} / SafeBox acil durdurma kilidi alınamadı: {err}"
+            );
+            return 1;
+        }
     };
 
-    let state = fs::read_to_string(&paths.state_json).unwrap_or_default();
-    let bwrap = fs::read_to_string(&paths.bwrap_json).unwrap_or_default();
-    let pid_file_pid = fs::read_to_string(&paths.pid_file)
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok());
+    let state = match sys::read_secure_to_string_if_exists(&paths.state_json) {
+        Ok(opt) => opt.unwrap_or_default(),
+        Err(err) => {
+            eprintln!(
+                "[ERROR] Unsafe SafeBox state file ({}): {err}",
+                paths.state_json.display()
+            );
+            return 1;
+        }
+    };
+    let bwrap = match sys::read_secure_to_string_if_exists(&paths.bwrap_json) {
+        Ok(opt) => opt.unwrap_or_default(),
+        Err(err) => {
+            eprintln!(
+                "[ERROR] Unsafe SafeBox bwrap info file ({}): {err}",
+                paths.bwrap_json.display()
+            );
+            return 1;
+        }
+    };
+    let pid_file_pid = match sys::read_secure_to_string_if_exists(&paths.pid_file) {
+        Ok(opt) => opt.and_then(|s| s.trim().parse::<u32>().ok()),
+        Err(err) => {
+            eprintln!(
+                "[ERROR] Unsafe SafeBox PID file ({}): {err}",
+                paths.pid_file.display()
+            );
+            return 1;
+        }
+    };
     let core_pid = extract_json_u32(&state, "core_pid").or(pid_file_pid);
     let core_starttime = extract_json_u64(&state, "core_starttime");
     let display = extract_json_string(&state, "display");
@@ -1101,12 +1240,19 @@ fn stop_active_sandbox_with_proc(paths: &RuntimePaths, proc_root: &Path) -> i32 
         .collect();
 
     if live_targets.is_empty() {
-        let had_stale_files = paths.state_json.exists()
-            || paths.bwrap_json.exists()
-            || paths.pid_file.exists()
-            || paths.imported_file.exists()
-            || paths.engine_heartbeat.exists()
-            || paths.desktop_heartbeat.exists();
+        let had_stale_files = [
+            &paths.state_json,
+            &paths.bwrap_json,
+            &paths.pid_file,
+            &paths.seccomp_bpf,
+            &paths.xephyr_closed_flag,
+            &paths.imported_file,
+            &paths.imported_file_tmp,
+            &paths.engine_heartbeat,
+            &paths.desktop_heartbeat,
+        ]
+        .iter()
+        .any(|p| fs::symlink_metadata(p).is_ok());
         if had_stale_files {
             eprintln!("[BİLGİ] Eski veya kimliği doğrulanamayan oturum kalıntıları temizleniyor.");
             cleanup_runtime_artifacts(paths);
@@ -1242,6 +1388,222 @@ mod tests {
 
         let _ = bystander.kill();
         let _ = bystander.wait();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn engine_log_enforces_0700_dir_0600_file_and_rejects_symlinks_and_fifos() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = std::env::temp_dir().join(format!("safebox_core_sec_log_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let log_dir = tmp.join("share/safebox");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::set_permissions(&log_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let log_path = log_dir.join("safebox-engine.log");
+        {
+            let mut log = EngineLog::open_truncate(&log_path).unwrap();
+            log.line("[BİLGİ] first line");
+        }
+        assert_eq!(
+            fs::symlink_metadata(&log_dir).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(&log_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
+
+        // Pre-existing permissive 0644 log is tightened to 0600 on append without dropping data
+        fs::set_permissions(&log_path, fs::Permissions::from_mode(0o644)).unwrap();
+        log_early_error(&log_path, "[HATA] second line");
+        assert_eq!(
+            fs::symlink_metadata(&log_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
+        let content = fs::read_to_string(&log_path).unwrap();
+        assert!(content.contains("first line"));
+        assert!(content.contains("second line"));
+
+        // Symlinked log file is rejected cleanly on open_append, open_truncate, and log_early_error
+        let victim = tmp.join("victim.log");
+        fs::write(&victim, b"preserve").unwrap();
+        fs::remove_file(&log_path).unwrap();
+        symlink(&victim, &log_path).unwrap();
+        assert!(EngineLog::open_append(&log_path).is_err());
+        assert!(EngineLog::open_truncate(&log_path).is_err());
+        log_early_error(&log_path, "[HATA] must not leak");
+        assert_eq!(fs::read(&victim).unwrap(), b"preserve");
+
+        // FIFO log target is rejected without blocking
+        fs::remove_file(&log_path).unwrap();
+        let st = Command::new("mkfifo")
+            .arg(&log_path)
+            .status()
+            .expect("mkfifo runs");
+        assert!(st.success());
+        assert!(EngineLog::open_append(&log_path).is_err());
+        assert!(EngineLog::open_truncate(&log_path).is_err());
+
+        // Symlinked log_dir is rejected cleanly
+        let real_log_dir = tmp.join("real_log_dir");
+        fs::create_dir_all(&real_log_dir).unwrap();
+        let sym_log_dir = tmp.join("sym_log_dir");
+        symlink(&real_log_dir, &sym_log_dir).unwrap();
+        assert!(EngineLog::open_append(&sym_log_dir.join("safebox-engine.log")).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn runtime_dirs_and_artifacts_enforce_0700_0600_and_leave_xdg_parent_untouched() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = std::env::temp_dir().join(format!("safebox_core_sec_rt_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = tmp.join("home");
+        let xdg = tmp.join("xdg_parent");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&xdg).unwrap();
+        fs::set_permissions(&xdg, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let paths = RuntimePaths::from_home_and_xdg(home, Some(xdg.clone()));
+        ensure_runtime_dirs(&paths).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&xdg).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+        for dir in [
+            &paths.log_dir,
+            &paths.proc_mock_dir,
+            &paths.sys_mock_dir,
+            &paths.sys_mock_dir.join("devices/system/cpu"),
+            &paths.etc_mock_dir,
+            &paths.runtime_dir,
+        ] {
+            assert_eq!(
+                fs::symlink_metadata(dir).unwrap().permissions().mode() & 0o7777,
+                0o700
+            );
+        }
+
+        // Runtime artifacts (lock, stop.lock, pid, bwrap.json, heartbeats, xephyr-closed) get 0600 + flock
+        let lock = sys::open_secure_lock_file(&paths.lock_file).unwrap();
+        assert!(sys::try_flock_exclusive(&lock).unwrap());
+        let lock_probe = sys::open_secure_lock_file(&paths.lock_file).unwrap();
+        assert!(!sys::try_flock_exclusive(&lock_probe).unwrap());
+        drop(lock_probe);
+        let stop_lock = acquire_stop_lock(&paths).unwrap();
+        let stop_probe = sys::open_secure_lock_file(&paths.stop_lock_file).unwrap();
+        assert!(!sys::try_flock_exclusive(&stop_probe).unwrap());
+        drop(stop_probe);
+        drop(stop_lock);
+        drop(lock);
+
+        for artifact in [
+            &paths.pid_file,
+            &paths.bwrap_json,
+            &paths.engine_heartbeat,
+            &paths.desktop_heartbeat,
+            &paths.xephyr_closed_flag,
+        ] {
+            sys::write_secure_file(artifact, b"test\n").unwrap();
+            assert_eq!(
+                fs::symlink_metadata(artifact).unwrap().permissions().mode() & 0o7777,
+                0o600
+            );
+        }
+
+        // Symlinked lock / runtime_dir / state_json rejected by run/stop paths
+        let victim = tmp.join("victim.lock");
+        fs::write(&victim, b"keep").unwrap();
+        fs::remove_file(&paths.lock_file).unwrap();
+        symlink(&victim, &paths.lock_file).unwrap();
+        assert!(sys::open_secure_lock_file(&paths.lock_file).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+
+        fs::remove_file(&paths.state_json).ok();
+        symlink(&victim, &paths.state_json).unwrap();
+        assert_eq!(stop_active_sandbox_with_proc(&paths, Path::new("/proc")), 1);
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+
+        // Fresh missing runtime_dir in stop returns EXIT_OK without creating dirs
+        let fresh_paths =
+            RuntimePaths::from_home_and_xdg(tmp.join("fresh_home"), Some(tmp.join("fresh_xdg")));
+        assert_eq!(
+            stop_active_sandbox_with_proc(&fresh_paths, Path::new("/proc")),
+            sys::EXIT_OK
+        );
+        assert!(!fresh_paths.runtime_dir.exists());
+
+        // Symlinked runtime_dir fails closed on ensure_runtime_dirs and stop
+        let real_rt = tmp.join("real_rt");
+        fs::create_dir_all(&real_rt).unwrap();
+        fs::remove_dir_all(&paths.runtime_dir).unwrap();
+        symlink(&real_rt, &paths.runtime_dir).unwrap();
+        assert!(ensure_runtime_dirs(&paths).is_err());
+        assert_eq!(stop_active_sandbox_with_proc(&paths, Path::new("/proc")), 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn exec_bwrap_bridge_rejects_symlink_fifo_and_loose_seccomp_bpf() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = std::env::temp_dir().join(format!("safebox_core_sec_bridge_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let rt = tmp.join("safebox");
+        fs::create_dir_all(&rt).unwrap();
+        fs::set_permissions(&rt, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let victim = tmp.join("victim.json");
+        fs::write(&victim, b"preserve").unwrap();
+        let bwrap_json = rt.join("safebox-bwrap.json");
+        let cmd = vec!["/bin/true".to_string()];
+
+        // Symlinked bwrap_json fails closed without overwriting target
+        symlink(&victim, &bwrap_json).unwrap();
+        assert_eq!(exec_bwrap_bridge(&bwrap_json, None, &cmd), 1);
+        assert_eq!(fs::read(&victim).unwrap(), b"preserve");
+
+        // FIFO bwrap_json fails closed without blocking
+        fs::remove_file(&bwrap_json).unwrap();
+        let st = Command::new("mkfifo")
+            .arg(&bwrap_json)
+            .status()
+            .expect("mkfifo runs");
+        assert!(st.success());
+        assert_eq!(exec_bwrap_bridge(&bwrap_json, None, &cmd), 1);
+        fs::remove_file(&bwrap_json).unwrap();
+
+        // Valid bwrap_json + loose (0644) or symlinked seccomp_bpf fails closed
+        let bpf = rt.join("safebox-seccomp.bpf");
+        fs::write(&bpf, b"bpf").unwrap();
+        fs::set_permissions(&bpf, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(exec_bwrap_bridge(&bwrap_json, Some(&bpf), &cmd), 1);
+        assert_eq!(
+            fs::symlink_metadata(&bwrap_json)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
+
+        fs::remove_file(&bpf).unwrap();
+        symlink(&victim, &bpf).unwrap();
+        assert_eq!(exec_bwrap_bridge(&bwrap_json, Some(&bpf), &cmd), 1);
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

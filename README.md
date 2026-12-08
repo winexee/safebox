@@ -12,30 +12,30 @@
 
 SafeBox, Linux üzerinde şüpheli dosyaları incelemek, güvenli ortamda gezinmek ve ana sistem dosya yapısını korumak için geliştirilmiş, **Rust** çekirdekli ve **Bubblewrap** tabanlı bir **konteyner (namespace)** sanal alanıdır.
 
-**v2.1.1:** Sertleştirilmiş Acil Durdurma / watchdog / `--import-file` / Seccomp denetimi, modüler Rust çekirdeği, açık cgroup v2 telemetry hata bildirimleri ve `SECURITY.md`.
+**v2.1.1:** Sertleştirilmiş günlük/çalışma zamanı izinleri (`0700`/`0600` + `O_NOFOLLOW`), `--import-file` TOCTOU ve `0600 -> 0400` kademeli koruması, `safebox-setup` atomik `.old` geri alma ve kilit sertleştirmesi, Acil Durdurma / watchdog / Seccomp denetimi, açık cgroup v2 telemetry hata bildirimleri ve çoklu dağıtım CI doğrulaması.
 
-> ⚠️ **UYARI - İzolasyon Sınırları:** SafeBox bir "Sanal Makine (VM)" DEĞİLDİR. Tam donanım izolasyonu sağlamaz ve çekirdeği ana sistemle paylaşır. GPU düğümleri (`/dev/dri`, NVIDIA) ve ana sistem X11 ekranı aktarılmaz. Salt Okunur Ana Sistem modu seçili sistem yollarını salt okunur bağlar; ev dizini, `/tmp`, `/var` ve `/run` Xephyr (`-nolisten tcp`) içinde geçicidir.
+> ⚠️ **UYARI - İzolasyon Sınırları:** SafeBox bir "Sanal Makine (VM)" DEĞİLDİR. Tam donanım izolasyonu sağlamaz ve çekirdeği ana sistemle paylaşır. GPU düğümleri (`/dev/dri`, `/dev/nvidia*`) ve ana sistem `:0` X11 soketi aktarılmaz. Salt Okunur Ana Sistem modu seçili sistem yollarını salt okunur bağlar; ev dizini (`/home/safebox`), `/tmp`, `/var` ve `/run` Xephyr (`-nolisten tcp`) içinde geçicidir.
 
 ---
 
 ## ✨ Temel Özellikler & Çok Dilli Mimari
 
 ### 🔒 Güvenlik & Yerel İkililer (Rust)
-* **Rust Çekirdek Motoru (`crates/safebox-core`):** Sıfır harici crate bağımlılığı ile derlenen yerel ikili; `config`, `mounts`, `seccomp`, `import_file`, `lifecycle`, `telemetry` modülleriyle `flock` kilit yönetimi, sinyal tuzakları, `Xephyr` yaşam döngüsü, `--exec-bwrap` FD 7/8 köprüsü, `bwrap` yürütmesi ve `status --json` durum sözleşmesini yönetir.
-* **Rust RootFS Kurulumu (`crates/safebox-setup`):** RAII (`Drop`) geri alma korumalı kurulum ikilisi; hata veya kesintide bind-mount edilen `/proc`, `/dev`, `/sys` noktalarını güvenle ayırır, kritik sistem yollarının silinmesini engeller ve `.old` yedeğini geri yükler.
+* **Rust Çekirdek Motoru (`crates/safebox-core`):** Sıfır harici crate bağımlılığı ile derlenen (`--offline --locked`) yerel ikili; `config`, `mounts`, `seccomp`, `import_file`, `lifecycle`, `telemetry`, `mock` ve `sys` modülleriyle `flock` kilit yönetimi, `0700` çalışma zamanı/günlük dizinleri (üst `$XDG_RUNTIME_DIR` dizinine dokunmadan), `0600` `O_NOFOLLOW` çalışma zamanı dosyaları, sinyal tuzakları, `Xephyr` yaşam döngüsü, `--exec-bwrap` FD 7/8 köprüsü, `bwrap` yürütmesi ve `status --json` durum sözleşmesini yönetir.
+* **Rust RootFS Kurulumu (`crates/safebox-setup`):** Bileşen bazlı sembolik bağlantı reddi, sahip (`uid == euid`) ve yazma izni doğrulaması, münhasır `.safebox-setup.lock` kilidi, mevcut çalışan RootFS'i koruyan atomik `rootfs -> .old -> .tmp -> rootfs` geçişi, doğrulanmış `.old` geri alma, en derin/ters sırada fail-closed alt bağlama (`umount2`) ayrımı ve `SIGHUP`/`SIGINT`/`SIGTERM` temizliği sunar.
 * **Sanal Alan Modları ve Masaüstleri:** Varsayılan Anında Ana Sistem modu RootFS indirmeden başlar; Tam İzole RootFS gelişmiş seçenek olarak kalır. Masaüstü seçimi Otomatik (Openbox, IceWM, XFCE, Cinnamon) veya belirli bir oturum olabilir.
 * **Namespace İzolasyonu:** Bubblewrap ile User, PID, UTS, IPC, Cgroup (`--unshare-cgroup-try`) ve isteğe bağlı Network namespace'leri ayrılır.
-* **Seccomp BPF Koruması:** Doğrudan Rust çekirdeği tarafından üretilen klasik BPF filtresi (`seccomp.rs`) varsayılan olarak aktiftir; `unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl` ve `ptrace` gibi tehlikeli çekirdek çağrılarını `-EPERM` ile engeller.
-* **Sınırlandırılmış Kaynaklar:** Cgroup v2 (`systemd-run --user --scope`) ile maksimum CPU ve RAM kullanım limiti fail-closed olarak uygulanır.
-* **Acil Durdurma Anahtarı (Emergency Kill Switch):** `safebox-core stop` ile /proc kimlik ve `starttime` doğrulaması yaparak çalışan sanal alanı hemen durdurur.
-* **Yanıt Vermeyen Sanal Alan Watchdog'u:** Motor ve Xephyr masaüstü yanıtını ayrı izler, 2 adımlı histerezis ile takılmalarda kurtarma seçeneği sunar (veri kaybını önlemek için sessiz otomatik kapatma yapmaz).
-* **Tek Tıklamalı Güvenlik Profilleri:** Strict, Balanced ve Dev profilleriyle oturum bazlı güvenlik ayarlarını hızlıca seçin; Genel Bakış'ta etkin profili görün.
-* **Canlı Kaynak İzleme:** Cgroup v2 `memory.current` ve `cpu.stat` üzerinden CPU/bellek kullanımını izleyin; telemetry kullanılamıyorsa açık hata bildirilir.
-* **Dosya İçe Aktarma (`--import-file`):** En fazla `256 MiB` boyutlu tek bir dosyayı özel, salt okunur bağlama (`/home/safebox/Imported/<dosya>`) ile SafeBox oturumuna aktarın.
+* **Seccomp BPF Koruması:** Doğrudan Rust çekirdeği tarafından `x86_64` ve `aarch64` için üretilen klasik BPF filtresi (`seccomp.rs`) varsayılan olarak aktiftir; `unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl` ve `ptrace` gibi tehlikeli çekirdek çağrılarını `-EPERM` ile, `clone` ad alanı bayraklarını `-EPERM` ile ve `clone3` çağrısını `-ENOSYS` ile engeller.
+* **Sınırlandırılmış Kaynaklar:** Cgroup v2 (`systemd-run --user --scope`) ve `taskset` ile maksimum CPU ve RAM kullanım limiti fail-closed olarak uygulanır (`exit 107`).
+* **Acil Durdurma Anahtarı (Emergency Kill Switch):** `safebox-core stop` ile `safebox-stop.lock` kilidi alınır, `/proc/<pid>` yürütülebilir adı, `starttime`, `cmdline` ve `safebox-app.scope` doğrulaması yapılarak çalışan sanal alan durdurulur (`SIGTERM` -> `SIGKILL`).
+* **Yanıt Vermeyen Sanal Alan Watchdog'u:** Motor ve Xephyr masaüstü kalp atışlarını ayrı izler (`15s` / `20s`), 2 adımlı histerezis ile takılmalarda kurtarma seçeneği sunar (veri kaybını önlemek için sessiz otomatik kapatma yapmaz).
+* **Tek Tıklamalı Güvenlik Profilleri:** Strict, Balanced ve Dev profilleriyle oturum bazlı güvenlik ayarlarını hızlıca seçin; Genel Bakış'ta etkin profili görün (izinler `settings.json` içine asla kaydedilmez).
+* **Canlı Kaynak İzleme:** Cgroup v2 `memory.current` ve `cpu.stat` üzerinden CPU/bellek kullanımını izleyin; telemetry kullanılamıyorsa açık `cgroup_error` hatası bildirilir.
+* **Dosya İçe Aktarma (`--import-file`):** En fazla `256 MiB` boyutlu tek bir düzenli dosyayı (`16 MiB` boş disk payı, `O_NOFOLLOW | O_NONBLOCK`, `(dev, ino)` ve boyut kayması TOCTOU denetimiyle) önce `0600` geçici aşamadan geçirip `0400` salt okunur hazırlayarak `/home/safebox/Imported/<dosya>` yoluna `--ro-bind` ile aktarır (sembolik bağlantılar ve FIFO'lar reddedilir).
 
 ### 🖥️ Kullanıcı Deneyimi (Python/GTK4 + Libadwaita + Bash)
-* **SafeBox Masaüstü (`safebox_gui.py`, `safebox_gui_state.py`, `safebox_diagnostics.py`):** GTK4 ve Libadwaita ile oluşturulmuş, Koyu/Açık/Sistem tema destekli Türkçe/İngilizce arayüzde RAM/CPU sınırlarını, Seccomp, ağ, ses ve paylaşım izinlerini yönetin; `safebox-core status --json` üzerinden engellemesiz (non-blocking) canlı durumu izleyin.
-* **Masaüstü Oturumu (`guest-init`):** Hafif Bash başlatıcısı `dbus` içinde seçilen masaüstünü veya otomatik olarak en hafif kurulu oturumu açar.
+* **SafeBox Masaüstü (`safebox_gui.py`, `safebox_gui_state.py`, `safebox_diagnostics.py`):** GTK4 ve Libadwaita (`>= 1.4`) ile oluşturulmuş, Koyu/Açık/Sistem tema destekli Türkçe/İngilizce arayüzde RAM/CPU sınırlarını, Seccomp, ağ, ses ve paylaşım izinlerini yönetin; `safebox-core status --json` üzerinden engellemesiz (non-blocking) canlı durumu izleyin.
+* **Masaüstü Oturumu (`guest-init`):** Hafif Bash başlatıcısı izole D-Bus içinde seçilen masaüstünü veya otomatik olarak en hafif kurulu oturumu açar.
 
 ### 📦 Standart İçerik (RootFS)
 * **Epiphany:** Web tarayıcısı
@@ -46,14 +46,30 @@ SafeBox, Linux üzerinde şüpheli dosyaları incelemek, güvenli ortamda gezinm
 
 ---
 
+## 📋 Desteklenen Dağıtımlar ve Mimariler
+
+| Hedef | Durum | Notlar |
+|-------|-------|--------|
+| **Ubuntu 24.04 LTS+** | Tam Destek | Tam çalışma zamanı, cgroup v2 ve GTK4/Libadwaita (`Adw >= 1.4`) arayüzü. Kaynaktan derleme için Rust `1.82+` gerekir (apt `rustc` `<= 1.75` ise `rustup` kullanın). |
+| **Ubuntu 22.04 LTS** | Çekirdek / CLI | `safebox-core`, `safebox-setup`, `bwrap` ve Seccomp tam çalışır; ancak sistem deposundaki `gir1.2-adw-1` (`1.1.7`), `SafeBoxGUI` için gereken `>= 1.4` API'lerini sağlamadığından yerel GUI sınırlıdır. |
+| **Debian 13 (Trixie)+** | Tam Destek | Yerel `rustc 1.85.1` (`>= 1.82` MSRV) ve `gir1.2-adw-1 1.7.6` (`>= 1.4`) ile tam derleme ve arayüz desteği. Debian 12 (Bookworm) yerel `rustc 1.63` ve `Adw 1.2.2` sürümleriyle uyumsuzdur. |
+| **Arch Linux (`x86_64`)** | Desteklenir | Resmi `[core]` / `[extra]` paketleriyle tam destek (`debootstrap` resmi `[extra]` deposundadır; `librsvg` ve `python-cairo` gerekir). Bkz. [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD). |
+| **ARM64 (`aarch64`)** | Yalnızca Statik Çapraz Derleme | `safebox-core` (Seccomp cBPF dahil) ve `safebox-setup` CI üzerinde `aarch64-unknown-linux-gnu` için statik olarak derlenir ve `clippy` denetiminden geçer; **canlı ARM64 çalışma zamanı henüz doğrulanmamıştır**. |
+
+---
+
 ## 🚀 Derleme ve Kurulum
 
-### 1. Sistem Bağımlılıkları ve Rust Araç Zinciri
+### 1. Sistem Bağımlılıkları ve Rust Araç Zinciri (MSRV: Rust 1.82+)
+
+Ubuntu 24.04+ / Debian 13 (Trixie)+ üzerinde:
 
 ```bash
 sudo apt update
-sudo apt install build-essential cargo rustc bubblewrap xserver-xephyr dbus-x11 python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 librsvg2-common debootstrap pkexec openbox x11-utils
+sudo apt install build-essential bubblewrap xserver-xephyr x11-utils dbus-x11 openbox debootstrap pkexec python3 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 librsvg2-common adwaita-icon-theme gsettings-desktop-schemas
 ```
+
+> **Not (Rust 1.82+):** Debian 13 (`trixie`)+ üzerinde `cargo` ve `rustc` paketleri `1.82+` koşulunu karşılar. Ubuntu 22.04/24.04 üzerinde sistem `rustc` sürümü `1.75` olduğundan kaynaktan derleme için [rustup](https://rustup.rs/) kararlı (`stable`) araç zincirini kurun.
 
 ### 2. Kaynaktan Derleme ve Kurulum
 
@@ -69,13 +85,11 @@ sudo cp -r usr/share/safebox /usr/share/
 
 ### Arch Linux
 
-Arch Linux packaging recipe: [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD).
+Arch Linux paket tarifi: [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD).
 
 ### 3. İsteğe Bağlı: Tam İzole RootFS Hazırlanması
 
 Varsayılan Anında Ana Sistem modu RootFS indirmez. Tam İzole RootFS modu için GUI'deki **RootFS Kur** düğmesini kullanın veya:
-
-SafeBox'ın çalışabilmesi için izole dosya sisteminin oluşturulması gerekir:
 
 ```bash
 sudo safebox-setup
@@ -102,7 +116,7 @@ safebox
 | **Seccomp BPF** | Varsayılan açıktır; yüksek riskli çekirdek, mount ve iç içe namespace sistem çağrılarını engeller. |
 | **İnternet ve Ağ** | Varsayılan kapalıdır. Açıldığında host ağını kullanır; kapalıyken ağ namespace'i izole edilir. |
 | **Ses** | Varsayılan kapalıdır. Açıldığında host PulseAudio/PipeWire soketine erişim verir. |
-| **Paylaşım** | Varsayılan kapalıdır. Açıldığında `~/SafeBox-Paylasim` sandbox içerisine çift yönlü bağlanır. |
+| **Paylaşım** | Varsayılan kapalıdır. Yalnızca RootFS modunda açıldığında `~/SafeBox-Paylasim` sandbox içerisine çift yönlü bağlanır (Host RO modunda zorla kapalıdır). |
 
 ### Sistem Testi (`test` / `test ultra` & Otomatik Testler)
 
@@ -113,10 +127,12 @@ Yerel geliştirme sırasında tüm Rust, ShellCheck ve Python testlerini çalı�
 ```bash
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
-SAFEBOX_REQUIRE_SECCOMP_BWRAP=1 cargo test --workspace
+SAFEBOX_REQUIRE_SECCOMP_BWRAP=1 cargo test --workspace --offline --locked
 cargo build --release --offline --locked --workspace
 shellcheck --severity=style usr/bin/safebox usr/share/safebox/guest-init usr/share/safebox/safebox-guest-blocker packaging/arch/update-checksum.sh
-python3 tests/check_version_consistency.py
+shellcheck -s bash -e SC2034,SC2154,SC2164 packaging/arch/PKGBUILD
+python3 -m py_compile usr/share/safebox/safebox_gui.py usr/share/safebox/safebox_gui_state.py usr/share/safebox/safebox_diagnostics.py tests/test_safebox.py tests/test_sandbox_integration.py tests/check_version_consistency.py tests/gui_smoke.py
+python3 tests/check_version_consistency.py --tag v2.1.1
 env -u DISPLAY -u WAYLAND_DISPLAY python3 -m unittest discover -s tests -v
 NO_AT_BRIDGE=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- python3 tests/gui_smoke.py
 ```
@@ -129,9 +145,9 @@ Ayrıntılı güvenlik modeli ve bildirimi için [`SECURITY.md`](SECURITY.md) do
 
 - **Çekirdek (Kernel) Paylaşımı:** Sistem ayrı bir çekirdek (VM) kullanmaz. `uname -r` host bilgisini gösterir. Host çekirdeğindeki zafiyetlere karşı VM düzeyinde koruma sağlamaz.
 - **Seccomp Filtrelemesi:** cBPF filtresi yüksek riskli çağrıları `-EPERM` ile engeller; `clone` çağrısında yalnızca namespace bayraklarını reddeder, böylece fork/thread çalışır. `clone3` için `ENOSYS` döndürerek libc'nin denetlenen `clone` yoluna geri dönmesini sağlar.
-- **Grafik / X11 Sınırı:** GPU aygıt düğümleri (`/dev/dri`, NVIDIA) ve host `:0` X11 soketi aktarılmaz; `-nolisten tcp` ile başlatılan izole Xephyr sunucusu içinde yazılım tabanlı rendering kullanılır.
+- **Grafik / X11 Sınırı:** GPU aygıt düğümleri (`/dev/dri`, `/dev/nvidia*`) ve host `:0` X11 soketi aktarılmaz; `-nolisten tcp` ile başlatılan izole Xephyr sunucusu içinde yazılım tabanlı rendering kullanılır.
 - **Ses Soketleri:** Ses açıkken (`Audio=1`) PulseAudio veya PipeWire soketi doğrudan bağlanır; host mikrofona erişim/dinleme riski içerir.
-- **Loglama:** Dosya değişiklikleri RAM'de tutulup çıkışta silinir; ancak motor günlükleri `~/.local/share/safebox/safebox-engine.log` altında kalır.
+- **Günlük ve Çalışma Zamanı Dosyaları:** Konuk oturumundaki değişiklikler RAM'de tutulup çıkışta silinir. Motor günlük dizini (`~/.local/share/safebox`, `0700`) ve `safebox-engine.log` (`0600`, `O_NOFOLLOW`), çalışma zamanı dizini (`$XDG_RUNTIME_DIR/safebox`, `0700`; üst `$XDG_RUNTIME_DIR` dizinine dokunmadan) ve çalışma zamanı kilit/PID/durum/BPF/kalp atışı dosyaları (`0600`) sıkı sahip ve sembolik bağlantı reddiyle korunur; `--import-file` dosyaları `0600` geçici aşamadan `0400` salt okunur duruma geçirilir.
 - **İç İçe Sandbox (Nested):** `safebox-guest-blocker`, RootFS'te `bubblewrap` olmaması ve Seccomp BPF (`unshare`/`setns` engeli) ile iç içe sandbox oluşturma engellenmiştir.
 
 ---

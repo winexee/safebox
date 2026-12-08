@@ -138,21 +138,21 @@ impl RuntimePaths {
         let home = env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let xdg = env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self::from_home_and_xdg(home, xdg)
+    }
+
+    pub(crate) fn from_home_and_xdg(home: PathBuf, xdg_runtime_dir: Option<PathBuf>) -> Self {
         let log_dir = home.join(".local/share/safebox");
         let proc_mock_dir = log_dir.join("mock_proc");
         let sys_mock_dir = log_dir.join("mock_sys");
         let etc_mock_dir = log_dir.join("mock_etc");
         let engine_log = log_dir.join("safebox-engine.log");
 
-        let runtime_dir = match env::var_os("XDG_RUNTIME_DIR") {
-            Some(xdg) if !xdg.is_empty() => {
-                let p = PathBuf::from(xdg);
-                if sys::is_writable_dir(&p) {
-                    p.join("safebox")
-                } else {
-                    log_dir.join("run")
-                }
-            }
+        let runtime_dir = match xdg_runtime_dir {
+            Some(p) if sys::is_writable_dir(&p) => p.join("safebox"),
             _ => log_dir.join("run"),
         };
 
@@ -679,5 +679,35 @@ mod tests {
             }
             other => panic!("unexpected action: {other:?}"),
         }
+    }
+
+    #[test]
+    fn runtime_paths_resolves_xdg_and_falls_back_cleanly() {
+        let tmp = env::temp_dir().join(format!("safebox_core_sec_cfg_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = tmp.join("home");
+        let xdg = tmp.join("xdg");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&xdg).unwrap();
+
+        let with_xdg = RuntimePaths::from_home_and_xdg(home.clone(), Some(xdg.clone()));
+        assert_eq!(with_xdg.log_dir, home.join(".local/share/safebox"));
+        assert_eq!(
+            with_xdg.engine_log,
+            home.join(".local/share/safebox/safebox-engine.log")
+        );
+        assert_eq!(with_xdg.runtime_dir, xdg.join("safebox"));
+
+        let missing_xdg =
+            RuntimePaths::from_home_and_xdg(home.clone(), Some(tmp.join("does_not_exist")));
+        assert_eq!(
+            missing_xdg.runtime_dir,
+            home.join(".local/share/safebox/run")
+        );
+
+        let no_xdg = RuntimePaths::from_home_and_xdg(home.clone(), None);
+        assert_eq!(no_xdg.runtime_dir, home.join(".local/share/safebox/run"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

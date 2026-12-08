@@ -3,12 +3,12 @@
 
 use std::env;
 use std::ffi::CString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -24,11 +24,18 @@ const MS_SLAVE: u64 = 1 << 19;
 const MNT_DETACH: i32 = 2;
 const STDIN_FILENO: i32 = 0;
 const X_OK: i32 = 1;
+const SIGHUP_NUM: i32 = 1;
 const SIGINT_NUM: i32 = 2;
 const SIGTERM_NUM: i32 = 15;
 const SIG_ERR: usize = usize::MAX;
 const LOCK_EX: i32 = 2;
 const LOCK_NB: i32 = 4;
+const LOCK_UN: i32 = 8;
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(target_arch = "aarch64")]
+const O_DIRECTORY: i32 = 0o40000;
+#[cfg(not(target_arch = "aarch64"))]
+const O_DIRECTORY: i32 = 0o200000;
 #[cfg(target_arch = "aarch64")]
 const O_NOFOLLOW: i32 = 0o100000;
 #[cfg(not(target_arch = "aarch64"))]
@@ -58,11 +65,128 @@ extern "C" fn on_c_signal(sig: i32) {
 
 fn install_signal_handlers() {
     RECEIVED_SIGNAL.store(0, Ordering::SeqCst);
-    for sig in [SIGINT_NUM, SIGTERM_NUM] {
+    for sig in [SIGHUP_NUM, SIGINT_NUM, SIGTERM_NUM] {
         let prev = unsafe { signal(sig, on_c_signal as *const () as usize) };
         if prev == SIG_ERR {
             print_warn(&format!("Sinyal ({sig}) işleyicisi kurulamadı."));
         }
+    }
+}
+
+fn signal_exit_code(sig: i32) -> i32 {
+    match sig {
+        SIGHUP_NUM => 129,
+        SIGINT_NUM => 130,
+        SIGTERM_NUM => 143,
+        other if other > 0 => 128 + other,
+        _ => 1,
+    }
+}
+
+/// Platform abstraction allowing security-critical setup paths to be unit-tested without root or debootstrap.
+trait SetupPlatform {
+    fn current_euid(&self) -> u32;
+    fn is_root_user(&self) -> bool;
+    fn stdin_is_tty(&self) -> bool;
+    fn find_in_path(&self, bin: &str) -> bool;
+    fn aborted_signal(&self) -> Option<i32>;
+    fn install_signals(&self);
+    fn bind_mount(&self, source: &Path, target: &Path) -> io::Result<()>;
+    fn mountinfo_path(&self) -> PathBuf;
+    fn unmount_target(&self, target: &Path) -> Result<(), String>;
+    fn run_command(
+        &self,
+        prog: &str,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Result<(), String>;
+    fn chroot_version_check(&self, rootfs: &str, bin: &str) -> bool;
+    fn read_host_resolv_conf(&self) -> io::Result<Vec<u8>>;
+    fn dir_human_size(&self, path: &Path) -> String;
+}
+
+struct RealPlatform;
+
+static REAL_PLATFORM: RealPlatform = RealPlatform;
+
+impl SetupPlatform for RealPlatform {
+    fn current_euid(&self) -> u32 {
+        unsafe { geteuid() }
+    }
+
+    fn is_root_user(&self) -> bool {
+        self.current_euid() == 0
+    }
+
+    fn stdin_is_tty(&self) -> bool {
+        unsafe { isatty(STDIN_FILENO) == 1 }
+    }
+
+    fn find_in_path(&self, bin: &str) -> bool {
+        find_in_path(bin)
+    }
+
+    fn aborted_signal(&self) -> Option<i32> {
+        let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
+        if sig == 0 {
+            None
+        } else {
+            Some(sig)
+        }
+    }
+
+    fn install_signals(&self) {
+        install_signal_handlers();
+    }
+
+    fn bind_mount(&self, source: &Path, target: &Path) -> io::Result<()> {
+        bind_mount(source, target)
+    }
+
+    fn mountinfo_path(&self) -> PathBuf {
+        PathBuf::from("/proc/self/mountinfo")
+    }
+
+    fn unmount_target(&self, target: &Path) -> Result<(), String> {
+        let Ok(cstr) = CString::new(target.as_os_str().as_bytes()) else {
+            return Err(format!("Geçersiz mount yolu: {}", target.display()));
+        };
+        let ptr = cstr.as_ptr().cast::<u8>();
+        let rc = unsafe { umount2(ptr, 0) };
+        if rc != 0 {
+            let lazy_rc = unsafe { umount2(ptr, MNT_DETACH) };
+            if lazy_rc != 0 {
+                let err = io::Error::last_os_error();
+                return Err(format!("umount başarısız ({}): {err}", target.display()));
+            }
+        }
+        Ok(())
+    }
+
+    fn run_command(
+        &self,
+        prog: &str,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Result<(), String> {
+        run_checked_cmd_with(prog, args, extra_env, self)
+    }
+
+    fn chroot_version_check(&self, rootfs: &str, bin: &str) -> bool {
+        let st = Command::new("chroot")
+            .args([rootfs, bin, "--version"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        matches!(st, Ok(s) if s.success())
+    }
+
+    fn read_host_resolv_conf(&self) -> io::Result<Vec<u8>> {
+        fs::read("/etc/resolv.conf")
+    }
+
+    fn dir_human_size(&self, path: &Path) -> String {
+        dir_human_size(path)
     }
 }
 
@@ -113,31 +237,84 @@ struct SetupLock {
 }
 
 impl SetupLock {
+    #[cfg(test)]
     fn acquire(rootfs_dir: &Path) -> Result<Self, String> {
-        let parent = rootfs_dir
-            .parent()
-            .unwrap_or_else(|| Path::new("/var/lib/safebox"));
-        ensure_secure_rootfs_parent(parent)?;
+        Self::acquire_with(rootfs_dir, &REAL_PLATFORM)
+    }
+
+    fn acquire_with(rootfs_dir: &Path, platform: &dyn SetupPlatform) -> Result<Self, String> {
+        let normalized_rootfs = inspect_path_components_no_symlinks(rootfs_dir)?;
+        let Some(parent) = normalized_rootfs.parent() else {
+            return Err("RootFS hedefi için geçerli bir üst dizin belirlenemedi.".into());
+        };
+        if parent.as_os_str().is_empty() {
+            return Err("RootFS üst dizini boş olamaz.".into());
+        }
+        ensure_secure_rootfs_parent_with(parent, platform)?;
+
         let lock_path = parent.join(".safebox-setup.lock");
+        let euid = platform.current_euid();
+        let expected_dev_ino = match fs::symlink_metadata(&lock_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || !meta.is_file()
+                    || meta.uid() != euid
+                    || (meta.mode() & 0o022) != 0
+                {
+                    return Err(format!(
+                        "Kurulum kilidi türü, sahibi veya izinleri güvenli değil: {}",
+                        lock_path.display()
+                    ));
+                }
+                Some((meta.dev(), meta.ino()))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(format!(
+                    "Kurulum kilidi denetlenemedi ({}): {e}",
+                    lock_path.display()
+                ));
+            }
+        };
+
         let file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .custom_flags(O_NOFOLLOW)
+            .mode(0o600)
+            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
             .open(&lock_path)
             .map_err(|e| format!("Kurulum kilidi açılamadı ({}): {e}", lock_path.display()))?;
         let metadata = file
             .metadata()
             .map_err(|e| format!("Kurulum kilidi denetlenemedi: {e}"))?;
         if !metadata.is_file()
-            || metadata.uid() != unsafe { geteuid() }
-            || metadata.mode() & 0o022 != 0
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != euid
+            || (metadata.mode() & 0o022) != 0
         {
             return Err(format!(
                 "Kurulum kilidi sahibi veya izinleri güvenli değil: {}",
                 lock_path.display()
             ));
+        }
+        if let Some(expected) = expected_dev_ino {
+            if (metadata.dev(), metadata.ino()) != expected {
+                return Err(format!(
+                    "Kurulum kilidi açılış sırasında değişti (TOCTOU): {}",
+                    lock_path.display()
+                ));
+            }
+        }
+        if (metadata.mode() & 0o777) != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    format!(
+                        "Kurulum kilidi izinleri (0600) sabitlenemedi ({}): {e}",
+                        lock_path.display()
+                    )
+                })?;
         }
         let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
         if rc != 0 {
@@ -157,7 +334,7 @@ impl SetupLock {
 impl Drop for SetupLock {
     fn drop(&mut self) {
         unsafe {
-            let _ = flock(self._file.as_raw_fd(), 8);
+            let _ = flock(self._file.as_raw_fd(), LOCK_UN);
         }
     }
 }
@@ -225,12 +402,10 @@ where
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
-    use std::path::Component;
     let mut parts: Vec<std::ffi::OsString> = Vec::new();
     for comp in path.components() {
         match comp {
-            Component::RootDir => {}
-            Component::CurDir => {}
+            Component::RootDir | Component::CurDir => {}
             Component::ParentDir => {
                 parts.pop();
             }
@@ -245,87 +420,116 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     out
 }
 
-fn normalize_target_path(path: &Path) -> Result<PathBuf, String> {
+fn to_absolute_path(path: &Path) -> Result<PathBuf, String> {
     if path.as_os_str().is_empty() {
         return Err("--rootfs yolu boş olamaz.".into());
     }
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
+    if path.as_os_str().as_bytes().contains(&0) {
+        return Err("Yol geçersiz NUL karakteri içeriyor.".into());
+    }
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
     } else {
-        env::current_dir()
+        Ok(env::current_dir()
             .map_err(|e| format!("Geçerli çalışma dizini alınamadı: {e}"))?
-            .join(path)
-    };
-    let lexical = lexical_normalize(&abs);
+            .join(path))
+    }
+}
 
-    // Also resolve symlinks on the longest existing ancestor so symlinked system dirs are caught.
-    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = lexical.as_path();
-    while !cur.exists() && fs::symlink_metadata(cur).is_err() {
-        let Some(name) = cur.file_name() else {
-            break;
-        };
-        suffix.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            break;
-        };
-        cur = parent;
+fn check_existing_dir_component(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(format!(
+                    "RootFS yolundaki sembolik bağlantı reddedildi: {}",
+                    path.display()
+                ));
+            }
+            if !metadata.is_dir() {
+                return Err(format!(
+                    "RootFS yolundaki bileşen bir dizin değil: {}",
+                    path.display()
+                ));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!(
+            "RootFS yol bileşeni denetlenemedi ({}): {e}",
+            path.display()
+        )),
+    }
+}
+
+/// Inspects every component of `path` (before and after lexical `..` resolution) and verifies
+/// that no existing component is a symlink or non-directory, and that the deepest existing
+/// ancestor canonicalizes identically to itself (no hidden symlink bypass).
+fn inspect_path_components_no_symlinks(path: &Path) -> Result<PathBuf, String> {
+    let abs = to_absolute_path(path)?;
+    let mut current = PathBuf::from("/");
+    for component in abs.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                current.pop();
+            }
+            Component::Normal(name) => {
+                current.push(name);
+                let _ = check_existing_dir_component(&current)?;
+            }
+            Component::Prefix(_) => {
+                return Err("RootFS yolu geçersiz bir platform öneki içeriyor.".into());
+            }
+        }
     }
 
-    if cur.exists() {
-        if let Ok(mut resolved) = fs::canonicalize(cur) {
-            for seg in suffix.iter().rev() {
-                resolved.push(seg);
+    let lexical = lexical_normalize(&abs);
+    let mut prefix = PathBuf::from("/");
+    let mut deepest_existing = PathBuf::from("/");
+    for component in lexical.components() {
+        if let Component::Normal(name) = component {
+            prefix.push(name);
+            if check_existing_dir_component(&prefix)? {
+                deepest_existing = prefix.clone();
             }
-            return Ok(lexical_normalize(&resolved));
         }
+    }
+
+    let canonical = fs::canonicalize(&deepest_existing).map_err(|e| {
+        format!(
+            "RootFS ata dizini doğrulanamadı ({}): {e}",
+            deepest_existing.display()
+        )
+    })?;
+    if canonical != deepest_existing {
+        return Err(format!(
+            "RootFS yolundaki sembolik bağlantı/takma ad reddedildi: {} -> {}",
+            deepest_existing.display(),
+            canonical.display()
+        ));
     }
 
     Ok(lexical)
 }
 
-fn reject_symlink_components(path: &Path) -> Result<(), String> {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        env::current_dir()
-            .map_err(|e| format!("Geçerli çalışma dizini alınamadı: {e}"))?
-            .join(path)
-    };
-    let mut current = PathBuf::from("/");
-    for component in abs.components() {
-        match component {
-            std::path::Component::RootDir | std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                current.pop();
-            }
-            std::path::Component::Normal(name) => {
-                current.push(name);
-                if let Ok(metadata) = fs::symlink_metadata(&current) {
-                    if metadata.file_type().is_symlink() {
-                        return Err(format!(
-                            "RootFS yolundaki sembolik bağlantı reddedildi: {}",
-                            current.display()
-                        ));
-                    }
-                }
-            }
-            std::path::Component::Prefix(_) => {
-                return Err("RootFS yolu geçersiz bir platform öneki içeriyor.".into());
-            }
-        }
-    }
-    Ok(())
+fn open_dir_nofollow(path: &Path) -> Result<File, String> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("Dizin güvenle açılamadı ({}): {e}", path.display()))
 }
 
-fn verify_secure_parent_dir(path: &Path) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|e| format!("RootFS üst dizini denetlenemedi ({}): {e}", path.display()))?;
+fn verify_parent_metadata(
+    metadata: &fs::Metadata,
+    path: &Path,
+    expected_uid: u32,
+) -> Result<(), String> {
     let owner = metadata.uid();
     let mode = metadata.mode();
-    let allowed_owner = owner == 0 || owner == unsafe { geteuid() };
-    let writable_by_others = mode & 0o022 != 0;
-    let safe_sticky_dir = owner == 0 && mode & 0o1000 != 0;
+    let allowed_owner = owner == 0 || owner == expected_uid;
+    let writable_by_others = (mode & 0o022) != 0;
+    let safe_sticky_dir = owner == 0 && (mode & 0o1000) != 0;
     if !metadata.is_dir()
         || metadata.file_type().is_symlink()
         || !allowed_owner
@@ -339,31 +543,54 @@ fn verify_secure_parent_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn verify_secure_parent_dir_with(path: &Path, platform: &dyn SetupPlatform) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|e| format!("RootFS üst dizini denetlenemedi ({}): {e}", path.display()))?;
+    verify_parent_metadata(&metadata, path, platform.current_euid())
+}
+
+#[cfg(test)]
 fn ensure_secure_rootfs_parent(parent: &Path) -> Result<(), String> {
-    reject_symlink_components(parent)?;
-    let normalized = normalize_target_path(parent)?;
+    ensure_secure_rootfs_parent_with(parent, &REAL_PLATFORM)
+}
+
+fn ensure_secure_rootfs_parent_with(
+    parent: &Path,
+    platform: &dyn SetupPlatform,
+) -> Result<(), String> {
+    let normalized = inspect_path_components_no_symlinks(parent)?;
     let mut current = PathBuf::from("/");
     for component in normalized.components() {
-        if let std::path::Component::Normal(name) = component {
+        if let Component::Normal(name) = component {
             current.push(name);
             match fs::symlink_metadata(&current) {
-                Ok(_) => verify_secure_parent_dir(&current)?,
+                Ok(_) => verify_secure_parent_dir_with(&current, platform)?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    fs::create_dir(&current).map_err(|e| {
-                        format!(
-                            "RootFS üst dizini oluşturulamadı ({}): {e}",
-                            current.display()
-                        )
-                    })?;
-                    fs::set_permissions(&current, fs::Permissions::from_mode(0o755)).map_err(
-                        |e| {
+                    DirBuilder::new()
+                        .mode(0o755)
+                        .create(&current)
+                        .map_err(|e| {
+                            format!(
+                                "RootFS üst dizini oluşturulamadı ({}): {e}",
+                                current.display()
+                            )
+                        })?;
+                    let dir_fd = open_dir_nofollow(&current)?;
+                    dir_fd
+                        .set_permissions(fs::Permissions::from_mode(0o755))
+                        .map_err(|e| {
                             format!(
                                 "RootFS üst dizini izinleri ayarlanamadı ({}): {e}",
                                 current.display()
                             )
-                        },
-                    )?;
-                    verify_secure_parent_dir(&current)?;
+                        })?;
+                    let fd_meta = dir_fd.metadata().map_err(|e| {
+                        format!(
+                            "RootFS üst dizini denetlenemedi ({}): {e}",
+                            current.display()
+                        )
+                    })?;
+                    verify_parent_metadata(&fd_meta, &current, platform.current_euid())?;
                 }
                 Err(error) => {
                     return Err(format!(
@@ -377,13 +604,15 @@ fn ensure_secure_rootfs_parent(parent: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_managed_directory(path: &Path) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|e| format!("SafeBox dizini denetlenemedi ({}): {e}", path.display()))?;
+fn verify_managed_metadata(
+    metadata: &fs::Metadata,
+    path: &Path,
+    expected_uid: u32,
+) -> Result<(), String> {
     if !metadata.is_dir()
         || metadata.file_type().is_symlink()
-        || metadata.uid() != unsafe { geteuid() }
-        || metadata.mode() & 0o022 != 0
+        || metadata.uid() != expected_uid
+        || (metadata.mode() & 0o022) != 0
     {
         return Err(format!(
             "SafeBox dizininin türü, sahibi veya izinleri güvenli değil: {}",
@@ -393,53 +622,183 @@ fn verify_managed_directory(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn has_owned_regular_marker(dir: &Path, marker: &str) -> bool {
+fn verify_managed_directory_with(
+    path: &Path,
+    platform: &dyn SetupPlatform,
+) -> Result<fs::Metadata, String> {
+    let _ = inspect_path_components_no_symlinks(path)?;
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|e| format!("SafeBox dizini denetlenemedi ({}): {e}", path.display()))?;
+    verify_managed_metadata(&metadata, path, platform.current_euid())?;
+    Ok(metadata)
+}
+
+fn has_owned_regular_marker_with(dir: &Path, marker: &str, platform: &dyn SetupPlatform) -> bool {
+    if inspect_path_components_no_symlinks(dir).is_err() {
+        return false;
+    }
     fs::symlink_metadata(dir.join(marker))
         .map(|metadata| {
             metadata.is_file()
                 && !metadata.file_type().is_symlink()
-                && metadata.uid() == unsafe { geteuid() }
+                && metadata.uid() == platform.current_euid()
+                && (metadata.mode() & 0o6022) == 0
         })
         .unwrap_or(false)
 }
 
+fn write_owned_marker_with(
+    dir: &Path,
+    marker: &str,
+    mode: u32,
+    platform: &dyn SetupPlatform,
+) -> Result<(), String> {
+    let _ = verify_managed_directory_with(dir, platform)?;
+    let marker_path = dir.join(marker);
+    let euid = platform.current_euid();
+    let expected_dev_ino = match fs::symlink_metadata(&marker_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || meta.uid() != euid
+                || (meta.mode() & 0o6022) != 0
+            {
+                return Err(format!(
+                    "SafeBox işaret dosyası güvenli değil: {}",
+                    marker_path.display()
+                ));
+            }
+            Some((meta.dev(), meta.ino()))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!(
+                "SafeBox işaret dosyası denetlenemedi ({}): {e}",
+                marker_path.display()
+            ));
+        }
+    };
+
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(mode)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(&marker_path)
+        .map_err(|e| {
+            format!(
+                "SafeBox işaret dosyası yazılamadı ({}): {e}",
+                marker_path.display()
+            )
+        })?;
+    let meta = file.metadata().map_err(|e| {
+        format!(
+            "SafeBox işaret dosyası doğrulanamadı ({}): {e}",
+            marker_path.display()
+        )
+    })?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.uid() != euid {
+        return Err(format!(
+            "SafeBox işaret dosyası türü veya sahibi güvenli değil: {}",
+            marker_path.display()
+        ));
+    }
+    if let Some(expected) = expected_dev_ino {
+        if (meta.dev(), meta.ino()) != expected {
+            return Err(format!(
+                "SafeBox işaret dosyası yazım sırasında değişti: {}",
+                marker_path.display()
+            ));
+        }
+    }
+    file.set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(|e| {
+            format!(
+                "SafeBox işaret dosyası izinleri ayarlanamadı ({}): {e}",
+                marker_path.display()
+            )
+        })?;
+    file.write_all(b"").map_err(|e| {
+        format!(
+            "SafeBox işaret dosyası yazılamadı ({}): {e}",
+            marker_path.display()
+        )
+    })
+}
+
+#[cfg(test)]
 fn create_private_tmp_dir(path: &Path) -> Result<(), String> {
-    fs::create_dir(path).map_err(|e| {
+    create_private_tmp_dir_with(path, &REAL_PLATFORM)
+}
+
+fn create_private_tmp_dir_with(path: &Path, platform: &dyn SetupPlatform) -> Result<(), String> {
+    let normalized = inspect_path_components_no_symlinks(path)?;
+    DirBuilder::new()
+        .mode(0o755)
+        .create(&normalized)
+        .map_err(|e| {
+            format!(
+                "Geçici RootFS dizini oluşturulamadı ({}): {e}",
+                normalized.display()
+            )
+        })?;
+    let dir_fd = open_dir_nofollow(&normalized)?;
+    dir_fd
+        .set_permissions(fs::Permissions::from_mode(0o755))
+        .map_err(|e| {
+            format!(
+                "Geçici RootFS izinleri ayarlanamadı ({}): {e}",
+                normalized.display()
+            )
+        })?;
+    let fd_meta = dir_fd.metadata().map_err(|e| {
         format!(
-            "Geçici RootFS dizini oluşturulamadı ({}): {e}",
-            path.display()
+            "Geçici RootFS denetlenemedi ({}): {e}",
+            normalized.display()
         )
     })?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|e| {
-        format!(
-            "Geçici RootFS izinleri ayarlanamadı ({}): {e}",
-            path.display()
-        )
-    })?;
-    verify_managed_directory(path)
+    verify_managed_metadata(&fd_meta, &normalized, platform.current_euid())
 }
 
 fn is_forbidden_system_path(normalized: &Path) -> bool {
     const EXACT_FORBIDDEN: &[&str] = &[
         "/",
         "/home",
+        "/lost+found",
         "/mnt",
         "/media",
         "/opt",
-        "/root",
         "/run",
         "/snap",
         "/srv",
         "/tmp",
         "/var",
+        "/var/backups",
         "/var/cache",
         "/var/lib",
         "/var/log",
+        "/var/mail",
+        "/var/spool",
         "/var/tmp",
     ];
     const TREE_FORBIDDEN: &[&str] = &[
-        "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/proc", "/sbin", "/sys",
+        "/bin",
+        "/boot",
+        "/dev",
+        "/efi",
+        "/etc",
+        "/lib",
+        "/lib32",
+        "/lib64",
+        "/libx32",
+        "/proc",
+        "/root",
+        "/sbin",
+        "/sys",
         "/usr",
+        "/var/lock",
+        "/var/run",
     ];
 
     if EXACT_FORBIDDEN.iter().any(|p| normalized == Path::new(p)) {
@@ -451,8 +810,7 @@ fn is_forbidden_system_path(normalized: &Path) -> bool {
 }
 
 fn validate_safe_rootfs_target(path: &Path) -> Result<PathBuf, String> {
-    reject_symlink_components(path)?;
-    let normalized = normalize_target_path(path)?;
+    let normalized = inspect_path_components_no_symlinks(path)?;
     if is_forbidden_system_path(&normalized) {
         return Err(format!(
             "Güvenlik gereği kritik sistem dizini hedef olarak kullanılamaz: {}",
@@ -462,30 +820,134 @@ fn validate_safe_rootfs_target(path: &Path) -> Result<PathBuf, String> {
     Ok(normalized)
 }
 
-fn dir_is_safe_to_remove_as_incomplete(dir: &Path) -> Result<bool, String> {
+fn ensure_no_mountpoints_under(dir: &Path, mountinfo_path: &Path) -> Result<(), String> {
+    let active = try_find_mountpoints_under(dir, mountinfo_path)?;
+    if let Some(first) = active.first() {
+        return Err(format!(
+            "{} altında aktif bağlama noktası (mount) tespit edildi; silme/taşıma iptal edildi: {}",
+            dir.display(),
+            first.display()
+        ));
+    }
+    Ok(())
+}
+
+fn dir_is_safe_to_remove_as_incomplete_with(
+    dir: &Path,
+    platform: &dyn SetupPlatform,
+) -> Result<bool, String> {
     let markers = [COMPLETE_MARKER, IN_PROGRESS_MARKER];
-    if markers.iter().any(|m| has_owned_regular_marker(dir, m)) {
+    if markers
+        .iter()
+        .any(|m| has_owned_regular_marker_with(dir, m, platform))
+    {
         return Ok(true);
     }
     let mut entries =
         fs::read_dir(dir).map_err(|e| format!("Hedef dizin okunamadı ({}): {e}", dir.display()))?;
-    Ok(entries.next().is_none())
+    match entries.next() {
+        None => Ok(true),
+        Some(Ok(_)) => Ok(false),
+        Some(Err(e)) => Err(format!(
+            "Hedef dizin içeriği okunamadı ({}): {e}",
+            dir.display()
+        )),
+    }
 }
 
+#[cfg(test)]
 fn remove_incomplete_target_dir(dir: &Path) -> Result<(), String> {
-    verify_managed_directory(dir)?;
-    if !dir_is_safe_to_remove_as_incomplete(dir)? {
+    remove_incomplete_target_dir_with(dir, &REAL_PLATFORM)
+}
+
+fn remove_incomplete_target_dir_with(
+    dir: &Path,
+    platform: &dyn SetupPlatform,
+) -> Result<(), String> {
+    let normalized = inspect_path_components_no_symlinks(dir)?;
+    if is_forbidden_system_path(&normalized) {
         return Err(format!(
-            "Hedef dizin ({}) boş değil ve SafeBox kurulumuna ait bir işaret dosyası içermiyor. Veri kaybını önlemek için silme işlemi iptal edildi.",
-            dir.display()
+            "Kritik sistem dizini silinemez: {}",
+            normalized.display()
         ));
     }
-    fs::remove_dir_all(dir).map_err(|e| {
+    let pre_meta = verify_managed_directory_with(&normalized, platform)?;
+    ensure_no_mountpoints_under(&normalized, &platform.mountinfo_path())?;
+    if !dir_is_safe_to_remove_as_incomplete_with(&normalized, platform)? {
+        return Err(format!(
+            "Hedef dizin ({}) boş değil ve SafeBox kurulumuna ait bir işaret dosyası içermiyor. Veri kaybını önlemek için silme işlemi iptal edildi.",
+            normalized.display()
+        ));
+    }
+    {
+        let dir_fd = open_dir_nofollow(&normalized)?;
+        let fd_meta = dir_fd
+            .metadata()
+            .map_err(|e| format!("Hedef dizin doğrulanamadı ({}): {e}", normalized.display()))?;
+        verify_managed_metadata(&fd_meta, &normalized, platform.current_euid())?;
+        if (fd_meta.dev(), fd_meta.ino()) != (pre_meta.dev(), pre_meta.ino()) {
+            return Err(format!(
+                "Hedef dizin silme öncesi değişti (TOCTOU): {}",
+                normalized.display()
+            ));
+        }
+    }
+    fs::remove_dir_all(&normalized).map_err(|e| {
         format!(
             "Tamamlanmamış rootfs temizlenemedi ({}): {e}",
-            dir.display()
+            normalized.display()
         )
     })
+}
+
+fn validate_old_rootfs_backup(old_dir: &Path, platform: &dyn SetupPlatform) -> Result<(), String> {
+    let normalized = inspect_path_components_no_symlinks(old_dir)?;
+    let _ = verify_managed_directory_with(&normalized, platform)?;
+    ensure_no_mountpoints_under(&normalized, &platform.mountinfo_path())?;
+    match fs::symlink_metadata(normalized.join(IN_PROGRESS_MARKER)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            return Err(format!(
+                "Eski RootFS yedeği ({}) yarım kalmış kurulum işareti içeriyor; bozuk yedek geri yüklenmeyecek ve silinmeyecek.",
+                normalized.display()
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "Eski RootFS yedeği denetlenemedi ({}): {e}",
+                normalized.display()
+            ));
+        }
+    }
+    if !has_owned_regular_marker_with(&normalized, COMPLETE_MARKER, platform) {
+        return Err(format!(
+            "Mevcut .old dizini ({}) doğrulanmış SafeBox RootFS yedeği değil; kullanıcı verisini korumak için dokunulmadı.",
+            normalized.display()
+        ));
+    }
+    Ok(())
+}
+
+fn safe_remove_verified_old_backup(
+    old_dir: &Path,
+    platform: &dyn SetupPlatform,
+) -> Result<(), String> {
+    validate_old_rootfs_backup(old_dir, platform)?;
+    let pre_meta = verify_managed_directory_with(old_dir, platform)?;
+    {
+        let dir_fd = open_dir_nofollow(old_dir)?;
+        let fd_meta = dir_fd
+            .metadata()
+            .map_err(|e| format!("Eski yedek doğrulanamadı ({}): {e}", old_dir.display()))?;
+        verify_managed_metadata(&fd_meta, old_dir, platform.current_euid())?;
+        if (fd_meta.dev(), fd_meta.ino()) != (pre_meta.dev(), pre_meta.ino()) {
+            return Err(format!(
+                "Eski yedek silme öncesi değişti (TOCTOU): {}",
+                old_dir.display()
+            ));
+        }
+    }
+    fs::remove_dir_all(old_dir).map_err(|e| format!("Eski yedek silinemedi: {e}"))
 }
 
 fn format_distro_label(distro: &str) -> String {
@@ -502,39 +964,63 @@ fn format_distro_label(distro: &str) -> String {
 }
 
 fn companion_path(rootfs_dir: &Path, suffix: &str) -> PathBuf {
-    let mut os = rootfs_dir.as_os_str().to_os_string();
+    let normalized = if rootfs_dir.is_absolute() {
+        lexical_normalize(rootfs_dir)
+    } else {
+        rootfs_dir.to_path_buf()
+    };
+    let mut os = normalized.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
 }
 
-struct SetupGuard {
+struct SetupGuard<'a> {
     rootfs_dir: PathBuf,
     rootfs_tmp: PathBuf,
     rootfs_old: PathBuf,
     setup_complete: bool,
     rollback_armed: bool,
     cleaned: bool,
+    platform: &'a dyn SetupPlatform,
 }
 
-impl SetupGuard {
+#[cfg(test)]
+impl SetupGuard<'static> {
     fn new(rootfs_dir: PathBuf) -> Self {
-        let rootfs_tmp = companion_path(&rootfs_dir, ".tmp");
-        let rootfs_old = companion_path(&rootfs_dir, ".old");
+        Self::new_with(rootfs_dir, &REAL_PLATFORM)
+    }
+}
+
+impl<'a> SetupGuard<'a> {
+    fn new_with(rootfs_dir: PathBuf, platform: &'a dyn SetupPlatform) -> Self {
+        let normalized_dir = if rootfs_dir.is_absolute() {
+            lexical_normalize(&rootfs_dir)
+        } else {
+            rootfs_dir
+        };
+        let rootfs_tmp = companion_path(&normalized_dir, ".tmp");
+        let rootfs_old = companion_path(&normalized_dir, ".old");
         Self {
-            rootfs_dir,
+            rootfs_dir: normalized_dir,
             rootfs_tmp,
             rootfs_old,
             setup_complete: false,
             rollback_armed: false,
             cleaned: false,
+            platform,
         }
     }
 
     fn unmount_rootfs_tmp(&self) -> Result<(), String> {
-        unmount_submounts_under(&self.rootfs_tmp, Path::new("/proc/self/mountinfo"))
+        unmount_submounts_under_with(
+            &self.rootfs_tmp,
+            &self.platform.mountinfo_path(),
+            self.platform,
+        )
     }
 
     fn safe_remove_tmp(&self) -> Result<(), String> {
+        inspect_path_components_no_symlinks(&self.rootfs_tmp)?;
         match fs::symlink_metadata(&self.rootfs_tmp) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
@@ -543,7 +1029,9 @@ impl SetupGuard {
                     self.rootfs_tmp.display()
                 ));
             }
-            Ok(_) => verify_managed_directory(&self.rootfs_tmp)?,
+            Ok(_) => {
+                let _ = verify_managed_directory_with(&self.rootfs_tmp, self.platform)?;
+            }
         }
         if let Err(e) = self.unmount_rootfs_tmp() {
             return Err(format!(
@@ -551,91 +1039,352 @@ impl SetupGuard {
                 self.rootfs_tmp.display()
             ));
         }
-        remove_incomplete_target_dir(&self.rootfs_tmp)
+        remove_incomplete_target_dir_with(&self.rootfs_tmp, self.platform)
     }
 
-    fn cleanup(&mut self) {
+    fn cleanup_report(&mut self) -> Result<(), String> {
         if self.cleaned {
-            return;
+            return Ok(());
         }
         self.cleaned = true;
 
-        if !self.rollback_armed {
-            return;
+        if !self.rollback_armed || self.setup_complete {
+            return Ok(());
         }
 
-        if !self.setup_complete {
-            if let Err(e) = self.safe_remove_tmp() {
-                print_error(&e);
+        let mut errors: Vec<String> = Vec::new();
+        if let Err(e) = self.safe_remove_tmp() {
+            errors.push(e);
+        }
+
+        match fs::symlink_metadata(&self.rootfs_old) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                errors.push(format!(
+                    "Eski yedek denetlenemedi ({}): {e}",
+                    self.rootfs_old.display()
+                ));
             }
-            if verify_managed_directory(&self.rootfs_old).is_ok()
-                && has_owned_regular_marker(&self.rootfs_old, COMPLETE_MARKER)
-                && fs::symlink_metadata(&self.rootfs_dir).is_err()
-            {
-                print_warn("Kurulum başarısız oldu, eski rootfs geri yükleniyor...");
-                if let Err(e) = fs::rename(&self.rootfs_old, &self.rootfs_dir) {
-                    print_error(&format!("Eski rootfs geri yüklenemedi: {e}"));
-                }
+            Ok(_) => match validate_old_rootfs_backup(&self.rootfs_old, self.platform) {
+                Err(e) => errors.push(e),
+                Ok(()) => match fs::symlink_metadata(&self.rootfs_dir) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        if let Err(e) = inspect_path_components_no_symlinks(&self.rootfs_dir) {
+                            errors.push(e);
+                        } else {
+                            print_warn("Kurulum başarısız oldu, eski rootfs geri yükleniyor...");
+                            if let Err(e) = fs::rename(&self.rootfs_old, &self.rootfs_dir) {
+                                errors.push(format!("Eski rootfs geri yüklenemedi: {e}"));
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        if has_owned_regular_marker_with(
+                            &self.rootfs_dir,
+                            COMPLETE_MARKER,
+                            self.platform,
+                        ) {
+                            print_info(&format!(
+                                "Mevcut çalışan RootFS korundu ({}); .old yedeğine dokunulmadı.",
+                                self.rootfs_dir.display()
+                            ));
+                        } else {
+                            errors.push(format!(
+                                "Hedef yol ({}) zaten mevcut olduğundan .old yedeği üzerine taşınmadı ve korundu.",
+                                self.rootfs_dir.display()
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        errors.push(format!(
+                            "Hedef yol denetlenemedi ({}): {e}",
+                            self.rootfs_dir.display()
+                        ));
+                    }
+                },
+            },
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join(" | "))
+        }
+    }
+
+    fn cleanup(&mut self) {
+        if let Err(e) = self.cleanup_report() {
+            for part in e.split(" | ") {
+                print_error(part);
             }
         }
     }
 }
 
-impl Drop for SetupGuard {
+impl Drop for SetupGuard<'_> {
     fn drop(&mut self) {
         self.cleanup();
     }
 }
 
-fn find_mountpoints_under(root: &Path, mountinfo_path: &Path) -> Vec<PathBuf> {
-    let Ok(content) = fs::read_to_string(mountinfo_path) else {
-        return Vec::new();
+#[derive(Debug, Clone)]
+struct MountEntry {
+    mount_id: u64,
+    parent_id: u64,
+    path: PathBuf,
+    line_index: usize,
+}
+
+fn try_find_mountpoints_under(root: &Path, mountinfo_path: &Path) -> Result<Vec<PathBuf>, String> {
+    let content = fs::read_to_string(mountinfo_path).map_err(|e| {
+        format!(
+            "Bağlama tablosu okunamadı ({}); güvenlik nedeniyle işlem durduruldu: {e}",
+            mountinfo_path.display()
+        )
+    })?;
+    let normalized_root = if root.is_absolute() {
+        lexical_normalize(root)
+    } else {
+        root.to_path_buf()
     };
-    let mut found = Vec::new();
-    for line in content.lines() {
+    let mut entries: Vec<MountEntry> = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() >= 5 {
+            let mount_id = parts[0].parse::<u64>().unwrap_or(idx as u64);
+            let parent_id = parts[1].parse::<u64>().unwrap_or(0);
             let mp = decode_mountinfo_path(parts[4]);
             let mp_path = PathBuf::from(&mp);
-            if mp_path.starts_with(root) {
-                found.push(mp_path);
+            if mp_path.starts_with(&normalized_root) {
+                entries.push(MountEntry {
+                    mount_id,
+                    parent_id,
+                    path: mp_path,
+                    line_index: idx,
+                });
             }
         }
     }
-    // Unmount deepest child mounts first (e.g. dev/pts before dev); do NOT dedup
-    // so stacked mounts at identical paths are all popped cleanly.
-    found.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
-    found
+    // Order deepest path components first (breaking depth ties by length then newest mountinfo entry),
+    // and ensure parent_id dependencies are never ordered ahead of their children.
+    entries.sort_by_key(|e| {
+        (
+            std::cmp::Reverse(e.path.components().count()),
+            std::cmp::Reverse(e.path.as_os_str().len()),
+            std::cmp::Reverse(e.line_index),
+        )
+    });
+
+    // Topological refinement so a child mount (parent_id -> mount_id) always precedes its parent.
+    let mut changed = true;
+    let mut passes = 0usize;
+    while changed && passes <= entries.len() {
+        changed = false;
+        passes += 1;
+        for i in 0..entries.len() {
+            for j in (i + 1)..entries.len() {
+                if entries[j].parent_id == entries[i].mount_id
+                    && entries[j].mount_id != entries[i].mount_id
+                {
+                    let child = entries.remove(j);
+                    entries.insert(i, child);
+                    changed = true;
+                    break;
+                }
+            }
+            if changed {
+                break;
+            }
+        }
+    }
+
+    Ok(entries.into_iter().map(|e| e.path).collect())
+}
+
+#[cfg(test)]
+fn find_mountpoints_under(root: &Path, mountinfo_path: &Path) -> Vec<PathBuf> {
+    try_find_mountpoints_under(root, mountinfo_path).unwrap_or_default()
 }
 
 fn decode_mountinfo_path(raw: &str) -> String {
-    raw.replace("\\040", " ")
-        .replace("\\011", "\t")
-        .replace("\\012", "\n")
-        .replace("\\134", "\\")
-}
-
-fn unmount_submounts_under(root: &Path, mountinfo_path: &Path) -> Result<(), String> {
-    let targets = find_mountpoints_under(root, mountinfo_path);
-    for target in targets {
-        let Ok(cstr) = CString::new(target.as_os_str().as_bytes()) else {
-            return Err(format!("Geçersiz mount yolu: {}", target.display()));
-        };
-        let ptr = cstr.as_ptr().cast::<u8>();
-        let rc = unsafe { umount2(ptr, 0) };
-        if rc != 0 {
-            let lazy_rc = unsafe { umount2(ptr, MNT_DETACH) };
-            if lazy_rc != 0 {
-                let err = io::Error::last_os_error();
-                return Err(format!("umount başarısız ({}): {err}", target.display()));
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            match &bytes[i + 1..i + 4] {
+                b"040" => {
+                    out.push(b' ');
+                    i += 4;
+                    continue;
+                }
+                b"011" => {
+                    out.push(b'\t');
+                    i += 4;
+                    continue;
+                }
+                b"012" => {
+                    out.push(b'\n');
+                    i += 4;
+                    continue;
+                }
+                b"134" => {
+                    out.push(b'\\');
+                    i += 4;
+                    continue;
+                }
+                _ => {}
             }
         }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn unmount_submounts_under_with(
+    root: &Path,
+    mountinfo_path: &Path,
+    platform: &dyn SetupPlatform,
+) -> Result<(), String> {
+    let targets = try_find_mountpoints_under(root, mountinfo_path)?;
+    for target in targets {
+        platform.unmount_target(&target)?;
+    }
+    let remaining = try_find_mountpoints_under(root, mountinfo_path)?;
+    if let Some(still_mounted) = remaining.first() {
+        return Err(format!(
+            "Bağlama noktası ayrıldıktan sonra hâlâ aktif ({}); silme iptal edildi",
+            still_mounted.display()
+        ));
     }
     Ok(())
 }
 
+fn ensure_subdir_no_symlinks(base: &Path, rel: &Path) -> Result<PathBuf, String> {
+    inspect_path_components_no_symlinks(base)?;
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(format!(
+                                "Geçici kök dizin içinde sembolik bağlantı/geçersiz yol tespit edildi: {}",
+                                cur.display()
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        DirBuilder::new().mode(0o755).create(&cur).map_err(|err| {
+                            format!("Alt dizin oluşturulamadı ({}): {err}", cur.display())
+                        })?;
+                    }
+                    Err(e) => {
+                        return Err(format!("Alt dizin denetlenemedi ({}): {e}", cur.display()));
+                    }
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "Geçersiz göreli alt dizin bileşeni: {}",
+                    rel.display()
+                ));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn write_tmp_regular_file(
+    base: &Path,
+    rel_file: &Path,
+    contents: &[u8],
+    mode: u32,
+    unlink_existing_leaf: bool,
+    platform: &dyn SetupPlatform,
+) -> Result<(), String> {
+    let rel_parent = rel_file.parent().unwrap_or_else(|| Path::new(""));
+    let parent_dir = ensure_subdir_no_symlinks(base, rel_parent)?;
+    let Some(file_name) = rel_file.file_name() else {
+        return Err("Geçersiz dosya yolu.".into());
+    };
+    let dst = parent_dir.join(file_name);
+    if unlink_existing_leaf {
+        match fs::symlink_metadata(&dst) {
+            Ok(m) => {
+                if m.is_dir() {
+                    return Err(format!(
+                        "Beklenen dosya yolunda dizin bulundu: {}",
+                        dst.display()
+                    ));
+                }
+                fs::remove_file(&dst)
+                    .map_err(|e| format!("Hedef dosya değiştirilemedi ({}): {e}", dst.display()))?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "Hedef dosya denetlenemedi ({}): {e}",
+                    dst.display()
+                ));
+            }
+        }
+    }
+    let mut options = OpenOptions::new();
+    if unlink_existing_leaf {
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(true);
+    }
+    let mut file = options
+        .write(true)
+        .mode(mode)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(&dst)
+        .map_err(|e| format!("Dosya yazılamadı ({}): {e}", dst.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Dosya doğrulanamadı ({}): {e}", dst.display()))?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.uid() != platform.current_euid() {
+        return Err(format!(
+            "Yazılan dosyanın türü veya sahibi güvenli değil: {}",
+            dst.display()
+        ));
+    }
+    file.set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("Dosya izinleri ayarlanamadı ({}): {e}", dst.display()))?;
+    file.write_all(contents)
+        .map_err(|e| format!("Dosya içeriği yazılamadı ({}): {e}", dst.display()))
+}
+
 fn bind_mount(source: &Path, target: &Path) -> io::Result<()> {
-    fs::create_dir_all(target)?;
+    let src_meta = fs::metadata(source)?;
+    if !src_meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "mount source is not a directory",
+        ));
+    }
+    inspect_path_components_no_symlinks(target)
+        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+    match fs::symlink_metadata(target) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "mount target is symlink or non-directory",
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            DirBuilder::new().mode(0o755).create(target)?;
+        }
+        Err(e) => return Err(e),
+    }
     let src_c = CString::new(source.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid source path"))?;
     let dst_c = CString::new(target.as_os_str().as_bytes())
@@ -688,25 +1437,27 @@ fn find_in_path(bin: &str) -> bool {
     env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(bin)))
 }
 
+#[cfg(test)]
 fn is_root() -> bool {
-    unsafe { geteuid() == 0 }
+    REAL_PLATFORM.is_root_user()
 }
 
-fn stdin_is_tty() -> bool {
-    unsafe { isatty(STDIN_FILENO) == 1 }
-}
-
-fn check_aborted_signal() -> Result<(), i32> {
-    let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
-    if sig != 0 {
+fn check_aborted_signal_with(platform: &dyn SetupPlatform) -> Result<(), i32> {
+    if let Some(sig) = platform.aborted_signal() {
         print_warn(&format!("Sinyal alındı ({sig}), temizlik yapılıyor..."));
-        return Err(if sig == SIGINT_NUM { 130 } else { 143 });
+        return Err(signal_exit_code(sig));
     }
     Ok(())
 }
 
-fn run_checked_cmd(prog: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Result<(), String> {
-    check_aborted_signal().map_err(|code| format!("İşlem sinyal ile durduruldu (kod {code})"))?;
+fn run_checked_cmd_with(
+    prog: &str,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    platform: &dyn SetupPlatform,
+) -> Result<(), String> {
+    check_aborted_signal_with(platform)
+        .map_err(|code| format!("İşlem sinyal ile durduruldu (kod {code})"))?;
     let mut cmd = Command::new(prog);
     cmd.args(args);
     for (k, v) in extra_env {
@@ -719,7 +1470,7 @@ fn run_checked_cmd(prog: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Res
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                if let Err(code) = check_aborted_signal() {
+                if let Err(code) = check_aborted_signal_with(platform) {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!("İşlem sinyal ile durduruldu (kod {code})"));
@@ -761,7 +1512,15 @@ fn print_help() {
     println!("Kullanım: sudo safebox-setup [-y|--yes] [--rootfs <YOL>] [--distro <SÜRÜM>]");
 }
 
+fn abort_exit_code(platform: &dyn SetupPlatform) -> i32 {
+    platform.aborted_signal().map_or(1, signal_exit_code)
+}
+
 fn run_setup(cfg: SetupConfig) -> i32 {
+    run_setup_with(cfg, &REAL_PLATFORM)
+}
+
+fn run_setup_with(cfg: SetupConfig, platform: &dyn SetupPlatform) -> i32 {
     let rootfs_dir = match validate_safe_rootfs_target(&cfg.rootfs_dir) {
         Ok(p) => p,
         Err(e) => {
@@ -774,35 +1533,96 @@ fn run_setup(cfg: SetupConfig) -> i32 {
         return 1;
     }
 
-    if !is_root() {
+    if !platform.is_root_user() {
         print_error("Bu betik root yetkisi gerektirir!");
         println!("Kullanım: sudo safebox-setup");
         return 1;
     }
 
-    install_signal_handlers();
+    platform.install_signals();
+    if let Err(code) = check_aborted_signal_with(platform) {
+        return code;
+    }
 
-    let _setup_lock = match SetupLock::acquire(&rootfs_dir) {
+    let _setup_lock = match SetupLock::acquire_with(&rootfs_dir, platform) {
         Ok(lock) => lock,
         Err(e) => {
             print_error(&e);
             return 1;
         }
     };
+    if let Err(code) = check_aborted_signal_with(platform) {
+        return code;
+    }
 
-    let rootfs_complete = has_owned_regular_marker(&rootfs_dir, COMPLETE_MARKER);
+    let mut guard = SetupGuard::new_with(rootfs_dir.clone(), platform);
+
+    // Pre-flight inspection of existing target and .old BEFORE starting destructive or long-running work.
+    let rootfs_complete = match fs::symlink_metadata(&rootfs_dir) {
+        Ok(_) => {
+            if let Err(e) = verify_managed_directory_with(&rootfs_dir, platform) {
+                print_error(&e);
+                return 1;
+            }
+            let has_complete =
+                has_owned_regular_marker_with(&rootfs_dir, COMPLETE_MARKER, platform);
+            let has_in_progress = fs::symlink_metadata(rootfs_dir.join(IN_PROGRESS_MARKER)).is_ok();
+            let complete = has_complete && !has_in_progress;
+            if !complete {
+                if let Err(e) = ensure_no_mountpoints_under(&rootfs_dir, &platform.mountinfo_path())
+                {
+                    print_error(&e);
+                    return 1;
+                }
+                match dir_is_safe_to_remove_as_incomplete_with(&rootfs_dir, platform) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        print_error(&format!(
+                            "Hedef dizin ({}) boş değil ve SafeBox kurulumuna ait bir işaret dosyası içermiyor. Veri kaybını önlemek için silme işlemi iptal edildi.",
+                            rootfs_dir.display()
+                        ));
+                        return 1;
+                    }
+                    Err(e) => {
+                        print_error(&e);
+                        return 1;
+                    }
+                }
+            }
+            complete
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => {
+            print_error(&format!(
+                "Hedef dizin denetlenemedi ({}): {e}",
+                rootfs_dir.display()
+            ));
+            return 1;
+        }
+    };
+
+    if fs::symlink_metadata(&guard.rootfs_old).is_ok() {
+        if let Err(e) = validate_old_rootfs_backup(&guard.rootfs_old, platform) {
+            print_error(&e);
+            return 1;
+        }
+    }
+
     if rootfs_complete {
         print_warn(&format!(
             "RootFS zaten mevcut ve tam: {}",
             rootfs_dir.display()
         ));
         if !cfg.auto_yes {
-            if stdin_is_tty() {
+            if platform.stdin_is_tty() {
                 print!("Yeniden oluşturmak istiyor musunuz? [e/H]: ");
                 let _ = io::stdout().flush();
                 let mut input = String::new();
                 let stdin = io::stdin();
                 let _ = stdin.lock().read_line(&mut input);
+                if let Err(code) = check_aborted_signal_with(platform) {
+                    return code;
+                }
                 let trimmed = input.trim();
                 if !matches!(trimmed, "e" | "E" | "y" | "Y") {
                     print_info("Kurulum iptal edildi.");
@@ -817,58 +1637,38 @@ fn run_setup(cfg: SetupConfig) -> i32 {
         }
     }
 
-    let mut guard = SetupGuard::new(rootfs_dir.clone());
+    // Arm rollback only after upfront checks succeed; keep working existing RootFS untouched until swap.
     guard.rollback_armed = true;
 
     if let Err(e) = guard.safe_remove_tmp() {
         print_error(&e);
-        return 1;
+        guard.cleanup();
+        return abort_exit_code(platform);
     }
 
-    if rootfs_complete {
-        print_info("Mevcut rootfs yedekleniyor (.old)...");
-        if fs::symlink_metadata(&guard.rootfs_old).is_ok() {
-            if let Err(e) = verify_managed_directory(&guard.rootfs_old) {
-                print_error(&e);
-                return 1;
-            }
-            if !has_owned_regular_marker(&guard.rootfs_old, COMPLETE_MARKER) {
-                print_error(
-                    "Mevcut .old dizini doğrulanmış RootFS değil; güvenli silme iptal edildi.",
-                );
-                return 1;
-            }
-            if let Err(e) = fs::remove_dir_all(&guard.rootfs_old) {
-                print_error(&format!("Eski yedek silinemedi: {e}"));
-                return 1;
-            }
-        }
-        if let Err(e) = verify_managed_directory(&rootfs_dir) {
+    if !rootfs_complete && fs::symlink_metadata(&rootfs_dir).is_ok() {
+        print_info("Mevcut eksik hedef dizin temizleniyor...");
+        if let Err(e) = remove_incomplete_target_dir_with(&rootfs_dir, platform) {
             print_error(&e);
-            return 1;
-        }
-        if let Err(e) = fs::rename(&rootfs_dir, &guard.rootfs_old) {
-            print_error(&format!("Mevcut rootfs yedeklenemedi: {e}"));
-            return 1;
-        }
-    } else if rootfs_dir.exists() || fs::symlink_metadata(&rootfs_dir).is_ok() {
-        print_info("Mevcut hedef dizin kontrol ediliyor...");
-        if let Err(e) = remove_incomplete_target_dir(&rootfs_dir) {
-            print_error(&e);
-            return 1;
+            guard.cleanup();
+            return abort_exit_code(platform);
         }
     }
 
     // Bağımlılıkları kontrol et
+    if let Err(code) = check_aborted_signal_with(platform) {
+        guard.cleanup();
+        return code;
+    }
     print_info("Bağımlılıklar kontrol ediliyor...");
     let mut missing_deps: Vec<&str> = Vec::new();
-    if !find_in_path("debootstrap") {
+    if !platform.find_in_path("debootstrap") {
         missing_deps.push("debootstrap");
     }
-    if !find_in_path("bwrap") {
+    if !platform.find_in_path("bwrap") {
         missing_deps.push("bubblewrap");
     }
-    if !find_in_path("Xephyr") {
+    if !platform.find_in_path("Xephyr") {
         missing_deps.push("xserver-xephyr");
     }
 
@@ -877,35 +1677,47 @@ fn run_setup(cfg: SetupConfig) -> i32 {
             "Eksik paketler kuruluyor: {}",
             missing_deps.join(" ")
         ));
-        if let Err(e) = run_checked_cmd("apt-get", &["update", "-qq"], &[]) {
+        if let Err(e) = platform.run_command("apt-get", &["update", "-qq"], &[]) {
             print_error(&e);
-            return 1;
+            guard.cleanup();
+            return abort_exit_code(platform);
         }
         let mut install_args = vec!["install", "-y", "-qq"];
         install_args.extend(missing_deps.iter().copied());
-        if let Err(e) = run_checked_cmd(
+        if let Err(e) = platform.run_command(
             "apt-get",
             &install_args,
             &[("DEBIAN_FRONTEND", "noninteractive")],
         ) {
             print_error(&e);
-            return 1;
+            guard.cleanup();
+            return abort_exit_code(platform);
         }
     }
     print_ok("Bağımlılıklar hazır.");
 
     // Aşama 1: Temel sistem (debootstrap)
+    if let Err(code) = check_aborted_signal_with(platform) {
+        guard.cleanup();
+        return code;
+    }
     print_info(
         "RootFS oluşturuluyor — Aşama 1: Temel sistem (bu işlem birkaç dakika sürebilir)...",
     );
-    if let Err(e) = create_private_tmp_dir(&guard.rootfs_tmp) {
+    if let Err(e) = create_private_tmp_dir_with(&guard.rootfs_tmp, platform) {
         print_error(&e);
-        return 1;
+        guard.cleanup();
+        return abort_exit_code(platform);
     }
-    let _ = fs::write(guard.rootfs_tmp.join(IN_PROGRESS_MARKER), b"");
+    if let Err(e) = write_owned_marker_with(&guard.rootfs_tmp, IN_PROGRESS_MARKER, 0o600, platform)
+    {
+        print_error(&e);
+        guard.cleanup();
+        return abort_exit_code(platform);
+    }
 
     let tmp_str = guard.rootfs_tmp.to_string_lossy().into_owned();
-    if let Err(e) = run_checked_cmd(
+    if let Err(e) = platform.run_command(
         "debootstrap",
         &[
             "--variant=minbase",
@@ -917,44 +1729,60 @@ fn run_setup(cfg: SetupConfig) -> i32 {
         &[],
     ) {
         print_error(&e);
-        return 1;
+        guard.cleanup();
+        return abort_exit_code(platform);
     }
     print_ok("Temel sistem oluşturuldu.");
 
     // Aşama 2: Chroot içinde masaüstü ortamı kurulumu
+    if let Err(code) = check_aborted_signal_with(platform) {
+        guard.cleanup();
+        return code;
+    }
     print_info("RootFS oluşturuluyor — Aşama 2: Masaüstü ortamı kuruluyor...");
 
-    let policy_rc = guard.rootfs_tmp.join("usr/sbin/policy-rc.d");
-    if let Some(parent) = policy_rc.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Err(e) = fs::write(&policy_rc, "#!/bin/sh\nexit 101\n") {
+    if let Err(e) = write_tmp_regular_file(
+        &guard.rootfs_tmp,
+        Path::new("usr/sbin/policy-rc.d"),
+        b"#!/bin/sh\nexit 101\n",
+        0o755,
+        true,
+        platform,
+    ) {
         print_error(&format!("policy-rc.d yazılamadı: {e}"));
-        return 1;
+        guard.cleanup();
+        return abort_exit_code(platform);
     }
-    let _ = fs::set_permissions(&policy_rc, fs::Permissions::from_mode(0o755));
 
-    if let Ok(resolv_bytes) = fs::read("/etc/resolv.conf") {
-        let dst_resolv = guard.rootfs_tmp.join("etc/resolv.conf");
-        if let Some(parent) = dst_resolv.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::remove_file(&dst_resolv);
-        if let Err(e) = fs::write(&dst_resolv, resolv_bytes) {
+    if let Ok(resolv_bytes) = platform.read_host_resolv_conf() {
+        if let Err(e) = write_tmp_regular_file(
+            &guard.rootfs_tmp,
+            Path::new("etc/resolv.conf"),
+            &resolv_bytes,
+            0o644,
+            true,
+            platform,
+        ) {
             print_error(&format!("resolv.conf kopyalanamadı: {e}"));
-            return 1;
+            guard.cleanup();
+            return abort_exit_code(platform);
         }
     }
 
     for sub in ["proc", "dev", "sys"] {
+        if let Err(code) = check_aborted_signal_with(platform) {
+            guard.cleanup();
+            return code;
+        }
         let host_dir = PathBuf::from(format!("/{sub}"));
         let target_dir = guard.rootfs_tmp.join(sub);
-        if let Err(e) = bind_mount(&host_dir, &target_dir) {
+        if let Err(e) = platform.bind_mount(&host_dir, &target_dir) {
             print_error(&format!(
                 "{sub} bind-mount başarısız ({}): {e}",
                 target_dir.display()
             ));
-            return 1;
+            guard.cleanup();
+            return abort_exit_code(platform);
         }
     }
 
@@ -964,13 +1792,17 @@ fn run_setup(cfg: SetupConfig) -> i32 {
          deb http://security.ubuntu.com/ubuntu {d}-security main restricted universe multiverse\n",
         d = cfg.distro
     );
-    let apt_sources = guard.rootfs_tmp.join("etc/apt/sources.list");
-    if let Some(parent) = apt_sources.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Err(e) = fs::write(&apt_sources, sources_list) {
+    if let Err(e) = write_tmp_regular_file(
+        &guard.rootfs_tmp,
+        Path::new("etc/apt/sources.list"),
+        sources_list.as_bytes(),
+        0o644,
+        true,
+        platform,
+    ) {
         print_error(&format!("sources.list yazılamadı: {e}"));
-        return 1;
+        guard.cleanup();
+        return abort_exit_code(platform);
     }
 
     let install_script = "\
@@ -984,13 +1816,19 @@ fn run_setup(cfg: SetupConfig) -> i32 {
         apt-get clean\n\
         rm -rf /var/lib/apt/lists/*\n";
 
-    if let Err(e) = run_checked_cmd(
+    if let Err(e) = platform.run_command(
         "chroot",
         &[&tmp_str, "/bin/bash", "-c", install_script],
         &[],
     ) {
         print_error(&e);
-        return 1;
+        guard.cleanup();
+        return abort_exit_code(platform);
+    }
+
+    if let Err(code) = check_aborted_signal_with(platform) {
+        guard.cleanup();
+        return code;
     }
 
     print_info("Cinnamon bileşenleri doğrulanıyor...");
@@ -1018,16 +1856,12 @@ fn run_setup(cfg: SetupConfig) -> i32 {
             missing_bins.join(" ")
         ));
         print_error("Kurulum başarısız oldu!");
+        guard.cleanup();
         return 1;
     }
 
     for ver_bin in ["cinnamon-session", "cinnamon", "nemo"] {
-        let st = Command::new("chroot")
-            .args([&tmp_str, ver_bin, "--version"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if !matches!(st, Ok(s) if s.success()) {
+        if !platform.chroot_version_check(&tmp_str, ver_bin) {
             print_warn(&format!(
                 "{ver_bin} sürüm sorgusu başarısız (Display eksikliği olabilir)"
             ));
@@ -1036,7 +1870,7 @@ fn run_setup(cfg: SetupConfig) -> i32 {
     print_ok("Tüm Cinnamon bileşenleri başarıyla kuruldu ve çalıştırılabilir durumda.");
 
     print_info("Türkçe dil desteği ayarlanıyor...");
-    if let Err(e) = run_checked_cmd(
+    if let Err(e) = platform.run_command(
         "chroot",
         &[
             &tmp_str,
@@ -1047,14 +1881,15 @@ fn run_setup(cfg: SetupConfig) -> i32 {
         &[],
     ) {
         print_warn(&e);
-        if check_aborted_signal().is_err() {
-            return 1;
+        if let Err(code) = check_aborted_signal_with(platform) {
+            guard.cleanup();
+            return code;
         }
     }
     print_ok("Dil desteği ayarlandı.");
 
     print_info("Gereksiz dosyalar temizleniyor...");
-    if let Err(e) = run_checked_cmd(
+    if let Err(e) = platform.run_command(
         "chroot",
         &[
             &tmp_str,
@@ -1065,50 +1900,138 @@ fn run_setup(cfg: SetupConfig) -> i32 {
         &[],
     ) {
         print_error(&e);
-        return 1;
+        guard.cleanup();
+        return abort_exit_code(platform);
     }
     print_ok("Temizlik tamamlandı.");
 
-    let _ = fs::remove_file(&policy_rc);
+    let policy_rc = guard.rootfs_tmp.join("usr/sbin/policy-rc.d");
+    if let Err(e) = inspect_path_components_no_symlinks(&guard.rootfs_tmp.join("usr/sbin")) {
+        print_error(&format!("policy-rc.d dizini güvenli değil: {e}"));
+        guard.cleanup();
+        return 1;
+    }
+    if let Err(e) = fs::remove_file(&policy_rc) {
+        if e.kind() != io::ErrorKind::NotFound {
+            print_error(&format!("policy-rc.d kaldırılamadı: {e}"));
+            guard.cleanup();
+            return 1;
+        }
+    }
     if let Err(e) = guard.unmount_rootfs_tmp() {
         print_error(&e);
+        guard.cleanup();
         return 1;
     }
     print_ok("Masaüstü ortamı kuruldu.");
 
-    let _ = fs::remove_file(guard.rootfs_tmp.join(IN_PROGRESS_MARKER));
-    if let Err(e) = fs::write(guard.rootfs_tmp.join(COMPLETE_MARKER), b"") {
-        print_error(&format!("Tamamlama bayrağı yazılamadı: {e}"));
+    if let Err(e) = verify_managed_directory_with(&guard.rootfs_tmp, platform) {
+        print_error(&e);
+        guard.cleanup();
         return 1;
     }
-
-    if fs::symlink_metadata(&rootfs_dir).is_ok() {
-        if let Err(e) = remove_incomplete_target_dir(&rootfs_dir) {
-            print_error(&e);
+    let in_progress_path = guard.rootfs_tmp.join(IN_PROGRESS_MARKER);
+    if let Err(e) = fs::remove_file(&in_progress_path) {
+        if e.kind() != io::ErrorKind::NotFound {
+            print_error(&format!("Geçici bayrak kaldırılamadı: {e}"));
+            guard.cleanup();
             return 1;
         }
     }
+    if let Err(e) = write_owned_marker_with(&guard.rootfs_tmp, COMPLETE_MARKER, 0o644, platform) {
+        print_error(&format!("Tamamlama bayrağı yazılamadı: {e}"));
+        guard.cleanup();
+        return 1;
+    }
+
+    // Re-check signals & security invariants before performing the atomic swap over target.
+    if let Err(code) = check_aborted_signal_with(platform) {
+        guard.cleanup();
+        return code;
+    }
+    if let Err(e) = validate_safe_rootfs_target(&rootfs_dir) {
+        print_error(&e);
+        guard.cleanup();
+        return 1;
+    }
+    if let Err(e) = verify_managed_directory_with(&guard.rootfs_tmp, platform) {
+        print_error(&e);
+        guard.cleanup();
+        return 1;
+    }
+
+    match fs::symlink_metadata(&rootfs_dir) {
+        Ok(_) => {
+            if let Err(e) = verify_managed_directory_with(&rootfs_dir, platform) {
+                print_error(&e);
+                guard.cleanup();
+                return 1;
+            }
+            if has_owned_regular_marker_with(&rootfs_dir, COMPLETE_MARKER, platform)
+                && fs::symlink_metadata(rootfs_dir.join(IN_PROGRESS_MARKER)).is_err()
+            {
+                print_info("Mevcut rootfs yedekleniyor (.old)...");
+                if fs::symlink_metadata(&guard.rootfs_old).is_ok() {
+                    if let Err(e) = safe_remove_verified_old_backup(&guard.rootfs_old, platform) {
+                        print_error(&e);
+                        guard.cleanup();
+                        return 1;
+                    }
+                }
+                if let Err(e) = ensure_no_mountpoints_under(&rootfs_dir, &platform.mountinfo_path())
+                {
+                    print_error(&e);
+                    guard.cleanup();
+                    return 1;
+                }
+                if let Err(e) = inspect_path_components_no_symlinks(&guard.rootfs_old) {
+                    print_error(&e);
+                    guard.cleanup();
+                    return 1;
+                }
+                if let Err(e) = fs::rename(&rootfs_dir, &guard.rootfs_old) {
+                    print_error(&format!("Mevcut rootfs yedeklenemedi: {e}"));
+                    guard.cleanup();
+                    return 1;
+                }
+            } else if let Err(e) = remove_incomplete_target_dir_with(&rootfs_dir, platform) {
+                print_error(&e);
+                guard.cleanup();
+                return 1;
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            print_error(&format!(
+                "Hedef dizin denetlenemedi ({}): {e}",
+                rootfs_dir.display()
+            ));
+            guard.cleanup();
+            return 1;
+        }
+    }
+
+    if let Err(code) = check_aborted_signal_with(platform) {
+        guard.cleanup();
+        return code;
+    }
+
     if let Err(e) = fs::rename(&guard.rootfs_tmp, &rootfs_dir) {
         print_error(&format!("RootFS atomik taşınamadı: {e}"));
+        guard.cleanup();
         return 1;
     }
 
     guard.setup_complete = true;
     if fs::symlink_metadata(&guard.rootfs_old).is_ok() {
-        if verify_managed_directory(&guard.rootfs_old).is_ok()
-            && has_owned_regular_marker(&guard.rootfs_old, COMPLETE_MARKER)
-        {
-            if let Err(e) = fs::remove_dir_all(&guard.rootfs_old) {
-                print_warn(&format!(
-                    "Yeni RootFS hazır, ancak eski yedek silinemedi ve korunuyor: {e}"
-                ));
-            }
-        } else {
-            print_warn("Yeni RootFS hazır; .old yedeği doğrulanamadı ve dokunulmadan bırakıldı.");
+        if let Err(e) = safe_remove_verified_old_backup(&guard.rootfs_old, platform) {
+            print_warn(&format!(
+                "Yeni RootFS hazır, ancak eski yedek silinemedi ve korunuyor: {e}"
+            ));
         }
     }
 
-    let rootfs_size = dir_human_size(&rootfs_dir);
+    let rootfs_size = platform.dir_human_size(&rootfs_dir);
     let distro_label = format_distro_label(&cfg.distro);
     print_ok("RootFS hazır!");
     println!();
@@ -1455,6 +2378,818 @@ mod tests {
         assert_eq!(
             format_distro_label("custom-codename"),
             "Ubuntu (custom-codename)"
+        );
+    }
+
+    use std::cell::RefCell;
+    use std::sync::atomic::AtomicU64;
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    extern "C" {
+        fn mkfifo(pathname: *const u8, mode: u32) -> i32;
+    }
+
+    struct TestTempDir {
+        path: PathBuf,
+    }
+
+    impl TestTempDir {
+        fn new(label: &str) -> Self {
+            let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::SeqCst);
+            let path = std::env::temp_dir()
+                .join(format!("safebox_setup_sec_{label}_{}_{seq}", process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            if self.path.exists() {
+                let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o755));
+                if let Ok(entries) = fs::read_dir(&self.path) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if let Ok(m) = fs::symlink_metadata(&p) {
+                            if m.is_dir() && !m.file_type().is_symlink() {
+                                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o755));
+                            }
+                        }
+                    }
+                }
+                let _ = fs::remove_dir_all(&self.path);
+            }
+        }
+    }
+
+    fn create_dir_0755(path: &Path) {
+        fs::create_dir_all(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn write_file_0644(path: &Path, data: &[u8]) {
+        if let Some(parent) = path.parent() {
+            create_dir_0755(parent);
+        }
+        fs::write(path, data).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    struct MockPlatform {
+        euid: u32,
+        is_root: bool,
+        mountinfo: PathBuf,
+        signal_flag: AtomicI32,
+        signal_on_debootstrap: Option<i32>,
+        signal_on_chroot: Option<i32>,
+        fail_debootstrap: bool,
+        fail_chroot: bool,
+        create_cinnamon_bins: bool,
+        fail_unmount_path: Option<PathBuf>,
+        leave_mount_in_mountinfo: bool,
+        unmount_calls: RefCell<Vec<PathBuf>>,
+        bind_mount_calls: RefCell<Vec<(PathBuf, PathBuf)>>,
+        next_mount_id: RefCell<u64>,
+    }
+
+    impl MockPlatform {
+        fn new(mountinfo: PathBuf) -> Self {
+            write_file_0644(&mountinfo, b"1 0 8:1 / / rw - ext4 /dev/sda1 rw\n");
+            Self {
+                euid: unsafe { geteuid() },
+                is_root: true,
+                mountinfo,
+                signal_flag: AtomicI32::new(0),
+                signal_on_debootstrap: None,
+                signal_on_chroot: None,
+                fail_debootstrap: false,
+                fail_chroot: false,
+                create_cinnamon_bins: true,
+                fail_unmount_path: None,
+                leave_mount_in_mountinfo: false,
+                unmount_calls: RefCell::new(Vec::new()),
+                bind_mount_calls: RefCell::new(Vec::new()),
+                next_mount_id: RefCell::new(200),
+            }
+        }
+
+        fn append_mount_line(&self, parent_id: u64, mount_point: &Path, fstype: &str) -> u64 {
+            let mut id_guard = self.next_mount_id.borrow_mut();
+            let id = *id_guard;
+            *id_guard += 1;
+            let mut cur = fs::read_to_string(&self.mountinfo).unwrap_or_default();
+            cur.push_str(&format!(
+                "{id} {parent_id} 0:{id} / {} rw - {fstype} {fstype} rw\n",
+                mount_point.display()
+            ));
+            fs::write(&self.mountinfo, cur).unwrap();
+            id
+        }
+
+        fn remove_one_mount_line(&self, target: &Path) {
+            let Ok(content) = fs::read_to_string(&self.mountinfo) else {
+                return;
+            };
+            let mut removed = false;
+            let mut kept_rev: Vec<&str> = Vec::new();
+            for line in content.lines().rev() {
+                if !removed {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() >= 5 && Path::new(&decode_mountinfo_path(parts[4])) == target {
+                        removed = true;
+                        continue;
+                    }
+                }
+                kept_rev.push(line);
+            }
+            kept_rev.reverse();
+            let mut out = kept_rev.join("\n");
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            fs::write(&self.mountinfo, out).unwrap();
+        }
+    }
+
+    impl SetupPlatform for MockPlatform {
+        fn current_euid(&self) -> u32 {
+            self.euid
+        }
+
+        fn is_root_user(&self) -> bool {
+            self.is_root
+        }
+
+        fn stdin_is_tty(&self) -> bool {
+            false
+        }
+
+        fn find_in_path(&self, _bin: &str) -> bool {
+            true
+        }
+
+        fn aborted_signal(&self) -> Option<i32> {
+            let sig = self.signal_flag.load(Ordering::SeqCst);
+            if sig == 0 {
+                None
+            } else {
+                Some(sig)
+            }
+        }
+
+        fn install_signals(&self) {}
+
+        fn bind_mount(&self, source: &Path, target: &Path) -> io::Result<()> {
+            inspect_path_components_no_symlinks(target)
+                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+            create_dir_0755(target);
+            self.bind_mount_calls
+                .borrow_mut()
+                .push((source.to_path_buf(), target.to_path_buf()));
+            self.append_mount_line(1, target, "bind");
+            Ok(())
+        }
+
+        fn mountinfo_path(&self) -> PathBuf {
+            self.mountinfo.clone()
+        }
+
+        fn unmount_target(&self, target: &Path) -> Result<(), String> {
+            self.unmount_calls.borrow_mut().push(target.to_path_buf());
+            if self.fail_unmount_path.as_deref() == Some(target) {
+                return Err(format!("mock umount EBUSY on {}", target.display()));
+            }
+            if !self.leave_mount_in_mountinfo {
+                self.remove_one_mount_line(target);
+            }
+            Ok(())
+        }
+
+        fn run_command(
+            &self,
+            prog: &str,
+            args: &[&str],
+            _extra_env: &[(&str, &str)],
+        ) -> Result<(), String> {
+            if let Err(code) = check_aborted_signal_with(self) {
+                return Err(format!("İşlem sinyal ile durduruldu (kod {code})"));
+            }
+            if prog == "debootstrap" {
+                let tmp_dir = Path::new(args[3]);
+                create_dir_0755(&tmp_dir.join("usr/sbin"));
+                create_dir_0755(&tmp_dir.join("usr/bin"));
+                create_dir_0755(&tmp_dir.join("etc/apt"));
+                create_dir_0755(&tmp_dir.join("proc"));
+                create_dir_0755(&tmp_dir.join("dev"));
+                create_dir_0755(&tmp_dir.join("sys"));
+                if let Some(sig) = self.signal_on_debootstrap {
+                    self.signal_flag.store(sig, Ordering::SeqCst);
+                    return Err(format!(
+                        "İşlem sinyal ile durduruldu (kod {})",
+                        signal_exit_code(sig)
+                    ));
+                }
+                if self.fail_debootstrap {
+                    return Err("mock debootstrap failed".into());
+                }
+            } else if prog == "chroot" {
+                let tmp_dir = Path::new(args[0]);
+                if let Some(sig) = self.signal_on_chroot {
+                    self.signal_flag.store(sig, Ordering::SeqCst);
+                    return Err(format!(
+                        "İşlem sinyal ile durduruldu (kod {})",
+                        signal_exit_code(sig)
+                    ));
+                }
+                if self.fail_chroot {
+                    return Err("mock chroot failed".into());
+                }
+                if self.create_cinnamon_bins {
+                    for bin in [
+                        "cinnamon",
+                        "cinnamon-session",
+                        "nemo",
+                        "gnome-terminal",
+                        "gnome-system-monitor",
+                        "gedit",
+                        "epiphany",
+                        "dbus-daemon",
+                    ] {
+                        write_file_0644(&tmp_dir.join("usr/bin").join(bin), b"#!/bin/sh\n");
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn chroot_version_check(&self, _rootfs: &str, _bin: &str) -> bool {
+            true
+        }
+
+        fn read_host_resolv_conf(&self) -> io::Result<Vec<u8>> {
+            Ok(b"nameserver 127.0.0.53\n".to_vec())
+        }
+
+        fn dir_human_size(&self, _path: &Path) -> String {
+            "123M".to_string()
+        }
+    }
+
+    #[test]
+    fn mid_setup_failure_preserves_existing_rootfs_and_cleans_tmp() {
+        let tmp = TestTempDir::new("mid_fail_keep_rootfs");
+        let rootfs = tmp.path().join("rootfs");
+        let rootfs_tmp = companion_path(&rootfs, ".tmp");
+        write_file_0644(&rootfs.join(COMPLETE_MARKER), b"working-v1");
+        write_file_0644(&rootfs.join("etc/keep.conf"), b"preserve-me");
+
+        // Failure in stage 1 (debootstrap)
+        let mut mock = MockPlatform::new(tmp.path().join("mountinfo"));
+        mock.fail_debootstrap = true;
+        let rc = run_setup_with(
+            SetupConfig {
+                auto_yes: true,
+                rootfs_dir: rootfs.clone(),
+                distro: "noble".into(),
+            },
+            &mock,
+        );
+        assert_eq!(rc, 1);
+        assert_eq!(
+            fs::read(rootfs.join(COMPLETE_MARKER)).unwrap(),
+            b"working-v1"
+        );
+        assert_eq!(
+            fs::read(rootfs.join("etc/keep.conf")).unwrap(),
+            b"preserve-me"
+        );
+        assert!(
+            !rootfs_tmp.exists(),
+            ".tmp must be removed after debootstrap failure"
+        );
+
+        // Failure in stage 2 (chroot install) after bind mounts were attached
+        let mut mock2 = MockPlatform::new(tmp.path().join("mountinfo2"));
+        mock2.fail_chroot = true;
+        let rc2 = run_setup_with(
+            SetupConfig {
+                auto_yes: true,
+                rootfs_dir: rootfs.clone(),
+                distro: "noble".into(),
+            },
+            &mock2,
+        );
+        assert_eq!(rc2, 1);
+        assert_eq!(
+            fs::read(rootfs.join("etc/keep.conf")).unwrap(),
+            b"preserve-me"
+        );
+        assert!(
+            !rootfs_tmp.exists(),
+            ".tmp must be unmounted and removed after chroot failure"
+        );
+        assert_eq!(mock2.unmount_calls.borrow().len(), 3);
+
+        // Failure when required Cinnamon binaries are missing
+        let mut mock3 = MockPlatform::new(tmp.path().join("mountinfo3"));
+        mock3.create_cinnamon_bins = false;
+        let rc3 = run_setup_with(
+            SetupConfig {
+                auto_yes: true,
+                rootfs_dir: rootfs.clone(),
+                distro: "noble".into(),
+            },
+            &mock3,
+        );
+        assert_eq!(rc3, 1);
+        assert_eq!(
+            fs::read(rootfs.join("etc/keep.conf")).unwrap(),
+            b"preserve-me"
+        );
+        assert!(!rootfs_tmp.exists());
+    }
+
+    #[test]
+    fn full_mock_upgrade_succeeds_and_replaces_existing_rootfs_atomically() {
+        let tmp = TestTempDir::new("full_upgrade_ok");
+        let rootfs = tmp.path().join("rootfs");
+        let rootfs_tmp = companion_path(&rootfs, ".tmp");
+        let rootfs_old = companion_path(&rootfs, ".old");
+        write_file_0644(&rootfs.join(COMPLETE_MARKER), b"v1");
+        write_file_0644(&rootfs.join("old_only"), b"old");
+
+        let mock = MockPlatform::new(tmp.path().join("mountinfo"));
+        let rc = run_setup_with(
+            SetupConfig {
+                auto_yes: true,
+                rootfs_dir: rootfs.clone(),
+                distro: "noble".into(),
+            },
+            &mock,
+        );
+        assert_eq!(rc, 0);
+        assert!(has_owned_regular_marker_with(
+            &rootfs,
+            COMPLETE_MARKER,
+            &mock
+        ));
+        assert!(rootfs.join("usr/bin/cinnamon").is_file());
+        assert!(!rootfs.join("old_only").exists());
+        assert!(!rootfs.join(IN_PROGRESS_MARKER).exists());
+        assert!(!rootfs_tmp.exists());
+        assert!(!rootfs_old.exists());
+        assert_eq!(mock.unmount_calls.borrow().len(), 3);
+    }
+
+    #[test]
+    fn signal_interruption_triggers_deterministic_cleanup_and_exit_codes() {
+        for (sig, expected_code) in [(SIGHUP_NUM, 129), (SIGINT_NUM, 130), (SIGTERM_NUM, 143)] {
+            let tmp = TestTempDir::new("sig_cleanup");
+            let rootfs = tmp.path().join("rootfs");
+            let rootfs_tmp = companion_path(&rootfs, ".tmp");
+            write_file_0644(&rootfs.join(COMPLETE_MARKER), b"existing");
+            write_file_0644(&rootfs.join("keep"), b"data");
+
+            let mut mock = MockPlatform::new(tmp.path().join("mountinfo"));
+            mock.signal_on_chroot = Some(sig);
+
+            let rc = run_setup_with(
+                SetupConfig {
+                    auto_yes: true,
+                    rootfs_dir: rootfs.clone(),
+                    distro: "noble".into(),
+                },
+                &mock,
+            );
+            assert_eq!(rc, expected_code);
+            assert!(!rootfs_tmp.exists(), ".tmp must be cleaned on signal {sig}");
+            assert_eq!(fs::read(rootfs.join("keep")).unwrap(), b"data");
+            assert_eq!(mock.unmount_calls.borrow().len(), 3);
+        }
+
+        // Also verify SIGHUP/SIGINT/SIGTERM exit code mapping and SetupGuard rollback on signal
+        assert_eq!(signal_exit_code(SIGHUP_NUM), 129);
+        assert_eq!(signal_exit_code(SIGINT_NUM), 130);
+        assert_eq!(signal_exit_code(SIGTERM_NUM), 143);
+
+        let tmp = TestTempDir::new("sig_restore_old");
+        let rootfs = tmp.path().join("rootfs");
+        let rootfs_tmp = companion_path(&rootfs, ".tmp");
+        let rootfs_old = companion_path(&rootfs, ".old");
+        write_file_0644(&rootfs_old.join(COMPLETE_MARKER), b"backup");
+        write_file_0644(&rootfs_old.join("bin/sh"), b"shell");
+        create_dir_0755(&rootfs_tmp);
+        write_file_0644(&rootfs_tmp.join(IN_PROGRESS_MARKER), b"");
+
+        let mock = MockPlatform::new(tmp.path().join("mountinfo"));
+        mock.signal_flag.store(SIGTERM_NUM, Ordering::SeqCst);
+        let mut guard = SetupGuard::new_with(rootfs.clone(), &mock);
+        guard.rollback_armed = true;
+        guard.cleanup_report().unwrap();
+
+        assert!(!rootfs_tmp.exists());
+        assert!(!rootfs_old.exists());
+        assert_eq!(fs::read(rootfs.join("bin/sh")).unwrap(), b"shell");
+    }
+
+    #[test]
+    fn handles_corrupted_and_incomplete_old_backups_without_deleting_data() {
+        // 1. Pre-existing .old missing COMPLETE_MARKER (user data) stops run_setup_with upfront
+        let tmp1 = TestTempDir::new("corrupt_old_pre");
+        let rootfs1 = tmp1.path().join("rootfs");
+        let old1 = companion_path(&rootfs1, ".old");
+        write_file_0644(&rootfs1.join(COMPLETE_MARKER), b"working");
+        write_file_0644(&old1.join("important_user_file"), b"keep-old");
+
+        let mock1 = MockPlatform::new(tmp1.path().join("mountinfo"));
+        let rc1 = run_setup_with(
+            SetupConfig {
+                auto_yes: true,
+                rootfs_dir: rootfs1.clone(),
+                distro: "noble".into(),
+            },
+            &mock1,
+        );
+        assert_eq!(rc1, 1);
+        assert_eq!(
+            fs::read(old1.join("important_user_file")).unwrap(),
+            b"keep-old"
+        );
+        assert_eq!(fs::read(rootfs1.join(COMPLETE_MARKER)).unwrap(), b"working");
+
+        // 2. .old with IN_PROGRESS_MARKER alongside COMPLETE_MARKER is rejected as incomplete
+        let tmp2 = TestTempDir::new("corrupt_old_inprog");
+        let rootfs2 = tmp2.path().join("rootfs");
+        let old2 = companion_path(&rootfs2, ".old");
+        write_file_0644(&old2.join(COMPLETE_MARKER), b"old");
+        write_file_0644(&old2.join(IN_PROGRESS_MARKER), b"partial");
+        write_file_0644(&old2.join("data"), b"keep");
+
+        let mock2 = MockPlatform::new(tmp2.path().join("mountinfo"));
+        let mut guard2 = SetupGuard::new_with(rootfs2.clone(), &mock2);
+        guard2.rollback_armed = true;
+        let err2 = guard2.cleanup_report().unwrap_err();
+        assert!(err2.contains("yarım kalmış kurulum işareti"));
+        assert!(
+            !rootfs2.exists(),
+            "corrupted .old must NOT be restored to target"
+        );
+        assert_eq!(fs::read(old2.join("data")).unwrap(), b"keep");
+
+        // 3. .old with world-writable COMPLETE_MARKER (0666) or symlinked COMPLETE_MARKER is rejected
+        let tmp3 = TestTempDir::new("corrupt_old_marker");
+        let old3 = tmp3.path().join("rootfs.old");
+        write_file_0644(&old3.join(COMPLETE_MARKER), b"");
+        fs::set_permissions(
+            old3.join(COMPLETE_MARKER),
+            fs::Permissions::from_mode(0o666),
+        )
+        .unwrap();
+        let mock3 = MockPlatform::new(tmp3.path().join("mountinfo"));
+        assert!(validate_old_rootfs_backup(&old3, &mock3).is_err());
+
+        fs::remove_file(old3.join(COMPLETE_MARKER)).unwrap();
+        let outside_marker = tmp3.path().join("outside_marker");
+        write_file_0644(&outside_marker, b"");
+        symlink(&outside_marker, old3.join(COMPLETE_MARKER)).unwrap();
+        assert!(validate_old_rootfs_backup(&old3, &mock3).is_err());
+
+        // 4. Symlinked .old fails cleanup_report loudly without touching target or outside data
+        let tmp4 = TestTempDir::new("corrupt_old_symlink");
+        let rootfs4 = tmp4.path().join("rootfs");
+        let old4 = companion_path(&rootfs4, ".old");
+        let outside4 = tmp4.path().join("outside");
+        write_file_0644(&outside4.join(COMPLETE_MARKER), b"keep");
+        symlink(&outside4, &old4).unwrap();
+        let mock4 = MockPlatform::new(tmp4.path().join("mountinfo"));
+        let mut guard4 = SetupGuard::new_with(rootfs4.clone(), &mock4);
+        guard4.rollback_armed = true;
+        assert!(guard4.cleanup_report().is_err());
+        assert!(!rootfs4.exists());
+        assert_eq!(fs::read(outside4.join(COMPLETE_MARKER)).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn tmp_symlink_and_internal_symlink_attacks_are_refused() {
+        let tmp = TestTempDir::new("tmp_symlinks");
+        let rootfs = tmp.path().join("rootfs");
+        let rootfs_tmp = companion_path(&rootfs, ".tmp");
+        let outside = tmp.path().join("outside");
+        write_file_0644(&outside.join("secret"), b"intact");
+
+        // 1. .tmp itself is a symlink
+        symlink(&outside, &rootfs_tmp).unwrap();
+        let mock = MockPlatform::new(tmp.path().join("mountinfo"));
+        let guard = SetupGuard::new_with(rootfs.clone(), &mock);
+        assert!(guard.safe_remove_tmp().is_err());
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"intact");
+        fs::remove_file(&rootfs_tmp).unwrap();
+
+        // 2. .tmp has wrong owner or insecure mode (0777) -> refused without deletion
+        create_dir_0755(&rootfs_tmp);
+        write_file_0644(&rootfs_tmp.join(IN_PROGRESS_MARKER), b"");
+        write_file_0644(&rootfs_tmp.join("file"), b"keep");
+        fs::set_permissions(&rootfs_tmp, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(guard.safe_remove_tmp().is_err());
+        assert_eq!(fs::read(rootfs_tmp.join("file")).unwrap(), b"keep");
+        fs::set_permissions(&rootfs_tmp, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 3. Parent directory inside .tmp replaced with symlink refuses write_tmp_regular_file
+        symlink(&outside, rootfs_tmp.join("usr_alias")).unwrap();
+        let err = write_tmp_regular_file(
+            &rootfs_tmp,
+            Path::new("usr_alias/policy-rc.d"),
+            b"evil",
+            0o755,
+            true,
+            &mock,
+        )
+        .unwrap_err();
+        assert!(err.contains("sembolik bağlantı"));
+        assert!(!outside.join("policy-rc.d").exists());
+
+        // 4. Leaf symlink inside .tmp (e.g. etc/resolv.conf) is unlinked safely without modifying target
+        create_dir_0755(&rootfs_tmp.join("etc"));
+        let outside_resolv = tmp.path().join("host_resolv");
+        write_file_0644(&outside_resolv, b"original-host");
+        symlink(&outside_resolv, rootfs_tmp.join("etc/resolv.conf")).unwrap();
+        write_tmp_regular_file(
+            &rootfs_tmp,
+            Path::new("etc/resolv.conf"),
+            b"new-guest",
+            0o644,
+            true,
+            &mock,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&outside_resolv).unwrap(), b"original-host");
+        assert_eq!(
+            fs::read(rootfs_tmp.join("etc/resolv.conf")).unwrap(),
+            b"new-guest"
+        );
+    }
+
+    #[test]
+    fn critical_paths_and_symlink_bypasses_are_rejected() {
+        let tmp = TestTempDir::new("crit_paths");
+        let link_etc = tmp.path().join("link_etc");
+        symlink("/etc", &link_etc).unwrap();
+
+        let dangling = tmp.path().join("dangling_etc");
+        symlink("/etc/definitely_nonexistent_safebox_probe", &dangling).unwrap();
+
+        let reg_file = tmp.path().join("regular_file");
+        write_file_0644(&reg_file, b"not-a-dir");
+
+        for bad in [
+            "/bin/safebox",
+            "/sbin/safebox",
+            "/lib/safebox",
+            "/lib32/safebox",
+            "/lib64/safebox",
+            "/libx32/safebox",
+            "/boot/safebox",
+            "/efi/safebox",
+            "/dev/safebox",
+            "/proc/safebox",
+            "/sys/safebox",
+            "/root",
+            "/root/safebox",
+            "/var/run/safebox",
+            "/var/lock/safebox",
+            "/lost+found",
+            "/tmp/foo/../../etc",
+            "",
+            "/tmp/has\0nul",
+        ] {
+            assert!(
+                validate_safe_rootfs_target(Path::new(bad)).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        // Symlinked critical directories & .. traversal over symlinks
+        assert!(validate_safe_rootfs_target(&link_etc).is_err());
+        assert!(validate_safe_rootfs_target(&link_etc.join("safebox")).is_err());
+        assert!(validate_safe_rootfs_target(&link_etc.join("sub/..")).is_err());
+        assert!(validate_safe_rootfs_target(&tmp.path().join("missing/../link_etc/rf")).is_err());
+        assert!(validate_safe_rootfs_target(&dangling.join("sub")).is_err());
+
+        // Non-directory component in path or target itself
+        assert!(validate_safe_rootfs_target(&reg_file).is_err());
+        assert!(validate_safe_rootfs_target(&reg_file.join("rootfs")).is_err());
+
+        // Permission-denied ancestor fails closed when non-root
+        if !is_root() {
+            let locked = tmp.path().join("locked_dir");
+            create_dir_0755(&locked);
+            let inner = locked.join("inner");
+            create_dir_0755(&inner);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(validate_safe_rootfs_target(&inner.join("rootfs")).is_err());
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn unmount_failure_prevents_tmp_deletion_and_enforces_reverse_order() {
+        let tmp = TestTempDir::new("umount_fail_closed");
+        let rootfs = tmp.path().join("rootfs");
+        let rootfs_tmp = companion_path(&rootfs, ".tmp");
+        create_dir_0755(&rootfs_tmp.join("proc"));
+        create_dir_0755(&rootfs_tmp.join("sys"));
+        create_dir_0755(&rootfs_tmp.join("dev/pts"));
+        create_dir_0755(&rootfs_tmp.join("dev/shm"));
+        write_file_0644(&rootfs_tmp.join(IN_PROGRESS_MARKER), b"");
+        let keep_file = rootfs_tmp.join("dev/keep_host_device_safe");
+        write_file_0644(&keep_file, b"must-not-be-wiped");
+
+        let mi = tmp.path().join("mountinfo");
+        let mut mock = MockPlatform::new(mi.clone());
+        let p_proc = rootfs_tmp.join("proc");
+        let p_sys = rootfs_tmp.join("sys");
+        let p_dev = rootfs_tmp.join("dev");
+        let p_pts = rootfs_tmp.join("dev/pts");
+        let p_shm = rootfs_tmp.join("dev/shm");
+        mock.append_mount_line(1, &p_proc, "proc");
+        mock.append_mount_line(1, &p_sys, "sysfs");
+        let dev_id = mock.append_mount_line(1, &p_dev, "devtmpfs");
+        let pts_id = mock.append_mount_line(dev_id, &p_pts, "devpts");
+        mock.append_mount_line(pts_id, &p_pts, "devpts");
+        mock.append_mount_line(dev_id, &p_shm, "tmpfs");
+        mock.append_mount_line(1, Path::new("/home/user"), "ext4");
+
+        // 1. Failing unmount on /dev (after dev/pts and dev/shm succeed) must fail closed and refuse remove_dir_all
+        mock.fail_unmount_path = Some(p_dev.clone());
+        let guard = SetupGuard::new_with(rootfs.clone(), &mock);
+        let err = guard.safe_remove_tmp().unwrap_err();
+        assert!(err.contains("güvenli silme iptal edildi"));
+        assert_eq!(fs::read(&keep_file).unwrap(), b"must-not-be-wiped");
+        assert!(rootfs_tmp.exists());
+        {
+            let partial_calls = mock.unmount_calls.borrow();
+            let pos_pts = partial_calls.iter().position(|p| p == &p_pts).unwrap();
+            let pos_shm = partial_calls.iter().position(|p| p == &p_shm).unwrap();
+            let pos_dev = partial_calls.iter().position(|p| p == &p_dev).unwrap();
+            assert!(pos_pts < pos_dev && pos_shm < pos_dev);
+        }
+
+        // 1b. If .tmp unmount fails while valid .old exists, SetupGuard STILL restores .old AND reports error
+        let rootfs_old = companion_path(&rootfs, ".old");
+        write_file_0644(&rootfs_old.join(COMPLETE_MARKER), b"working-backup");
+        {
+            let mut guard_rb = SetupGuard::new_with(rootfs.clone(), &mock);
+            guard_rb.rollback_armed = true;
+            let rb_err = guard_rb.cleanup_report().unwrap_err();
+            assert!(rb_err.contains("güvenli silme iptal edildi"));
+        }
+        assert!(rootfs.join(COMPLETE_MARKER).is_file());
+        assert!(!rootfs_old.exists());
+        assert_eq!(fs::read(&keep_file).unwrap(), b"must-not-be-wiped");
+
+        // Reset mountinfo for subsequent checks
+        let mi = tmp.path().join("mountinfo_full");
+        let mock_ok = MockPlatform::new(mi.clone());
+        mock_ok.append_mount_line(1, &p_proc, "proc");
+        mock_ok.append_mount_line(1, &p_sys, "sysfs");
+        let dev_id = mock_ok.append_mount_line(1, &p_dev, "devtmpfs");
+        let pts_id = mock_ok.append_mount_line(dev_id, &p_pts, "devpts");
+        mock_ok.append_mount_line(pts_id, &p_pts, "devpts");
+        mock_ok.append_mount_line(dev_id, &p_shm, "tmpfs");
+        mock_ok.append_mount_line(1, Path::new("/home/user"), "ext4");
+
+        // 2. Unmount claims Ok but leaves active mount in mountinfo -> fails closed!
+        let mut mock_stale = MockPlatform::new(tmp.path().join("mountinfo_stale"));
+        mock_stale.append_mount_line(1, &p_dev, "devtmpfs");
+        mock_stale.leave_mount_in_mountinfo = true;
+        let guard_stale = SetupGuard::new_with(rootfs.clone(), &mock_stale);
+        assert!(guard_stale.safe_remove_tmp().is_err());
+        assert_eq!(fs::read(&keep_file).unwrap(), b"must-not-be-wiped");
+
+        // 3. Unreadable/missing mountinfo -> fails closed and refuses remove_dir_all!
+        let mock_missing = MockPlatform::new(tmp.path().join("mountinfo_missing"));
+        fs::remove_file(&mock_missing.mountinfo).unwrap();
+        let guard_missing = SetupGuard::new_with(rootfs.clone(), &mock_missing);
+        assert!(guard_missing.safe_remove_tmp().is_err());
+        assert_eq!(fs::read(&keep_file).unwrap(), b"must-not-be-wiped");
+
+        // 4. Successful unmount verifies strict deepest/reverse dependency order and removes .tmp
+        let guard_ok = SetupGuard::new_with(rootfs, &mock_ok);
+        guard_ok.safe_remove_tmp().unwrap();
+        assert!(!rootfs_tmp.exists());
+        let calls = mock_ok.unmount_calls.borrow();
+        assert_eq!(calls.len(), 6);
+        assert!(!calls.contains(&PathBuf::from("/home/user")));
+        let idx_pts_first = calls.iter().position(|p| p == &p_pts).unwrap();
+        let idx_pts_last = calls.iter().rposition(|p| p == &p_pts).unwrap();
+        let idx_shm = calls.iter().position(|p| p == &p_shm).unwrap();
+        let idx_dev = calls.iter().position(|p| p == &p_dev).unwrap();
+        assert!(idx_pts_first < idx_dev && idx_pts_last < idx_dev);
+        assert!(idx_shm < idx_dev);
+    }
+
+    #[test]
+    fn concurrent_setup_lock_and_lockfile_security_checks() {
+        let tmp = TestTempDir::new("lock_security");
+        let rootfs = tmp.path().join("rootfs");
+        write_file_0644(&rootfs.join(COMPLETE_MARKER), b"working");
+
+        // 1. Held lock causes concurrent run_setup_with to fail cleanly without touching rootfs
+        let mock = MockPlatform::new(tmp.path().join("mountinfo"));
+        let held = SetupLock::acquire_with(&rootfs, &mock).unwrap();
+        let lock_path = tmp.path().join(".safebox-setup.lock");
+        assert_eq!(
+            fs::symlink_metadata(&lock_path).unwrap().mode() & 0o777,
+            0o600
+        );
+        let rc = run_setup_with(
+            SetupConfig {
+                auto_yes: true,
+                rootfs_dir: rootfs.clone(),
+                distro: "noble".into(),
+            },
+            &mock,
+        );
+        assert_eq!(rc, 1);
+        assert_eq!(fs::read(rootfs.join(COMPLETE_MARKER)).unwrap(), b"working");
+        drop(held);
+
+        // 2. World-writable lockfile rejected
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(SetupLock::acquire_with(&rootfs, &mock).is_err());
+        fs::remove_file(&lock_path).unwrap();
+
+        // 3. FIFO lockfile rejected without blocking
+        let c_fifo = CString::new(lock_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { mkfifo(c_fifo.as_ptr().cast::<u8>(), 0o600) }, 0);
+        assert!(SetupLock::acquire_with(&rootfs, &mock).is_err());
+        fs::remove_file(&lock_path).unwrap();
+
+        // 4. Wrong-owner lockfile rejected
+        write_file_0644(&lock_path, b"");
+        let mut wrong_owner_mock = MockPlatform::new(tmp.path().join("mountinfo2"));
+        wrong_owner_mock.euid = unsafe { geteuid() }.saturating_add(1);
+        assert!(SetupLock::acquire_with(&rootfs, &wrong_owner_mock).is_err());
+    }
+
+    #[test]
+    fn enforces_ownership_permissions_and_nonempty_target_protection() {
+        let tmp = TestTempDir::new("ownership_perms");
+        let parent = tmp.path().join("parent");
+        create_dir_0755(&parent);
+        let rootfs = parent.join("rootfs");
+        create_dir_0755(&rootfs);
+        write_file_0644(&rootfs.join(COMPLETE_MARKER), b"v1");
+        write_file_0644(&rootfs.join("user_data.txt"), b"keep");
+
+        // Wrong owner simulated via euid mismatch (non-zero so owner!=0 too)
+        let mut wrong_uid_mock = MockPlatform::new(tmp.path().join("mountinfo"));
+        wrong_uid_mock.euid = unsafe { geteuid() }.saturating_add(1);
+        assert!(ensure_secure_rootfs_parent_with(&parent, &wrong_uid_mock).is_err());
+        assert!(verify_managed_directory_with(&rootfs, &wrong_uid_mock).is_err());
+        assert!(!has_owned_regular_marker_with(
+            &rootfs,
+            COMPLETE_MARKER,
+            &wrong_uid_mock
+        ));
+        assert!(remove_incomplete_target_dir_with(&rootfs, &wrong_uid_mock).is_err());
+        assert_eq!(fs::read(rootfs.join("user_data.txt")).unwrap(), b"keep");
+
+        // Group-writable parent (0775) rejected
+        let mock = MockPlatform::new(tmp.path().join("mountinfo2"));
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(ensure_secure_rootfs_parent_with(&parent, &mock).is_err());
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Non-empty target without SafeBox marker (or with insecure 0666 marker) is preserved by run_setup_with
+        let unmarked = parent.join("unmarked_rootfs");
+        create_dir_0755(&unmarked);
+        write_file_0644(&unmarked.join("important.db"), b"precious");
+        write_file_0644(&unmarked.join(COMPLETE_MARKER), b"");
+        fs::set_permissions(
+            unmarked.join(COMPLETE_MARKER),
+            fs::Permissions::from_mode(0o666),
+        )
+        .unwrap();
+        let rc = run_setup_with(
+            SetupConfig {
+                auto_yes: true,
+                rootfs_dir: unmarked.clone(),
+                distro: "noble".into(),
+            },
+            &mock,
+        );
+        assert_eq!(rc, 1);
+        assert_eq!(
+            fs::read(unmarked.join("important.db")).unwrap(),
+            b"precious"
         );
     }
 }
