@@ -3149,10 +3149,15 @@ mod tests {
         write_file_0644(&rootfs.join(COMPLETE_MARKER), b"v1");
         write_file_0644(&rootfs.join("user_data.txt"), b"keep");
 
-        // Wrong owner simulated via euid mismatch (non-zero so owner!=0 too)
+        // Root-owned parent directories are allowed regardless of the effective UID.
         let mut wrong_uid_mock = MockPlatform::new(tmp.path().join("mountinfo"));
         wrong_uid_mock.euid = unsafe { geteuid() }.saturating_add(1);
-        assert!(ensure_secure_rootfs_parent_with(&parent, &wrong_uid_mock).is_err());
+        let parent_result = ensure_secure_rootfs_parent_with(&parent, &wrong_uid_mock);
+        if unsafe { geteuid() } == 0 {
+            assert!(parent_result.is_ok());
+        } else {
+            assert!(parent_result.is_err());
+        }
         assert!(verify_managed_directory_with(&rootfs, &wrong_uid_mock).is_err());
         assert!(!has_owned_regular_marker_with(
             &rootfs,
