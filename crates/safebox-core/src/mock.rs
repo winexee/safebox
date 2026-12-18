@@ -73,30 +73,40 @@ pub fn write_mock_environment(
 }
 
 fn generate_machine_id() -> io::Result<String> {
-    if let Ok(out) = Command::new("dbus-uuidgen").output() {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Ok(s);
+    if let Ok(raw) = fs::read_to_string("/proc/sys/kernel/random/uuid") {
+        let mut stripped = String::with_capacity(32);
+        for b in raw.trim().bytes() {
+            if b != b'-' && b.is_ascii_hexdigit() {
+                stripped.push((b as char).to_ascii_lowercase());
             }
         }
-    }
-
-    if let Ok(raw) = fs::read_to_string("/proc/sys/kernel/random/uuid") {
-        let stripped: String = raw.trim().chars().filter(|&c| c != '-').collect();
         if stripped.len() == 32 {
             return Ok(stripped);
         }
     }
 
-    let mut buf = [0u8; 16];
-    let mut f = File::open("/dev/urandom")?;
-    f.read_exact(&mut buf)?;
-    let mut hex = String::with_capacity(32);
-    for b in buf {
-        let _ = write!(hex, "{b:02x}");
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        let mut buf = [0u8; 16];
+        if f.read_exact(&mut buf).is_ok() {
+            let mut hex = String::with_capacity(32);
+            for b in buf {
+                let _ = write!(hex, "{b:02x}");
+            }
+            return Ok(hex);
+        }
     }
-    Ok(hex)
+
+    let out = Command::new("dbus-uuidgen").output()?;
+    if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(s);
+        }
+    }
+
+    Err(io::Error::other(
+        "could not generate 32-char hex machine-id",
+    ))
 }
 
 pub fn build_meminfo(ram_gb: u32) -> String {
@@ -299,5 +309,12 @@ mod tests {
         assert!(write_mock_environment(&paths, 4, 2).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn machine_id_is_32_hex_chars_without_subprocess_failure() {
+        let id = generate_machine_id().expect("machine-id generation succeeds");
+        assert_eq!(id.len(), 32);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 }

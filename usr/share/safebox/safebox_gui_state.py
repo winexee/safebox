@@ -19,6 +19,8 @@ SECURITY_PROFILES = ("strict", "balanced", "dev")
 WATCHDOG_STALE_SECONDS = 15
 WATCHDOG_DESKTOP_STALE_SECONDS = 20
 WATCHDOG_STRIKE_THRESHOLD = 2
+ACTIVE_POLL_INTERVAL_SECONDS = 2
+IDLE_POLL_INTERVAL_SECONDS = 10
 MIN_CPU_SAMPLE_WINDOW_SECONDS = 0.75
 MAX_IMPORT_FILE_BYTES = 256 * 1024 * 1024
 FALLBACK_APP_VERSION = "2.1.1"
@@ -91,9 +93,9 @@ TRANSLATIONS = {
         "active_profile_custom": "Custom",
         "profile_applied": "Applied the {profile} profile. Permission choices are session-only.",
         "sandbox_mode": "Sandbox mode",
-        "sandbox_mode_description": "Instant Host mounts host system libraries read-only (0 MB); Isolated RootFS uses a separate root filesystem.",
-        "sandbox_mode_host_detail": "Instant Host: 0 MB disk setup, read-only system libs, no /home access, no writable share.",
-        "sandbox_mode_rootfs_detail": "Isolated RootFS: separate Debian/Ubuntu root filesystem, supports optional writable ~/SafeBox-Paylasim.",
+        "sandbox_mode_description": "Choose read-only host mode or a separate RootFS.",
+        "sandbox_mode_host_detail": "0 MB setup, read-only system, /home isolated.",
+        "sandbox_mode_rootfs_detail": "Separate Debian/Ubuntu RootFS, optional sharing.",
         "sandbox_mode_host": "Instant Host (0 MB)",
         "sandbox_mode_rootfs": "Isolated RootFS",
         "desktop_environment": "Desktop environment",
@@ -284,9 +286,9 @@ TRANSLATIONS = {
         "active_profile_custom": "Özel",
         "profile_applied": "{profile} profili uygulandı. İzin tercihleri yalnızca bu oturum içindir.",
         "sandbox_mode": "Sanal alan modu",
-        "sandbox_mode_description": "Anında Ana Sistem sistem kütüphanelerini salt okunur bağlar (0 MB); Tam İzole RootFS ayrı kök dosya sistemi kullanır.",
-        "sandbox_mode_host_detail": "Anında Ana Sistem: 0 MB ek kurulum, salt okunur sistem dizinleri, /home erişimi ve yazılabilir paylaşım yok.",
-        "sandbox_mode_rootfs_detail": "Tam İzole RootFS: ayrı Debian/Ubuntu kök dosya sistemi, isteğe bağlı yazılabilir ~/SafeBox-Paylasim desteği.",
+        "sandbox_mode_description": "Salt okunur ana sistem veya ayrı RootFS seçin.",
+        "sandbox_mode_host_detail": "0 MB kurulum, salt okunur sistem, /home izole.",
+        "sandbox_mode_rootfs_detail": "Ayrı Debian/Ubuntu RootFS, isteğe bağlı paylaşım.",
         "sandbox_mode_host": "Anında Başlat (0 MB)",
         "sandbox_mode_rootfs": "Tam İzole RootFS",
         "desktop_environment": "Masaüstü ortamı",
@@ -569,6 +571,8 @@ def assess_watchdog_health(status, enabled=True, previous_strikes=0):
         reason_key = "status_xephyr_dead"
         immediate = True
     elif bwrap_alive is False and engine_alive is True:
+        if status.get("health_state") == "starting":
+            return "healthy", 0, False, None
         suspect_state = "degraded"
         reason_key = "status_degraded"
     elif type(age) is not int or age >= engine_limit:
@@ -601,7 +605,8 @@ def watchdog_is_stale(status, enabled=True):
     if status.get("xephyr_alive") is False or status.get("desktop_responsive") is False:
         return True
     if status.get("bwrap_alive") is False and status.get("engine_alive") is True:
-        return True
+        if status.get("health_state") != "starting":
+            return True
     if type(age) is not int or age >= engine_limit:
         return True
     return type(desktop_age) is int and desktop_age >= desktop_limit
@@ -854,3 +859,48 @@ def runtime_dir():
     if xdg and os.path.isdir(xdg) and os.access(xdg, os.W_OK):
         return os.path.join(xdg, "safebox")
     return os.path.expanduser("~/.local/share/safebox/run")
+
+
+def poll_interval_seconds(status, *, busy=False):
+    """Return 2s polling while active/busy and 10s when idle."""
+    if busy or (isinstance(status, dict) and status.get("running") is True):
+        return ACTIVE_POLL_INTERVAL_SECONDS
+    return IDLE_POLL_INTERVAL_SECONDS
+
+
+def _stat_signature(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def idle_runtime_fingerprint(rt_dir, rootfs_path="/var/lib/safebox/rootfs"):
+    """Lightweight stat fingerprint for detecting external runtime/RootFS changes while idle."""
+    return (
+        _stat_signature(os.path.join(rt_dir, "safebox-state.json")),
+        _stat_signature(os.path.join(rt_dir, "safebox-bwrap.json")),
+        _stat_signature(os.path.join(rt_dir, "safebox-core.pid")),
+        _stat_signature(os.path.join(rootfs_path, ".safebox-rootfs-complete")),
+    )
+
+
+def should_skip_idle_poll(
+    status,
+    *,
+    busy=False,
+    diagnostic=None,
+    previous_fingerprint=None,
+    current_fingerprint=None,
+):
+    """Return True when the sandbox is idle, healthy, and runtime/RootFS files did not change."""
+    if busy or diagnostic is not None:
+        return False
+    if not isinstance(status, dict) or not status:
+        return False
+    if status.get("running") is not False or status.get("host_mode_ok") is not True:
+        return False
+    if previous_fingerprint is None or current_fingerprint is None:
+        return False
+    return previous_fingerprint == current_fingerprint

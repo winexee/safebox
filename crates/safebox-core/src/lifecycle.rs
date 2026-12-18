@@ -7,7 +7,8 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{self, Child, Command, Stdio};
+use std::process::{self, Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,7 +27,7 @@ use crate::telemetry::{
 };
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
-const DESKTOP_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const DESKTOP_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const STOP_SIGTERM_WAIT: Duration = Duration::from_secs(3);
 const STOP_SIGKILL_WAIT: Duration = Duration::from_secs(1);
 const STOP_LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -106,25 +107,245 @@ pub(crate) fn log_early_error(path: &Path, msg: &str) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StderrLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+impl StderrLevel {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Info => "[INFO]",
+            Self::Warn => "[WARN]",
+            Self::Error => "[ERROR]",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct StderrCapture {
+    missing_tool: Option<String>,
+    had_fatal_xephyr_error: bool,
+}
+
+fn strip_known_log_tag(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    for prefix in [
+        "[INFO]",
+        "[BİLGİ]",
+        "[WARN]",
+        "[UYARI]",
+        "[ERROR]",
+        "[HATA]",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest.trim_start();
+        }
+    }
+    trimmed
+}
+
+fn classify_stderr_line(
+    component: &str,
+    raw_line: &str,
+    in_xkbcomp_block: &mut bool,
+) -> StderrLevel {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        return StderrLevel::Info;
+    }
+
+    if trimmed.starts_with("The XKEYBOARD keymap compiler (xkbcomp) reports:") {
+        *in_xkbcomp_block = true;
+        return StderrLevel::Warn;
+    }
+    if trimmed.starts_with("Errors from xkbcomp are not fatal to the X server") {
+        *in_xkbcomp_block = false;
+        return StderrLevel::Info;
+    }
+    if *in_xkbcomp_block {
+        if trimmed.starts_with('>') {
+            return StderrLevel::Warn;
+        }
+        *in_xkbcomp_block = false;
+    }
+
+    if trimmed.starts_with("[INFO]") || trimmed.starts_with("[BİLGİ]") {
+        return StderrLevel::Info;
+    }
+    if trimmed.starts_with("[WARN]") || trimmed.starts_with("[UYARI]") {
+        return StderrLevel::Warn;
+    }
+    if trimmed.starts_with("[ERROR]") || trimmed.starts_with("[HATA]") {
+        return StderrLevel::Error;
+    }
+
+    if component == "systemd-run"
+        && [
+            "Running as unit:",
+            "Finished with result:",
+            "Main processes terminated with:",
+            "Service runtime:",
+            "CPU time consumed:",
+            "Memory peak:",
+        ]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+    {
+        return StderrLevel::Info;
+    }
+
+    if trimmed.starts_with("X connection to ") && trimmed.contains(" broken") {
+        return StderrLevel::Info;
+    }
+    if component == "systemd-run"
+        && (trimmed.starts_with("XIO:")
+            || (trimmed.starts_with("after ")
+                && trimmed.contains("requests")
+                && trimmed.contains("known processed")))
+    {
+        return StderrLevel::Info;
+    }
+
+    if [
+        "_XSERVTransmkdir:",
+        "Warning:",
+        "WARNING:",
+        "(WW)",
+        "> Warning:",
+        "Openbox-Message:",
+        "Openbox-Warning:",
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix))
+    {
+        return StderrLevel::Warn;
+    }
+
+    if (trimmed.contains("Warning:") || trimmed.contains("warning: setlocale:"))
+        && !trimmed.contains("Fatal")
+        && !trimmed.contains("ERROR")
+    {
+        return StderrLevel::Warn;
+    }
+
+    StderrLevel::Error
+}
+
+fn clean_extracted_tool(raw: &str) -> Option<String> {
+    let token = raw
+        .split_whitespace()
+        .next()?
+        .trim_matches(|c: char| matches!(c, '.' | ':' | ',' | ';' | '(' | ')' | '\'' | '"'));
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+fn extract_missing_tool(raw_line: &str) -> Option<String> {
+    for marker in [
+        "Required D-Bus tool is missing:",
+        "Gerekli D-Bus aracı bulunamadı:",
+        "Gerekli sistem aracı bulunamadı:",
+    ] {
+        if let Some(idx) = raw_line.find(marker) {
+            let rest = raw_line[idx + marker.len()..].trim();
+            if let Some(tool) = clean_extracted_tool(rest) {
+                return Some(tool);
+            }
+        }
+    }
+
+    if let Some(idx) = raw_line.find(": command not found") {
+        let prefix = raw_line[..idx].trim();
+        let candidate = prefix.rsplit(':').next().unwrap_or(prefix).trim();
+        if let Some(tool) = clean_extracted_tool(candidate.split_whitespace().last().unwrap_or(""))
+        {
+            return Some(tool);
+        }
+    }
+
+    if let Some(start) = raw_line.find("execvp ") {
+        let rest = &raw_line[start + "execvp ".len()..];
+        if let Some(end) = rest.find(": No such file or directory") {
+            if let Some(tool) = clean_extracted_tool(rest[..end].trim()) {
+                return Some(tool);
+            }
+        }
+    }
+
+    None
+}
+
+fn is_fatal_xephyr_stderr(raw_line: &str, level: StderrLevel) -> bool {
+    if level != StderrLevel::Error {
+        return false;
+    }
+    let lower = raw_line.to_ascii_lowercase();
+    [
+        "fatal server error",
+        "(ee)",
+        "fatal io error",
+        "segmentation fault",
+        "aborted",
+        "cannot open host display",
+        "crash",
+        "failure",
+        "failed",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_normal_xephyr_user_close(status: ExitStatus, had_fatal_error: bool) -> bool {
+    status.success() || (status.code() == Some(1) && !had_fatal_error)
+}
+
 fn forward_stderr<R>(
     stderr: R,
     component: &'static str,
     log_file: Option<File>,
+    capture: Arc<Mutex<StderrCapture>>,
 ) -> thread::JoinHandle<()>
 where
     R: Read + Send + 'static,
 {
     thread::spawn(move || {
         let mut log_file = log_file;
+        let mut in_xkbcomp_block = false;
         for line in BufReader::new(stderr).lines() {
-            let diagnostic = match line {
-                Ok(line) => format!("[ERROR] {component}: {line}"),
+            let line = match line {
+                Ok(line) => line,
                 Err(error) => {
-                    eprintln!("[ERROR] {component} stderr could not be read: {error}");
+                    let msg = format!("[ERROR] {component} stderr could not be read: {error}");
+                    eprintln!("{msg}");
+                    if let Some(file) = log_file.as_mut() {
+                        let _ = writeln!(file, "{msg}");
+                        let _ = file.flush();
+                    }
                     break;
                 }
             };
-            eprintln!("{diagnostic}");
+            let level = classify_stderr_line(component, &line, &mut in_xkbcomp_block);
+            if let Ok(mut state) = capture.lock() {
+                if state.missing_tool.is_none() {
+                    state.missing_tool = extract_missing_tool(&line);
+                }
+                if component == "Xephyr" && is_fatal_xephyr_stderr(&line, level) {
+                    state.had_fatal_xephyr_error = true;
+                }
+            }
+            let body = strip_known_log_tag(&line);
+            let diagnostic = format!("{} {component}: {body}", level.tag());
+            if level == StderrLevel::Error {
+                eprintln!("{diagnostic}");
+            } else {
+                println!("{diagnostic}");
+            }
             if let Some(file) = log_file.as_mut() {
                 let _ = writeln!(file, "{diagnostic}");
                 let _ = file.flush();
@@ -139,6 +360,7 @@ pub(crate) struct RuntimeGuard {
     xephyr_pid: Option<u32>,
     target_disp: Option<String>,
     xephyr_stderr_reader: Option<thread::JoinHandle<()>>,
+    xephyr_stderr_capture: Arc<Mutex<StderrCapture>>,
     pub(crate) session_started: bool,
     cleaned_up: bool,
     log: Option<EngineLog>,
@@ -152,6 +374,7 @@ impl RuntimeGuard {
             xephyr_pid: None,
             target_disp: None,
             xephyr_stderr_reader: None,
+            xephyr_stderr_capture: Arc::new(Mutex::new(StderrCapture::default())),
             session_started: false,
             cleaned_up: false,
             log: None,
@@ -419,6 +642,7 @@ fn launch_and_wait_xephyr(guard: &mut RuntimeGuard, disp: &str, resolution: &str
         disp,
         "-nolisten",
         "tcp",
+        "-noreset",
         "-screen",
         resolution,
         "-title",
@@ -440,9 +664,15 @@ fn launch_and_wait_xephyr(guard: &mut RuntimeGuard, disp: &str, resolution: &str
         }
     };
     guard.xephyr_pid = Some(child.id());
+    guard.xephyr_stderr_capture = Arc::new(Mutex::new(StderrCapture::default()));
     if let Some(stderr) = child.stderr.take() {
         let log_file = guard.log.as_ref().and_then(EngineLog::try_clone_file);
-        guard.xephyr_stderr_reader = Some(forward_stderr(stderr, "Xephyr", log_file));
+        guard.xephyr_stderr_reader = Some(forward_stderr(
+            stderr,
+            "Xephyr",
+            log_file,
+            Arc::clone(&guard.xephyr_stderr_capture),
+        ));
     }
 
     let xlsclients = find_in_path("xlsclients");
@@ -674,6 +904,25 @@ pub(crate) fn run_engine(cfg: SandboxConfig) -> i32 {
         guard.log_line("[HATA] Gerekli sistem aracı bulunamadı: taskset");
         return sys::EXIT_MISSING_TOOL_OR_XEPHYR;
     };
+    if cfg.mode == SandboxMode::Host {
+        for dbus_bin in ["dbus-daemon", "dbus-run-session"] {
+            if find_in_path(dbus_bin).is_none() {
+                if dbus_bin == "dbus-daemon"
+                    && (find_in_path("dbus-broker-launch").is_some()
+                        || find_in_path("dbus-broker").is_some())
+                {
+                    guard.log_line(
+                        "[HATA] Gerekli sistem aracı bulunamadı: dbus-daemon (dbus-broker algılandı, ancak SafeBox D-Bus yalıtımı için dbus-daemon paketi gereklidir).",
+                    );
+                } else {
+                    guard.log_line(&format!(
+                        "[HATA] Gerekli sistem aracı bulunamadı: {dbus_bin}"
+                    ));
+                }
+                return sys::EXIT_MISSING_TOOL_OR_XEPHYR;
+            }
+        }
+    }
     let Some(systemd_run_bin) = find_in_path("systemd-run") else {
         guard.log_line("[HATA] Gerekli sistem aracı bulunamadı: systemd-run");
         guard.log_line("[HATA] Güvenlik politikası (Cgroup/systemd-run) uygulanamadığı için başlatma iptal edildi.");
@@ -739,6 +988,9 @@ pub(crate) fn run_engine(cfg: SandboxConfig) -> i32 {
     guard.log_line("[BİLGİ] Sandbox başlatılıyor...");
     guard.log_line("[BİLGİ] Çalıştırma zinciri başlatılıyor...");
     guard.log_line("[BİLGİ] systemd-run ile deneniyor...");
+    if let Err(e) = sys::write_secure_file(&paths.engine_heartbeat, b"alive\n") {
+        guard.log_line(&format!("[HATA] Watchdog heartbeat oluşturulamadı: {e}"));
+    }
     if let Err(e) = write_state_json(
         &paths.state_json,
         &cfg,
@@ -781,12 +1033,23 @@ pub(crate) fn run_engine(cfg: SandboxConfig) -> i32 {
         }
     };
 
-    let stderr_thread = systemd_child.stderr.take().map(|stderr| {
+    let systemd_capture = Arc::new(Mutex::new(StderrCapture::default()));
+    let mut stderr_thread = systemd_child.stderr.take().map(|stderr| {
         let log_file = guard.log.as_ref().and_then(EngineLog::try_clone_file);
-        forward_stderr(stderr, "systemd-run", log_file)
+        forward_stderr(
+            stderr,
+            "systemd-run",
+            log_file,
+            Arc::clone(&systemd_capture),
+        )
     });
 
-    let exit_code = monitor_sandbox(&mut guard, &mut systemd_child);
+    let exit_code = monitor_sandbox(
+        &mut guard,
+        &mut systemd_child,
+        &mut stderr_thread,
+        &systemd_capture,
+    );
     if let Some(reader) = stderr_thread {
         if reader.join().is_err() {
             guard.log_line(
@@ -800,7 +1063,12 @@ pub(crate) fn run_engine(cfg: SandboxConfig) -> i32 {
     exit_code
 }
 
-fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
+fn monitor_sandbox(
+    guard: &mut RuntimeGuard,
+    systemd_child: &mut Child,
+    systemd_stderr_thread: &mut Option<thread::JoinHandle<()>>,
+    systemd_capture: &Arc<Mutex<StderrCapture>>,
+) -> i32 {
     let heartbeat = guard.paths.engine_heartbeat.clone();
     let desktop_heartbeat = guard.paths.desktop_heartbeat.clone();
     let mut last_heartbeat = Instant::now();
@@ -871,7 +1139,10 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
                 Ok(None) if started_at.elapsed() >= DESKTOP_PROBE_TIMEOUT => {
                     let _ = probe_child.kill();
                     let _ = probe_child.wait();
-                    if desktop_responsive_state != Some(false) {
+                    if desktop_responsive_state != Some(false)
+                        && file_age_secs(&desktop_heartbeat)
+                            .is_some_and(|age| age >= WATCHDOG_DESKTOP_STALE_SECS)
+                    {
                         guard.log_line(
                             "[UYARI] Xephyr/masaüstü sağlık yoklaması zaman aşımına uğradı (otomatik kapatma devre dışı).",
                         );
@@ -917,23 +1188,31 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
 
         if let Some(xephyr_status) = guard.xephyr.as_mut().map(Child::try_wait) {
             match xephyr_status {
-                Ok(Some(status)) if status.success() => {
-                    abort_probe(&mut desktop_probe);
-                    guard.xephyr = None;
-                    guard.log_line("[BİLGİ] Xephyr kapandı. Sandbox durduruluyor...");
-                    if let Err(error) =
-                        sys::write_secure_file(&guard.paths.xephyr_closed_flag, b"1\n")
-                    {
-                        guard.log_line(&format!(
-                            "[HATA] Xephyr kapanış bayrağı yazılamadı: {error}"
-                        ));
-                    }
-                    stop_sandbox_child(systemd_child);
-                    return sys::EXIT_OK;
-                }
                 Ok(Some(status)) => {
                     abort_probe(&mut desktop_probe);
                     guard.xephyr = None;
+                    if let Some(reader) = guard.xephyr_stderr_reader.take() {
+                        let _ = reader.join();
+                    }
+                    let had_fatal = guard
+                        .xephyr_stderr_capture
+                        .lock()
+                        .map(|s| s.had_fatal_xephyr_error)
+                        .unwrap_or(false);
+                    if is_normal_xephyr_user_close(status, had_fatal) {
+                        if let Err(error) =
+                            sys::write_secure_file(&guard.paths.xephyr_closed_flag, b"1\n")
+                        {
+                            guard.log_line(&format!(
+                                "[HATA] Xephyr kapanış bayrağı yazılamadı: {error}"
+                            ));
+                        }
+                        guard.log_line(
+                            "[BİLGİ] Xephyr penceresi kapatıldı. Sandbox durduruluyor...",
+                        );
+                        stop_sandbox_child(systemd_child);
+                        return sys::EXIT_OK;
+                    }
                     guard.log_line(&format!(
                         "[HATA] Xephyr beklenmedik biçimde kapandı (durum: {status}, çıkış kodu: {}).",
                         status.code().map_or_else(|| "sinyal".into(), |code| code.to_string())
@@ -964,7 +1243,67 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
                     );
                     return sys::EXIT_OK;
                 }
+                if guard.xephyr.is_some() {
+                    let race_deadline = Instant::now() + Duration::from_millis(250);
+                    while Instant::now() < race_deadline {
+                        if let Some(res) = guard.xephyr.as_mut().map(Child::try_wait) {
+                            match res {
+                                Ok(Some(x_status)) => {
+                                    guard.xephyr = None;
+                                    if let Some(reader) = guard.xephyr_stderr_reader.take() {
+                                        let _ = reader.join();
+                                    }
+                                    let had_fatal = guard
+                                        .xephyr_stderr_capture
+                                        .lock()
+                                        .map(|s| s.had_fatal_xephyr_error)
+                                        .unwrap_or(false);
+                                    if is_normal_xephyr_user_close(x_status, had_fatal) {
+                                        let _ = sys::write_secure_file(
+                                            &guard.paths.xephyr_closed_flag,
+                                            b"1\n",
+                                        );
+                                        guard.log_line(
+                                            "[BİLGİ] Xephyr penceresi kapatıldığı için oturum sonlandırıldı.",
+                                        );
+                                        return sys::EXIT_OK;
+                                    }
+                                    guard.log_line(&format!(
+                                        "[HATA] Xephyr beklenmedik biçimde kapandı (durum: {x_status}, çıkış kodu: {}).",
+                                        x_status
+                                            .code()
+                                            .map_or_else(|| "sinyal".into(), |code| code.to_string())
+                                    ));
+                                    return sys::EXIT_MISSING_TOOL_OR_XEPHYR;
+                                }
+                                Ok(None) => thread::sleep(Duration::from_millis(25)),
+                                Err(_) => break,
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if let Some(reader) = systemd_stderr_thread.take() {
+                    let _ = reader.join();
+                }
                 let rc = status.code().unwrap_or(1);
+                if rc == 127 {
+                    let missing_tool = systemd_capture
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.missing_tool.clone());
+                    if let Some(tool) = missing_tool {
+                        guard.log_line(&format!(
+                            "[HATA] Gerekli sistem/oturum aracı bulunamadı: {tool} (Çıkış kodu: 127)"
+                        ));
+                    } else {
+                        guard.log_line(
+                            "[HATA] Oturum başlatılırken gerekli bir komut veya araç bulunamadı (Çıkış kodu: 127).",
+                        );
+                    }
+                    return sys::EXIT_MISSING_TOOL_OR_XEPHYR;
+                }
                 guard.log_line(&format!(
                     "[HATA] systemd-run başarısız oldu (Hata Kodu: {rc})"
                 ));
@@ -979,7 +1318,12 @@ fn monitor_sandbox(guard: &mut RuntimeGuard, systemd_child: &mut Child) -> i32 {
             }
         }
 
-        thread::sleep(Duration::from_millis(50));
+        let poll_sleep = if desktop_probe.is_some() {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(150)
+        };
+        thread::sleep(poll_sleep);
     }
 }
 
@@ -1605,5 +1949,129 @@ mod tests {
         assert_eq!(exec_bwrap_bridge(&bwrap_json, Some(&bpf), &cmd), 1);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn classify_stderr_labels_non_fatal_lines_correctly() {
+        let mut in_xkb = false;
+        assert_eq!(
+            classify_stderr_line(
+                "systemd-run",
+                "Running as unit: safebox-app.scope; invocation ID: 1234",
+                &mut in_xkb
+            ),
+            StderrLevel::Info
+        );
+        assert_eq!(
+            classify_stderr_line("systemd-run", "Finished with result: success.", &mut in_xkb),
+            StderrLevel::Info
+        );
+        assert_eq!(
+            classify_stderr_line(
+                "Xephyr",
+                "_XSERVTransmkdir: Owner of /tmp/.X11-unix should be set to root",
+                &mut in_xkb
+            ),
+            StderrLevel::Warn
+        );
+        assert_eq!(
+            classify_stderr_line(
+                "Xephyr",
+                "The XKEYBOARD keymap compiler (xkbcomp) reports:",
+                &mut in_xkb
+            ),
+            StderrLevel::Warn
+        );
+        assert!(in_xkb);
+        assert_eq!(
+            classify_stderr_line(
+                "Xephyr",
+                "> Warning:          Could not resolve keysym XF86CameraAccessEnable",
+                &mut in_xkb
+            ),
+            StderrLevel::Warn
+        );
+        assert_eq!(
+            classify_stderr_line(
+                "Xephyr",
+                "Errors from xkbcomp are not fatal to the X server",
+                &mut in_xkb
+            ),
+            StderrLevel::Info
+        );
+        assert!(!in_xkb);
+        assert_eq!(
+            classify_stderr_line(
+                "systemd-run",
+                "X connection to :10 broken (explicit kill or server shutdown).",
+                &mut in_xkb
+            ),
+            StderrLevel::Info
+        );
+        assert_eq!(
+            classify_stderr_line(
+                "systemd-run",
+                "XIO:  fatal IO error 2 (No such file or directory) on X server \":10\"",
+                &mut in_xkb
+            ),
+            StderrLevel::Info
+        );
+        assert_eq!(
+            classify_stderr_line(
+                "systemd-run",
+                "after 939 requests (939 known processed) with 7 events remaining.",
+                &mut in_xkb
+            ),
+            StderrLevel::Info
+        );
+        assert_eq!(
+            classify_stderr_line("Xephyr", "Fatal server error: crash", &mut in_xkb),
+            StderrLevel::Error
+        );
+        assert!(is_fatal_xephyr_stderr(
+            "Fatal server error: crash",
+            StderrLevel::Error
+        ));
+        assert!(!is_fatal_xephyr_stderr(
+            "_XSERVTransmkdir: Owner of /tmp/.X11-unix should be set to root",
+            StderrLevel::Warn
+        ));
+    }
+
+    #[test]
+    fn extract_missing_tool_parses_dbus_and_shell_errors() {
+        assert_eq!(
+            extract_missing_tool(
+                "[ERROR] Required D-Bus tool is missing: dbus-daemon. / [HATA] ..."
+            ),
+            Some("dbus-daemon".to_string())
+        );
+        assert_eq!(
+            extract_missing_tool("Gerekli D-Bus aracı bulunamadı: dbus-run-session."),
+            Some("dbus-run-session".to_string())
+        );
+        assert_eq!(
+            extract_missing_tool("bash: line 1: dbus-daemon: command not found"),
+            Some("dbus-daemon".to_string())
+        );
+        assert_eq!(
+            extract_missing_tool("bwrap: execvp /usr/bin/openbox: No such file or directory"),
+            Some("/usr/bin/openbox".to_string())
+        );
+    }
+
+    #[test]
+    fn xephyr_exit_distinguishes_user_close_from_fatal_crash() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let ok = ExitStatus::from_raw(0);
+        assert!(is_normal_xephyr_user_close(ok, false));
+
+        let code1 = ExitStatus::from_raw(1 << 8);
+        assert!(is_normal_xephyr_user_close(code1, false));
+        assert!(!is_normal_xephyr_user_close(code1, true));
+
+        let code23 = ExitStatus::from_raw(23 << 8);
+        assert!(!is_normal_xephyr_user_close(code23, false));
     }
 }

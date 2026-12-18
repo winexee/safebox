@@ -17,6 +17,7 @@ Depends: ${misc:Depends},
          bubblewrap,
          xserver-xephyr,
          dbus-x11,
+         dbus-daemon,
          python3,
          python3-gi,
          python3-gi-cairo,
@@ -25,14 +26,15 @@ Depends: ${misc:Depends},
          librsvg2-common,
          adwaita-icon-theme,
          gsettings-desktop-schemas,
-         debootstrap,
          pkexec | policykit-1,
          openbox,
          x11-utils,
          util-linux,
          systemd
 Recommends: pulseaudio-utils | pipewire-pulse,
-            xterm | x-terminal-emulator
+            xterm | x-terminal-emulator,
+            x11-xserver-utils
+Suggests: debootstrap
 Description: Namespace tabanlı izole konteyner masaüstü ortamı
  SafeBox; Bubblewrap, Xephyr ve Openbox/IceWM/XFCE/Cinnamon oturumlarını
  birleştirerek Salt Okunur Ana Sistem veya İzole RootFS modunda çalışan

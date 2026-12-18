@@ -275,6 +275,8 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
              touch \"/tmp/.X${{disp}}-lock\" \"/tmp/.X11-unix/X${{disp}}\"\n\
              trap \"exit 0\" TERM INT\n\
              if [ \"${{MOCK_XEPHYR_CRASH:-0}}\" = \"1\" ]; then echo 'mock Xephyr startup failure' >&2; sleep 0.6; exit 23; fi\n\
+             if [ \"${{MOCK_XEPHYR_FATAL_CODE1:-0}}\" = \"1\" ]; then echo 'Fatal server error: simulated crash' >&2; sleep 0.6; exit 1; fi\n\
+             if [ \"${{MOCK_XEPHYR_CLOSE_CODE1:-0}}\" = \"1\" ]; then sleep 0.6; exit 1; fi\n\
              if [ \"${{MOCK_XEPHYR_AUTO_CLOSE:-0}}\" = \"1\" ]; then sleep 0.6; exit 0; fi\n\
              while true; do sleep 0.1; done\n",
             trace_dir.join("xephyr_args").display()
@@ -303,6 +305,7 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
              echo \"FD7_BYTES=$(wc -c <&7 2>/dev/null || echo ERR)\" > \"{}\"\n\
              echo '{{\"child-pid\": 99999}}' >&8 2>/dev/null || echo 'FD8=ERR' >> \"{}\"\n\
              if [ \"${{MOCK_BWRAP_FAIL:-0}}\" = \"1\" ]; then echo 'mock bwrap mount failed' >&2; exit 42; fi\n\
+             if [ \"${{MOCK_BWRAP_MISSING_DBUS:-0}}\" = \"1\" ]; then echo '[ERROR] Required D-Bus tool is missing: dbus-daemon.' >&2; exit 127; fi\n\
              if [ \"${{MOCK_BWRAP_SLEEP:-0}}\" = \"1\" ]; then sleep 3; fi\n\
              exit 0\n",
             trace_dir.join("bwrap_args").display(),
@@ -388,6 +391,7 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
     );
     let xephyr_args = fs::read_to_string(trace_dir.join("xephyr_args")).unwrap();
     assert!(xephyr_args.contains("-nolisten tcp"));
+    assert!(xephyr_args.contains("-noreset"));
     let bwrap_args = fs::read_to_string(trace_dir.join("bwrap_args")).unwrap();
     assert!(bwrap_args.contains("--unshare-cgroup-try"));
     assert!(bwrap_args.contains("--unshare-net"));
@@ -415,12 +419,38 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
     assert!(xephyr_stderr.contains("mock Xephyr startup failure"));
     assert!(xephyr_stderr.contains("Xephyr beklenmedik biçimde kapandı"));
 
-    // 4. Xephyr window close -> clean exit 0
+    // 4. Xephyr window close (exit 0 and exit 1 without fatal error) -> clean exit 0
     let out2 = run_in_bwrap(
         &[("MOCK_XEPHYR_AUTO_CLOSE", "1"), ("MOCK_BWRAP_SLEEP", "1")],
         &base_cmd,
     );
     assert_eq!(out2.status.code(), Some(0));
+
+    let out2_code1 = run_in_bwrap(
+        &[("MOCK_XEPHYR_CLOSE_CODE1", "1"), ("MOCK_BWRAP_SLEEP", "1")],
+        &base_cmd,
+    );
+    assert_eq!(out2_code1.status.code(), Some(0));
+
+    // 4b. Xephyr exit 1 WITH fatal error -> exit 102
+    let out_fatal_code1 = run_in_bwrap(
+        &[("MOCK_XEPHYR_FATAL_CODE1", "1"), ("MOCK_BWRAP_SLEEP", "1")],
+        &base_cmd,
+    );
+    assert_eq!(out_fatal_code1.status.code(), Some(102));
+
+    // 4c. Exit 127 from missing dbus-daemon reports missing tool (102), not Cgroup failure (107)
+    let out_127 = run_in_bwrap(&[("MOCK_BWRAP_MISSING_DBUS", "1")], &base_cmd);
+    assert_eq!(out_127.status.code(), Some(102));
+    let out_127_stderr = String::from_utf8_lossy(&out_127.stderr);
+    assert!(
+        out_127_stderr.contains("dbus-daemon"),
+        "expected missing tool name in stderr: {out_127_stderr}"
+    );
+    assert!(
+        !out_127_stderr.contains("Cgroup/systemd-run"),
+        "should not emit misleading Cgroup policy error on 127: {out_127_stderr}"
+    );
 
     // 5. Concurrent flock collision -> exit 106
     let flock_script = format!(
@@ -1348,6 +1378,34 @@ fn real_desktop_session_openbox_dbus_and_exit_propagation() {
             log_fail.contains("exit code 42") || log_fail.contains("Hata Kodu: 42"),
             "expected exit code 42 propagation in log={log_fail}"
         );
+
+        // Plain `openbox` path avoids openbox-session/autostart and configures #1e1e2e background
+        let xsetroot_stub = rootfs.join("usr/bin/xsetroot");
+        make_executable(&xsetroot_stub, "#!/bin/sh\nexit 0\n");
+        let plain_openbox_stub = rootfs.join("usr/bin/openbox");
+        make_executable(
+            &plain_openbox_stub,
+            "#!/bin/sh\n\
+             [ \"$1\" = \"--sm-disable\" ] || exit 21\n\
+             [ \"$2\" = \"--startup\" ] || exit 22\n\
+             [ -x \"$3\" ] || exit 23\n\
+             case \"$(cat \"$3\")\" in\n\
+               *'xsetroot -solid \"#1e1e2e\"'*) ;;\n\
+               *) exit 24 ;;\n\
+             esac\n\
+             echo \"GUEST_PLAIN_OPENBOX_OK\"\n\
+             exit 0\n",
+        );
+        let plain_out = run_in_tmp_ns(&ok_cmd);
+        let log_plain = fs::read_to_string(home.join(".local/share/safebox/safebox-engine.log"))
+            .unwrap_or_default();
+        assert_eq!(
+            plain_out.status.code(),
+            Some(0),
+            "plain openbox path failed: stderr={} log={log_plain}",
+            String::from_utf8_lossy(&plain_out.stderr)
+        );
+        assert!(log_plain.contains("GUEST_PLAIN_OPENBOX_OK"), "{log_plain}");
     } else {
         eprintln!("SKIPPED: dbus-daemon/dbus-run-session missing for guest-init dbus test");
     }

@@ -188,6 +188,11 @@ pub(crate) fn build_host_mount_args(
             if fs::symlink_metadata(&private_dir).is_ok_and(|metadata| metadata.is_dir()) {
                 args.extend(["--tmpfs".into(), "/etc/ssl/private".into()]);
             }
+        } else if entry == "xdg" {
+            let autostart_dir = resolved.join("autostart");
+            if fs::symlink_metadata(&autostart_dir).is_ok_and(|metadata| metadata.is_dir()) {
+                args.extend(["--tmpfs".into(), "/etc/xdg/autostart".into()]);
+            }
         }
     }
     Ok(args)
@@ -962,6 +967,37 @@ mod tests {
         assert!(args
             .windows(3)
             .any(|w| w == ["--symlink", "/run", "/var/run"]));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn host_mounts_mask_etc_xdg_autostart_with_tmpfs() {
+        let tmp =
+            std::env::temp_dir().join(format!("safebox_host_xdg_autostart_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        for path in ["usr", "bin", "sbin", "lib", "etc/xdg/autostart"] {
+            fs::create_dir_all(tmp.join(path)).unwrap();
+        }
+        fs::write(
+            tmp.join("etc/xdg/autostart/deja-dup-monitor.desktop"),
+            "[Desktop Entry]\nName=Backup\n",
+        )
+        .unwrap();
+
+        let args = build_host_mount_args(&tmp, false).unwrap();
+        let xdg_bind_pos = args
+            .windows(3)
+            .position(|w| w[0] == "--ro-bind" && w[2] == "/etc/xdg")
+            .expect("/etc/xdg should be bound");
+        let autostart_mask_pos = args
+            .windows(2)
+            .position(|w| w == ["--tmpfs", "/etc/xdg/autostart"])
+            .expect("/etc/xdg/autostart should be masked with tmpfs");
+        assert!(
+            autostart_mask_pos > xdg_bind_pos,
+            "autostart mask must follow /etc/xdg bind: {args:?}"
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

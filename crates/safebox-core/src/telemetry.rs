@@ -125,21 +125,26 @@ pub(crate) fn file_age_secs(path: &Path) -> Option<u32> {
     Some(age.min(u32::MAX as u64) as u32)
 }
 
-fn read_proc_stat_fields(proc_root: &Path, pid: u32) -> Option<Vec<String>> {
-    let raw = fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
-    let rparen = raw.rfind(')')?;
-    let rest = raw.get(rparen + 2..)?;
-    Some(rest.split_whitespace().map(str::to_string).collect())
+fn parse_proc_stat(raw: &str) -> (Option<char>, Option<u64>) {
+    let Some(rparen) = raw.rfind(')') else {
+        return (None, None);
+    };
+    let Some(rest) = raw.get(rparen + 2..) else {
+        return (None, None);
+    };
+    let mut fields = rest.split_whitespace();
+    let state = fields.next().and_then(|f| f.chars().next());
+    let starttime = fields.nth(18).and_then(|f| f.parse::<u64>().ok());
+    (state, starttime)
 }
 
-fn read_proc_state(proc_root: &Path, pid: u32) -> Option<char> {
-    let fields = read_proc_stat_fields(proc_root, pid)?;
-    fields.first()?.chars().next()
+fn read_proc_stat_summary(proc_root: &Path, pid: u32) -> Option<(Option<char>, Option<u64>)> {
+    let raw = fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    Some(parse_proc_stat(&raw))
 }
 
 pub(crate) fn read_proc_starttime(proc_root: &Path, pid: u32) -> Option<u64> {
-    let fields = read_proc_stat_fields(proc_root, pid)?;
-    fields.get(19)?.parse::<u64>().ok()
+    read_proc_stat_summary(proc_root, pid).and_then(|(_, starttime)| starttime)
 }
 
 fn process_has_executable_at(proc_root: &Path, pid: u32, expected: &str) -> bool {
@@ -178,14 +183,15 @@ pub(crate) fn verify_target_identity(
     if !pdir.is_dir() {
         return false;
     }
-    if read_proc_state(proc_root, pid) == Some('Z') {
+    let stat_summary = read_proc_stat_summary(proc_root, pid);
+    if stat_summary.and_then(|(state, _)| state) == Some('Z') {
         return false;
     }
     if !process_has_executable_at(proc_root, pid, expected_exe) {
         return false;
     }
     if let Some(exp_start) = expected_starttime {
-        if read_proc_starttime(proc_root, pid) != Some(exp_start) {
+        if stat_summary.and_then(|(_, start)| start) != Some(exp_start) {
             return false;
         }
     }
@@ -304,7 +310,7 @@ fn cgroup_resource_usage(pid: u32, proc_root: &Path, cgroup_root: &Path) -> Cgro
 }
 
 fn missing_host_mode_requirements() -> Vec<&'static str> {
-    ["bwrap", "Xephyr"]
+    ["bwrap", "Xephyr", "dbus-daemon", "dbus-run-session"]
         .into_iter()
         .filter(|name| find_in_path(name).is_none())
         .collect()
@@ -353,34 +359,33 @@ fn try_build_status_json_payload(
 
     if let Some(pid) = candidate_pid {
         let pdir = proc_root.join(pid.to_string());
-        let starttime_ok = match (state_core_starttime, read_proc_starttime(proc_root, pid)) {
-            (Some(core_ts), Some(bwrap_ts)) => bwrap_ts >= core_ts,
-            _ => true,
-        };
-        let exe_ok = if pdir.join("exe").exists() {
-            process_has_executable_at(proc_root, pid, "bwrap")
-        } else {
-            true
-        };
-        let cgroup_ok_now = process_in_safebox_scope_at(proc_root, pid);
-        let cmdline_ok = process_command_contains_at(proc_root, pid, "safebox-sandbox");
-        if pdir.is_dir()
-            && read_proc_state(proc_root, pid) != Some('Z')
-            && exe_ok
-            && starttime_ok
-            && (cgroup_ok_now || cmdline_ok)
-        {
-            active_child_pid = Some(pid);
-            cgroup_ok = cgroup_ok_now;
-            if let Ok(st) = fs::read_to_string(pdir.join("status")) {
-                for line in st.lines() {
-                    if let Some((k, v)) = line.split_once(':') {
-                        let val = v.trim().to_string();
-                        match k.trim() {
-                            "NoNewPrivs" => no_new_privs = Some(val),
-                            "Seccomp" => seccomp_mode = Some(val),
-                            "Cpus_allowed_list" => cpus_allowed = Some(val),
-                            _ => {}
+        if pdir.is_dir() {
+            let stat_summary = read_proc_stat_summary(proc_root, pid);
+            let not_zombie = stat_summary.and_then(|(state, _)| state) != Some('Z');
+            let starttime_ok = match (state_core_starttime, stat_summary.and_then(|(_, ts)| ts)) {
+                (Some(core_ts), Some(bwrap_ts)) => bwrap_ts >= core_ts,
+                _ => true,
+            };
+            let exe_ok = if pdir.join("exe").exists() {
+                process_has_executable_at(proc_root, pid, "bwrap")
+            } else {
+                true
+            };
+            let cgroup_ok_now = process_in_safebox_scope_at(proc_root, pid);
+            let cmdline_ok = process_command_contains_at(proc_root, pid, "safebox-sandbox");
+            if not_zombie && exe_ok && starttime_ok && (cgroup_ok_now || cmdline_ok) {
+                active_child_pid = Some(pid);
+                cgroup_ok = cgroup_ok_now;
+                if let Ok(st) = fs::read_to_string(pdir.join("status")) {
+                    for line in st.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            let val = v.trim().to_string();
+                            match k.trim() {
+                                "NoNewPrivs" => no_new_privs = Some(val),
+                                "Seccomp" => seccomp_mode = Some(val),
+                                "Cpus_allowed_list" => cpus_allowed = Some(val),
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -388,49 +393,63 @@ fn try_build_status_json_payload(
         }
     }
 
-    let check_proc_component =
-        |pid_opt: Option<u32>, exe: &str, exp_start: Option<u64>, req_arg: Option<&str>| -> bool {
-            let Some(pid) = pid_opt else {
-                return false;
-            };
-            let pdir = proc_root.join(pid.to_string());
-            if !pdir.is_dir() || read_proc_state(proc_root, pid) == Some('Z') {
-                return false;
-            }
-            if pdir.join("exe").exists() && !process_has_executable_at(proc_root, pid, exe) {
-                return false;
-            }
-            if let Some(exp) = exp_start {
-                if let Some(cur) = read_proc_starttime(proc_root, pid) {
-                    if cur != exp {
-                        return false;
-                    }
-                } else if pdir.join("stat").exists() {
-                    return false;
-                }
-            }
-            if let Some(arg) = req_arg {
-                if pdir.join("cmdline").exists()
-                    && !process_command_contains_at(proc_root, pid, arg)
-                {
-                    return false;
-                }
-            }
-            true
+    let check_proc_component = |pid_opt: Option<u32>,
+                                exe: &str,
+                                exp_start: Option<u64>,
+                                req_arg: Option<&str>|
+     -> (bool, Option<char>) {
+        let Some(pid) = pid_opt else {
+            return (false, None);
         };
+        let pdir = proc_root.join(pid.to_string());
+        if !pdir.is_dir() {
+            return (false, None);
+        }
+        let stat_summary = read_proc_stat_summary(proc_root, pid);
+        let state = stat_summary.and_then(|(s, _)| s);
+        if state == Some('Z') {
+            return (false, state);
+        }
+        if pdir.join("exe").exists() && !process_has_executable_at(proc_root, pid, exe) {
+            return (false, state);
+        }
+        if let Some(exp) = exp_start {
+            if let Some(cur) = stat_summary.and_then(|(_, start)| start) {
+                if cur != exp {
+                    return (false, state);
+                }
+            } else if pdir.join("stat").exists() {
+                return (false, state);
+            }
+        }
+        if let Some(arg) = req_arg {
+            if pdir.join("cmdline").exists() && !process_command_contains_at(proc_root, pid, arg) {
+                return (false, state);
+            }
+        }
+        (true, state)
+    };
 
-    let engine_alive =
+    let (engine_alive, _) =
         check_proc_component(state_core_pid, "safebox-core", state_core_starttime, None);
-    let xephyr_alive = check_proc_component(
+    let (xephyr_alive, xephyr_state) = check_proc_component(
         state_xephyr_pid,
         "Xephyr",
         state_xephyr_starttime,
         state_display.as_deref(),
     );
-    let xephyr_stopped = state_xephyr_pid
-        .is_some_and(|pid| matches!(read_proc_state(proc_root, pid), Some('T' | 't')));
+    let xephyr_stopped = matches!(xephyr_state, Some('T' | 't'));
     let bwrap_alive = active_child_pid.is_some();
-    let running = bwrap_alive || engine_alive || xephyr_alive;
+    let xephyr_closing = sys::is_owned_regular_file(&paths.xephyr_closed_flag);
+    let running = if xephyr_closing && !xephyr_alive {
+        false
+    } else {
+        bwrap_alive || engine_alive || xephyr_alive
+    };
+    let startup_grace = candidate_pid.is_none()
+        && engine_alive
+        && xephyr_alive
+        && file_age_secs(&paths.state_json).is_some_and(|age| age < WATCHDOG_ENGINE_STALE_SECS);
 
     let watchdog_age_secs = if running {
         file_age_secs(&paths.engine_heartbeat)
@@ -456,8 +475,10 @@ fn try_build_status_json_payload(
 
     let health_state = if !running {
         "idle"
-    } else if state_xephyr_pid.is_some() && !xephyr_alive {
+    } else if state_xephyr_pid.is_some() && !xephyr_alive && !xephyr_closing {
         "xephyr_dead"
+    } else if startup_grace {
+        "starting"
     } else if state_core_pid.is_some() && (!bwrap_alive || !engine_alive) {
         "degraded"
     } else if watchdog_age_secs.is_none_or(|age| age >= WATCHDOG_ENGINE_STALE_SECS) {
@@ -951,6 +972,62 @@ mod tests {
             &cgroup_root
         )
         .is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn telemetry_handles_startup_grace_and_xephyr_user_close_without_false_alerts() {
+        let tmp = std::env::temp_dir().join(format!("safebox_unit_telem_grace_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = RuntimePaths::for_test_base(&tmp);
+        fs::create_dir_all(&paths.runtime_dir).unwrap();
+        let proc_root = tmp.join("proc");
+        let cgroup_root = tmp.join("cgroup");
+        fs::create_dir_all(proc_root.join("4000")).unwrap();
+        fs::create_dir_all(proc_root.join("4001")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/safebox-core", proc_root.join("4000/exe")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/Xephyr", proc_root.join("4001/exe")).unwrap();
+
+        let mkstat = |comm: &str, state: char, starttime: u64| {
+            let mut line = format!("1 ({comm}) {state} ");
+            for _ in 1..19 {
+                line.push_str("0 ");
+            }
+            line.push_str(&format!("{starttime} 0 0\n"));
+            line
+        };
+        fs::write(
+            proc_root.join("4000/stat"),
+            mkstat("safebox-core", 'S', 100),
+        )
+        .unwrap();
+        fs::write(proc_root.join("4001/stat"), mkstat("Xephyr", 'S', 110)).unwrap();
+        fs::write(proc_root.join("4001/cmdline"), b"/usr/bin/Xephyr\0:10\0").unwrap();
+
+        fs::write(
+            &paths.state_json,
+            r#"{"core_pid": 4000, "core_starttime": 100, "xephyr_pid": 4001, "xephyr_starttime": 110, "display": ":10"}"#,
+        )
+        .unwrap();
+        fs::write(&paths.engine_heartbeat, b"alive\n").unwrap();
+
+        // Startup grace before bwrap writes safebox-bwrap.json -> "starting", not "degraded"
+        let starting = build_status_json_payload(&paths, &tmp.join("rf"), &proc_root, &cgroup_root);
+        assert_eq!(
+            extract_json_string(&starting, "health_state"),
+            Some("starting".into())
+        );
+
+        // Normal user close: xephyr-closed flag present + Xephyr gone -> "idle" (running=false), not "xephyr_dead"
+        fs::remove_dir_all(proc_root.join("4001")).unwrap();
+        fs::write(&paths.xephyr_closed_flag, b"1\n").unwrap();
+        let closing = build_status_json_payload(&paths, &tmp.join("rf"), &proc_root, &cgroup_root);
+        assert_eq!(extract_json_bool(&closing, "running"), Some(false));
+        assert_eq!(
+            extract_json_string(&closing, "health_state"),
+            Some("idle".into())
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

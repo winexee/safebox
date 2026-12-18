@@ -14,8 +14,10 @@ import time
 
 from safebox_diagnostics import run_diagnostics
 from safebox_gui_state import (
+    ACTIVE_POLL_INTERVAL_SECONDS,
     DEFAULT_PERMISSIONS,
     DESKTOP_ENVIRONMENTS,
+    IDLE_POLL_INTERVAL_SECONDS,
     RAM_LIMITS,
     RESOLUTIONS,
     SECURITY_PROFILES,
@@ -26,12 +28,15 @@ from safebox_gui_state import (
     detect_active_security_profile,
     format_memory_usage,
     get_app_version,
+    idle_runtime_fingerprint,
     load_user_settings,
     next_cpu_sample_state,
     parse_host_mode_status,
+    poll_interval_seconds,
     resolve_bin,
     runtime_dir,
     security_profile_settings,
+    should_skip_idle_poll,
     save_user_settings,
     translate,
     validate_import_file_candidate,
@@ -44,10 +49,43 @@ get_runtime_dir = runtime_dir
 _GTK = None
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
+APP_CSS = """
+window.safebox-main, window.safebox-main.background { background-color: @window_bg_color; color: @window_fg_color; }
+window.safebox-main popover,
+window.safebox-main popover.background,
+popover,
+popover.background {
+    background: transparent;
+    background-color: transparent;
+    box-shadow: none;
+}
+window.safebox-main popover > contents,
+window.safebox-main popover.background > contents {
+    background-color: @popover_bg_color;
+    color: @popover_fg_color;
+    border-radius: 12px;
+}
+window.safebox-main popover > arrow,
+window.safebox-main popover.background > arrow {
+    background-color: @popover_bg_color;
+}
+.hero { background-color: @card_bg_color; color: @card_fg_color; border: 1px solid @borders; border-radius: 14px; padding: 22px; }
+.status-pill { background-color: alpha(@success_bg_color, 0.16); color: @success_color; border-radius: 999px; padding: 5px 10px; }
+.warning-pill { background-color: alpha(@warning_bg_color, 0.16); color: @warning_color; border-radius: 999px; padding: 4px 9px; }
+.permission-warning-pill { background-color: alpha(@warning_bg_color, 0.16); color: @warning_color; border-radius: 999px; font-size: 11px; padding: 2px 8px; min-height: 0; }
+.muted { color: alpha(@window_fg_color, 0.7); }
+.console-frame { background-color: @view_bg_color; border: 1px solid @borders; border-radius: 12px; }
+.console { background-color: @view_bg_color; color: @view_fg_color; }
+button.suggested-action { background-color: @accent_bg_color; color: @accent_fg_color; }
+"""
+
 
 def is_error_log_line(message, is_error=False):
     """Return whether a console line should use the error color."""
-    return bool(is_error) or str(message).lstrip().startswith(
+    stripped = str(message).lstrip()
+    if stripped.startswith(("[INFO]", "[BİLGİ]", "[WARN]", "[UYARI]")):
+        return False
+    return bool(is_error) or stripped.startswith(
         ("[HATA]", "[ERROR]", "[STDERR]", "✗")
     )
 
@@ -78,6 +116,10 @@ class SafeBoxGUI:
         self._updating_settings = False
         self._status_data = {}
         self._status_refresh_pending = False
+        self._closing = False
+        self._poll_source_id = None
+        self._poll_interval_secs = None
+        self._last_idle_fingerprint = None
         self._watchdog_strikes = 0
         self._watchdog_state = "idle"
         self._watchdog_unresponsive = False
@@ -93,6 +135,7 @@ class SafeBoxGUI:
         self.window.add_css_class("safebox-main")
         self.window.set_default_size(1040, 720)
         self.window.set_title(f"SafeBox {self.version}")
+        self.window.connect("close-request", self._on_window_close_request)
 
         Adw.StyleManager.get_default().set_color_scheme(
             (
@@ -123,32 +166,14 @@ class SafeBoxGUI:
         self.append_log(translate(self.language, "sandbox_ready_log", version=self.version))
         self.append_log(translate(self.language, "console_help_hint"))
         self.refresh_status()
-        GLib.timeout_add_seconds(2, self._poll_status)
+        self._schedule_status_poll()
 
     def _install_styles(self):
-        css = """
-        window.safebox-main, window.safebox-main .background { background-color: #1E1F22; color: #E5E7EB; }
-        .hero { background-color: #27292E; border: 1px solid #32353B; border-radius: 14px; padding: 22px; }
-        .status-pill { background-color: alpha(#22C55E, 0.16); color: #22C55E; border-radius: 999px; padding: 5px 10px; }
-        .warning-pill { background-color: alpha(#F59E0B, 0.16); color: #F59E0B; border-radius: 999px; padding: 4px 9px; }
-        .permission-warning-pill { background-color: alpha(#F59E0B, 0.16); color: #F59E0B; border-radius: 999px; font-size: 11px; padding: 2px 8px; min-height: 0; }
-        .muted { color: #9CA3AF; }
-        .console-frame { background-color: #222429; border: 1px solid #32353B; border-radius: 12px; }
-        .console { background-color: #222429; color: #E5E7EB; }
-        button.suggested-action { background-color: #3B82F6; color: #F1F5F9; }
-        window.safebox-main.light, window.safebox-main.light .background { background-color: #F1F3F5; color: #25272B; }
-        .light .hero { background-color: #FAFBFC; border-color: #D9DDE3; }
-        .light .console-frame { background-color: #F7F8FA; border-color: #D9DDE3; }
-        .light .console { background-color: #F7F8FA; color: #25272B; }
-        .light .muted { color: #4B5563; }
-        .light .status-pill { background-color: alpha(#16A34A, 0.14); color: #15803D; }
-        .light .warning-pill, .light .permission-warning-pill { background-color: alpha(#D97706, 0.14); color: #B45309; }
-        """
         provider = self.Gtk.CssProvider()
         if hasattr(provider, "load_from_string"):
-            provider.load_from_string(css)
+            provider.load_from_string(APP_CSS)
         else:
-            provider.load_from_data(css)
+            provider.load_from_data(APP_CSS)
         self.Gtk.StyleContext.add_provider_for_display(
             self.Gdk.Display.get_default(),
             provider,
@@ -309,6 +334,8 @@ class SafeBoxGUI:
     def _combo_row(self, group, title_key, values, active):
         row = self.Adw.ComboRow()
         self._bind(row, "set_title", title_key)
+        if hasattr(row, "set_subtitle_lines"):
+            row.set_subtitle_lines(2)
         model = self.Gtk.StringList.new(values)
         row.set_model(model)
         row.set_selected(active)
@@ -1086,7 +1113,9 @@ class SafeBoxGUI:
             self.append_log(translate(self.language, "core_binary_missing"), is_error=True)
             return
         self._busy_stopping = True
+        self._last_idle_fingerprint = None
         self._update_status_labels()
+        self._schedule_status_poll(ACTIVE_POLL_INTERVAL_SECONDS)
         self.append_log(translate(self.language, "stopping_sandbox"))
 
         def stop_thread():
@@ -1195,7 +1224,58 @@ class SafeBoxGUI:
         elif prev_unresponsive and state == "healthy":
             self.append_log(translate(self.language, "watchdog_state_recovered"))
 
+    def _is_busy(self):
+        return bool(
+            getattr(self, "_busy_starting", False)
+            or getattr(self, "_busy_importing", False)
+            or getattr(self, "_busy_installing", False)
+            or getattr(self, "_busy_stopping", False)
+        )
+
+    def _current_idle_fingerprint(self):
+        status = getattr(self, "_status_data", None)
+        rootfs_path = (
+            status.get("rootfs_path")
+            if isinstance(status, dict) and status.get("rootfs_path")
+            else "/var/lib/safebox/rootfs"
+        )
+        return idle_runtime_fingerprint(get_runtime_dir(), rootfs_path)
+
+    def _cancel_status_poll(self):
+        source_id = getattr(self, "_poll_source_id", None)
+        self._poll_source_id = None
+        self._poll_interval_secs = None
+        if source_id is not None and hasattr(self, "GLib") and hasattr(self.GLib, "source_remove"):
+            try:
+                self.GLib.source_remove(source_id)
+            except Exception:
+                pass
+
+    def _on_window_close_request(self, *_args):
+        self._closing = True
+        self._cancel_status_poll()
+        return False
+
+    def _schedule_status_poll(self, interval_secs=None):
+        if getattr(self, "_closing", False):
+            return
+        if not hasattr(self, "GLib") or not hasattr(self.GLib, "timeout_add_seconds"):
+            return
+        target = interval_secs or poll_interval_seconds(
+            getattr(self, "_status_data", None), busy=self._is_busy()
+        )
+        if (
+            getattr(self, "_poll_source_id", None) is not None
+            and getattr(self, "_poll_interval_secs", None) == target
+        ):
+            return
+        self._cancel_status_poll()
+        self._poll_interval_secs = target
+        self._poll_source_id = self.GLib.timeout_add_seconds(target, self._poll_status)
+
     def refresh_status(self):
+        if getattr(self, "_closing", False):
+            return
         self._update_status_labels()
         if self._status_refresh_pending:
             return
@@ -1213,14 +1293,45 @@ class SafeBoxGUI:
 
     def _finish_status_refresh(self, status, diagnostic):
         self._status_refresh_pending = False
+        if getattr(self, "_closing", False):
+            return False
         self._status_data = status or {}
         self._status_diagnostic = diagnostic
         self._advance_watchdog_state(self._status_data)
         self._update_status_labels()
         self._update_resource_monitor(self._status_data)
+        if (
+            isinstance(status, dict)
+            and status.get("running") is False
+            and diagnostic is None
+            and not self._is_busy()
+        ):
+            self._last_idle_fingerprint = self._current_idle_fingerprint()
+        else:
+            self._last_idle_fingerprint = None
+        self._schedule_status_poll()
         return False
 
     def _poll_status(self):
+        if getattr(self, "_closing", False):
+            self._poll_source_id = None
+            self._poll_interval_secs = None
+            return False
+        if getattr(self, "_status_refresh_pending", False):
+            return True
+        busy = self._is_busy()
+        status = getattr(self, "_status_data", None)
+        if not busy and isinstance(status, dict) and status.get("running") is False:
+            current_fp = self._current_idle_fingerprint()
+            if should_skip_idle_poll(
+                status,
+                busy=busy,
+                diagnostic=getattr(self, "_status_diagnostic", None),
+                previous_fingerprint=getattr(self, "_last_idle_fingerprint", None),
+                current_fingerprint=current_fp,
+            ):
+                self._schedule_status_poll(IDLE_POLL_INTERVAL_SECONDS)
+                return True
         self.refresh_status()
         return True
 
@@ -1620,7 +1731,9 @@ class SafeBoxGUI:
         self.btn_import_file.set_sensitive(False)
         self._busy_starting = True
         self._busy_importing = bool(import_file)
+        self._last_idle_fingerprint = None
         self._update_status_labels()
+        self._schedule_status_poll(ACTIVE_POLL_INTERVAL_SECONDS)
         self.append_log(
             translate(
                 self.language,
@@ -1764,7 +1877,10 @@ class SafeBoxGUI:
                 error_lines = [
                     line.strip()
                     for line in recent_lines
-                    if "bwrap:" in line or "failed to exec" in line or "[HATA]" in line
+                    if "bwrap:" in line
+                    or "failed to exec" in line
+                    or "[HATA]" in line
+                    or "[ERROR]" in line
                 ]
                 if error_lines:
                     self.append_log(translate(self.language, "sandbox_error_details_header"))
@@ -1814,7 +1930,9 @@ class SafeBoxGUI:
             return
 
         self._busy_installing = True
+        self._last_idle_fingerprint = None
         self._update_status_labels()
+        self._schedule_status_poll(ACTIVE_POLL_INTERVAL_SECONDS)
         self.append_log(translate(self.language, "rootfs_install_started"))
         self.nav_list.select_row(self.nav_rows[3])
         lang = self.language

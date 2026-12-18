@@ -54,8 +54,10 @@ On Ubuntu 24.04+ / Debian 13 (Trixie)+:
 
 ```bash
 sudo apt update
-sudo apt install build-essential bubblewrap xserver-xephyr x11-utils dbus-x11 openbox debootstrap pkexec python3 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 librsvg2-common adwaita-icon-theme gsettings-desktop-schemas
+sudo apt install build-essential bubblewrap xserver-xephyr x11-utils dbus-x11 dbus-daemon openbox pkexec python3 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 librsvg2-common adwaita-icon-theme gsettings-desktop-schemas
 ```
+
+*(Optional: Install `debootstrap` only if you want Isolated RootFS mode: `sudo apt install debootstrap`. In the `.deb` package, `debootstrap` is listed under `Suggests` and `safebox-setup` installs it automatically when missing.)*
 
 > **Rust 1.82+ Note:** Debian 13 (`trixie`)+ provides `rustc >= 1.85` via apt. On Ubuntu 22.04/24.04 (where apt `rustc` is `<= 1.75`), install the stable toolchain via [rustup](https://rustup.rs/) before building from source.
 
@@ -84,6 +86,16 @@ sudo safebox-setup
 ```
 
 *(For non-interactive setup, run `sudo safebox-setup --yes`. `--distro` accepts only `noble` and `jammy`.)*
+
+### RootFS Optimization & Benchmark Suite (`perf/rootfs-runtime-optimization`)
+
+- **Minimal direct Cinnamon 2D package set:** Replaces the `cinnamon-core` metapackage with explicit Cinnamon components (`cinnamon`, `cinnamon-session`, `cinnamon-control-center`, `cinnamon-settings-daemon`, `cinnamon-screensaver`, `muffin`, `cinnamon-l10n`, `dconf-gsettings-backend`, `librsvg2-common`). Preserves Nemo, GNOME Terminal, GNOME System Monitor, Gedit, Epiphany, `Yaru`/`Adwaita`/`DMZ-White` themes, and Turkish (`tr_TR.UTF-8`, `C.UTF-8`) localization while excluding Xephyr-unused `lightdm`, `xserver-xorg*`, `desktop-base`, and `plymouth`.
+- **Font and thumbnailer cleanup:** Replaces `fonts-noto` with `fonts-dejavu-core` alongside `fonts-liberation`, and removes XFCE's `tumbler` (Nemo uses its own thumbnailer).
+- **`dpkg` `path-exclude` & `apt` tuning:** Writes `/etc/dpkg/dpkg.cfg.d/01-safebox-nodoc` before Stage 2 installs (preserving `tr*`, `en*`, `C*`, `locale.alias`, `/usr/share/doc/*/copyright`, and `/usr/share/i18n`), narrows Stage 1 `debootstrap` to `--components=main`, and passes `-o Acquire::Languages=none` to `apt-get update`.
+- **Recorded simulation & GUI measurements:**
+  - *Ubuntu 24.04 (`noble`) `apt` simulation (`scripts/benchmark/bench_disk.sh --simulate-noble`)*: `696 -> 656` total packages (`-40`), `1216.82 -> 1135.30 MiB` `Installed-Size` (`-81.52 MiB`, excluding `dpkg` `path-exclude` savings), `296.08 -> 271.01 MiB` Stage 2 download (`-25.07 MiB`).
+  - *Isolated GUI measurements (`xvfb-run`)*: Idle `RSS ~163.5–163.8 MiB`, `PSS ~100.7–101.8 MiB`, `CPU 0.000%` (6 s), `safebox-core status --json` median `~0.9–1.4 ms`, GUI launch-to-activate `~527–530 ms`.
+  - *Limitation:* Because the build/test environment lacks `debootstrap`, `/var/lib/safebox/rootfs`, and a writable `/tmp/.X11-unix`, live RootFS disk size and live Cinnamon 2D session RAM/CPU/startup measurements must be gathered on a full Ubuntu 24.04 desktop via [`scripts/benchmark/run_all.sh`](scripts/benchmark/README.md).
 
 ---
 

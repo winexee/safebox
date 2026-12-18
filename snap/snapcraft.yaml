@@ -67,6 +67,7 @@ parts:
       - xserver-xephyr
       - x11-utils
       - dbus-x11
+      - dbus-daemon
       - debootstrap
       - pulseaudio-utils
     prime:
@@ -86,5 +87,6 @@ parts:
       - -CHANGELOG.md
       - -SECURITY.md
       - -packaging
+      - -scripts
       - -LICENSE
       - -usr/share/safebox/__pycache__

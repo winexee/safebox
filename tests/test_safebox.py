@@ -310,6 +310,20 @@ class TestSafeBoxStatusHelpers(unittest.TestCase):
             previous_strikes=0,
         )
         self.assertEqual((state, bad, reason), ("xephyr_dead", True, "status_xephyr_dead"))
+        # Startup grace (health_state == "starting") does not trip false degraded
+        state, strikes, bad, reason = assess(
+            {
+                "running": True,
+                "health_state": "starting",
+                "engine_alive": True,
+                "bwrap_alive": False,
+                "xephyr_alive": True,
+                "watchdog_age_secs": 0,
+            },
+            enabled=True,
+            previous_strikes=0,
+        )
+        self.assertEqual((state, strikes, bad, reason), ("healthy", 0, False, None))
 
     def test_gui_watchdog_logs_transitions_once_and_never_auto_kills(self):
         gui = safebox_gui.SafeBoxGUI.__new__(safebox_gui.SafeBoxGUI)
@@ -437,6 +451,140 @@ class TestSafeBoxStatusHelpers(unittest.TestCase):
             gui.refresh_status()
         thread_class.assert_not_called()
 
+    def test_adaptive_polling_skips_unchanged_idle_and_cancels_on_close(self):
+        self.assertEqual(
+            safebox_gui_state.poll_interval_seconds({"running": False}, busy=False),
+            safebox_gui_state.IDLE_POLL_INTERVAL_SECONDS,
+        )
+        self.assertEqual(
+            safebox_gui_state.poll_interval_seconds({"running": True}, busy=False),
+            safebox_gui_state.ACTIVE_POLL_INTERVAL_SECONDS,
+        )
+        self.assertEqual(
+            safebox_gui_state.poll_interval_seconds({"running": False}, busy=True),
+            safebox_gui_state.ACTIVE_POLL_INTERVAL_SECONDS,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = os.path.join(td, "rt")
+            rootfs = os.path.join(td, "rootfs")
+            os.makedirs(rt)
+            os.makedirs(rootfs)
+            fp1 = safebox_gui_state.idle_runtime_fingerprint(rt, rootfs)
+            fp2 = safebox_gui_state.idle_runtime_fingerprint(rt, rootfs)
+            self.assertEqual(fp1, fp2)
+
+            idle_ok = {"running": False, "host_mode_ok": True, "rootfs_path": rootfs}
+            self.assertTrue(
+                safebox_gui_state.should_skip_idle_poll(
+                    idle_ok,
+                    busy=False,
+                    diagnostic=None,
+                    previous_fingerprint=fp1,
+                    current_fingerprint=fp2,
+                )
+            )
+            self.assertFalse(
+                safebox_gui_state.should_skip_idle_poll(
+                    idle_ok,
+                    busy=True,
+                    diagnostic=None,
+                    previous_fingerprint=fp1,
+                    current_fingerprint=fp2,
+                )
+            )
+            self.assertFalse(
+                safebox_gui_state.should_skip_idle_poll(
+                    {"running": False, "host_mode_ok": False},
+                    busy=False,
+                    diagnostic=None,
+                    previous_fingerprint=fp1,
+                    current_fingerprint=fp2,
+                )
+            )
+
+            with open(os.path.join(rt, "safebox-state.json"), "w", encoding="utf-8") as fh:
+                fh.write("{}")
+            fp3 = safebox_gui_state.idle_runtime_fingerprint(rt, rootfs)
+            self.assertNotEqual(fp1, fp3)
+            self.assertFalse(
+                safebox_gui_state.should_skip_idle_poll(
+                    idle_ok,
+                    busy=False,
+                    diagnostic=None,
+                    previous_fingerprint=fp1,
+                    current_fingerprint=fp3,
+                )
+            )
+
+            timers = []
+            removed = []
+            next_id = 0
+
+            def fake_timeout(secs, cb):
+                nonlocal next_id
+                next_id += 1
+                timers.append((next_id, secs, cb))
+                return next_id
+
+            gui = safebox_gui.SafeBoxGUI.__new__(safebox_gui.SafeBoxGUI)
+            gui._closing = False
+            gui._poll_source_id = None
+            gui._poll_interval_secs = None
+            gui._last_idle_fingerprint = None
+            gui._status_refresh_pending = False
+            gui._status_data = {}
+            gui._status_diagnostic = None
+            gui._busy_starting = False
+            gui._busy_importing = False
+            gui._busy_installing = False
+            gui._busy_stopping = False
+            gui._update_status_labels = mock.Mock()
+            gui._update_resource_monitor = mock.Mock()
+            gui._advance_watchdog_state = mock.Mock()
+            gui.GLib = type(
+                "FakeGLib",
+                (),
+                {
+                    "timeout_add_seconds": staticmethod(fake_timeout),
+                    "source_remove": staticmethod(lambda sid: removed.append(sid) or True),
+                },
+            )
+            gui.refresh_status = mock.Mock()
+
+            with mock.patch.object(safebox_gui, "get_runtime_dir", return_value=rt):
+                os.unlink(os.path.join(rt, "safebox-state.json"))
+                gui._finish_status_refresh(idle_ok, None)
+                self.assertEqual(timers[-1][1], safebox_gui_state.IDLE_POLL_INTERVAL_SECONDS)
+
+                # Unchanged idle poll skips refresh_status()
+                self.assertTrue(gui._poll_status())
+                gui.refresh_status.assert_not_called()
+
+                # External runtime file change invalidates fingerprint and refreshes
+                with open(os.path.join(rt, "safebox-state.json"), "w", encoding="utf-8") as fh:
+                    fh.write("{}")
+                self.assertTrue(gui._poll_status())
+                gui.refresh_status.assert_called_once()
+
+                # Active session switches timer to 2s and always polls
+                gui.refresh_status.reset_mock()
+                gui._finish_status_refresh(
+                    {"running": True, "host_mode_ok": True, "rootfs_path": rootfs},
+                    None,
+                )
+                self.assertEqual(timers[-1][1], safebox_gui_state.ACTIVE_POLL_INTERVAL_SECONDS)
+                self.assertIn(timers[0][0], removed)
+                self.assertTrue(gui._poll_status())
+                gui.refresh_status.assert_called_once()
+
+                # Window close removes timer and stops polling
+                gui.refresh_status.reset_mock()
+                self.assertFalse(gui._on_window_close_request())
+                self.assertIn(timers[-1][0], removed)
+                self.assertFalse(gui._poll_status())
+                gui.refresh_status.assert_not_called()
+
     def test_resource_monitor_surfaces_cgroup_v2_errors_and_logs_once(self):
         class FakeLabel:
             def __init__(self):
@@ -547,6 +695,14 @@ class TestSafeBoxConsoleErrorFormatting(unittest.TestCase):
                 self.assertTrue(safebox_gui.is_error_log_line(line))
         self.assertTrue(safebox_gui.is_error_log_line("command failed", is_error=True))
         self.assertFalse(safebox_gui.is_error_log_line("Sandbox ready"))
+        for non_error in (
+            "[INFO] systemd-run: Running as unit: safebox-app.scope",
+            "[WARN] Xephyr: _XSERVTransmkdir: Owner of /tmp/.X11-unix should be set to root",
+            "[BİLGİ] Xephyr penceresi kapatıldı.",
+            "[UYARI] Masaüstü yanıt vermiyor.",
+        ):
+            with self.subTest(non_error=non_error):
+                self.assertFalse(safebox_gui.is_error_log_line(non_error, is_error=True))
 
 
 def find_rust_binary(name):
@@ -634,6 +790,8 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         self.assertIn("rustc", control)
         self.assertIn("${shlibs:Depends}", control)
         self.assertIn("pkexec | policykit-1", control)
+        self.assertIn("dbus-daemon", control)
+        self.assertIn("Suggests: debootstrap", control)
         self.assertIn("x11-utils", control)
         self.assertIn("gir1.2-gtk-4.0", control)
         self.assertIn("gir1.2-adw-1", control)
@@ -719,7 +877,7 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         self.assertNotIn("gir1.2-gtk-3.0", snap_text)
         self.assertIn("crates/safebox-core", snap_text)
         self.assertIn("crates/safebox-setup", snap_text)
-        for excluded in ("-crates", "-Cargo.toml", "-Cargo.lock", "-target"):
+        for excluded in ("-crates", "-Cargo.toml", "-Cargo.lock", "-target", "-scripts"):
             self.assertIn(excluded, snap_text)
         self.assertNotIn("extensions:", snap_text)
         self.assertNotIn("plugs:", snap_text)
@@ -851,6 +1009,14 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         self.assertIn("get_clipboard().set(", gui_text)
         self.assertNotIn("get_clipboard().set_text(", gui_text)
         self.assertIn("Gtk.ScrolledWindow", gui_text)
+        self.assertNotIn("window.safebox-main .background", gui_text)
+        css = safebox_gui.APP_CSS
+        self.assertIn("popover.background", css)
+        self.assertIn("background-color: transparent", css)
+        self.assertIn("box-shadow: none", css)
+        self.assertIn("popover > contents", css)
+        for theme_var in ("@window_bg_color", "@card_bg_color", "@popover_bg_color"):
+            self.assertIn(theme_var, css)
         self.assertFalse(safebox_gui_state.DEFAULT_PERMISSIONS.network)
         self.assertFalse(safebox_gui_state.DEFAULT_PERMISSIONS.audio)
         self.assertFalse(safebox_gui_state.DEFAULT_PERMISSIONS.shared_folder)
@@ -935,7 +1101,7 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
             standard_path_payload = json.loads(standard_path_status.stdout)
             expected_missing = [
                 name
-                for name in ("bwrap", "Xephyr")
+                for name in ("bwrap", "Xephyr", "dbus-daemon", "dbus-run-session")
                 if not any(
                     os.path.isfile(os.path.join(directory, name))
                     and os.access(os.path.join(directory, name), os.X_OK)

@@ -15,6 +15,7 @@ export GTK_ENABLE_ANIMATIONS=0
 export GSK_RENDERER=cairo
 export GIO_USE_VFS=local
 export GVFS_DISABLE_FUSE=1
+export NO_AT_BRIDGE=1
 
 requested_desktop="${SAFEBOX_DESKTOP:-auto}"
 case "$requested_desktop" in
@@ -27,17 +28,23 @@ case "$requested_desktop" in
         ;;
 esac
 
+desktop_available() {
+    case "$1" in
+        openbox)
+            command -v openbox >/dev/null 2>&1 || command -v openbox-session >/dev/null 2>&1
+            ;;
+        icewm) command -v icewm-session >/dev/null 2>&1 ;;
+        xfce) command -v xfce4-session >/dev/null 2>&1 ;;
+        cinnamon) command -v cinnamon-session >/dev/null 2>&1 ;;
+        *) return 1 ;;
+    esac
+}
+
 selected_desktop="$requested_desktop"
 if [ "$selected_desktop" = "auto" ]; then
     selected_desktop=""
     for candidate in openbox icewm xfce cinnamon; do
-        case "$candidate" in
-            openbox) candidate_command=openbox-session ;;
-            icewm) candidate_command=icewm-session ;;
-            xfce) candidate_command=xfce4-session ;;
-            cinnamon) candidate_command=cinnamon-session ;;
-        esac
-        if command -v "$candidate_command" >/dev/null 2>&1; then
+        if desktop_available "$candidate"; then
             selected_desktop="$candidate"
             break
         fi
@@ -47,31 +54,31 @@ if [ "$selected_desktop" = "auto" ]; then
     fi
 fi
 
-if [ "$selected_desktop" != "terminal" ]; then
-    case "$selected_desktop" in
-        openbox) requested_command=openbox-session ;;
-        icewm) requested_command=icewm-session ;;
-        xfce) requested_command=xfce4-session ;;
-        cinnamon) requested_command=cinnamon-session ;;
-    esac
-    if ! command -v "$requested_command" >/dev/null 2>&1; then
-        printf 'Selected desktop %s is unavailable; using terminal. / Seçilen masaüstü %s kullanılamıyor; terminal kullanılacak.\n' \
-            "$selected_desktop" "$selected_desktop" >&2
-        selected_desktop=terminal
-    fi
+if [ "$selected_desktop" != "terminal" ] && ! desktop_available "$selected_desktop"; then
+    printf 'Selected desktop %s is unavailable; using terminal. / Seçilen masaüstü %s kullanılamıyor; terminal kullanılacak.\n' \
+        "$requested_desktop" "$requested_desktop" >&2
+    selected_desktop=terminal
 fi
 
 if [ "$selected_desktop" = "openbox" ]; then
+    terminal_command=""
+    for candidate in x-terminal-emulator xfce4-terminal xterm gnome-terminal lxterminal konsole; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            terminal_command="$candidate"
+            break
+        fi
+    done
+
+    panel_command=""
+    for candidate in tint2 lxpanel fbpanel; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            panel_command="$candidate"
+            break
+        fi
+    done
+
     openbox_menu="$HOME/.config/openbox/menu.xml"
     if [ ! -e "$openbox_menu" ]; then
-        terminal_command=""
-        for candidate in x-terminal-emulator xfce4-terminal xterm gnome-terminal; do
-            if command -v "$candidate" >/dev/null 2>&1; then
-                terminal_command="$candidate"
-                break
-            fi
-        done
-
         file_manager_command=""
         for candidate in thunar nemo pcmanfm nautilus; do
             if command -v "$candidate" >/dev/null 2>&1; then
@@ -108,11 +115,52 @@ if [ "$selected_desktop" = "openbox" ]; then
             printf '%s\n' '</openbox_menu>'
         } > "$openbox_menu"
     fi
+
+    openbox_startup="/tmp/.guest-openbox-startup.sh"
+    {
+        printf '%s\n' '#!/usr/bin/env bash'
+        if command -v xsetroot >/dev/null 2>&1; then
+            printf '%s\n' 'xsetroot -solid "#1e1e2e" >/dev/null 2>&1 || true'
+        elif command -v python3 >/dev/null 2>&1; then
+            cat << 'PYEOF'
+python3 - << 'PY' >/dev/null 2>&1 || true
+import ctypes
+lib = ctypes.CDLL("libX11.so.6")
+lib.XOpenDisplay.restype = ctypes.c_void_p
+lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+lib.XDefaultRootWindow.restype = ctypes.c_ulong
+lib.XSetWindowBackground.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+lib.XClearWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+lib.XFlush.argtypes = [ctypes.c_void_p]
+lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+dpy = lib.XOpenDisplay(None)
+if dpy:
+    root = lib.XDefaultRootWindow(dpy)
+    lib.XSetWindowBackground(dpy, root, 0x1e1e2e)
+    lib.XClearWindow(dpy, root)
+    lib.XFlush(dpy)
+    lib.XCloseDisplay(dpy)
+PY
+PYEOF
+        fi
+        if [ -n "$panel_command" ]; then
+            printf '%q </dev/null >/dev/null 2>&1 &\n' "$panel_command"
+        elif [ -n "$terminal_command" ]; then
+            printf '%q </dev/null >/dev/null 2>&1 &\n' "$terminal_command"
+        fi
+    } > "$openbox_startup"
+    chmod +x "$openbox_startup"
 fi
 
 case "$selected_desktop" in
     openbox)
-        session_command=(openbox-session)
+        if command -v openbox >/dev/null 2>&1; then
+            session_command=(openbox --sm-disable --startup /tmp/.guest-openbox-startup.sh)
+        else
+            mkdir -p "$HOME/.config/safebox-xdg"
+            export XDG_CONFIG_DIRS="$HOME/.config/safebox-xdg"
+            session_command=(openbox-session)
+        fi
         export XDG_CURRENT_DESKTOP=Openbox
         export DESKTOP_SESSION=openbox
         ;;
@@ -165,7 +213,15 @@ fi
 for app in "${GUEST_APPS[@]}"; do
     app_file="/tmp/guest-apps/${app}.desktop"
     if [ -f "$app_file" ]; then
-        exec_line="$(sed -n 's/^Exec=//p' "$app_file" | head -n 1)"
+        exec_line=""
+        while IFS= read -r line; do
+            case "$line" in
+                Exec=*)
+                    exec_line="${line#Exec=}"
+                    break
+                    ;;
+            esac
+        done < "$app_file"
         exec_bin="${exec_line%% *}"
         if [ -n "$exec_bin" ] && ! command -v "$exec_bin" >/dev/null 2>&1; then
             continue
@@ -202,29 +258,58 @@ cleanup_guest() {
 }
 trap cleanup_guest EXIT INT TERM
 
-mkdir -p /run/dbus
-for dbus_tool in dbus-daemon dbus-run-session; do
-    if ! command -v "$dbus_tool" >/dev/null 2>&1; then
-        printf '[ERROR] Required D-Bus tool is missing: %s. / [HATA] Gerekli D-Bus aracı bulunamadı: %s.\n' \
-            "$dbus_tool" "$dbus_tool" >&2
-        exit 127
+resolve_dbus_tool() {
+    local tool="$1"
+    local candidate=""
+    if candidate="$(command -v "$tool" 2>/dev/null)" && [ -x "$candidate" ]; then
+        printf '%s\n' "$candidate"
+        return 0
     fi
-done
+    for candidate in "/usr/bin/$tool" "/bin/$tool" "/usr/local/bin/$tool"; do
+        if [ -x "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
 
-if ! SYS_DBUS_PID="$(dbus-daemon --session --address=unix:path=/run/dbus/system_bus_socket --fork --nopidfile --print-pid --syslog-only)"; then
+mkdir -p /run/dbus
+DBUS_DAEMON_BIN=""
+if ! DBUS_DAEMON_BIN="$(resolve_dbus_tool dbus-daemon)"; then
+    if resolve_dbus_tool dbus-broker-launch >/dev/null 2>&1 || resolve_dbus_tool dbus-broker >/dev/null 2>&1; then
+        printf '[ERROR] Required D-Bus tool is missing: dbus-daemon (dbus-broker detected, but standalone sandbox D-Bus requires dbus-daemon; install the dbus-daemon package). / [HATA] Gerekli D-Bus aracı bulunamadı: dbus-daemon (dbus-broker algılandı ancak yalıtılmış oturum için dbus-daemon gereklidir; dbus-daemon paketini kurun).\n' >&2
+    else
+        printf '[ERROR] Required D-Bus tool is missing: dbus-daemon. / [HATA] Gerekli D-Bus aracı bulunamadı: dbus-daemon.\n' >&2
+    fi
+    exit 127
+fi
+
+DBUS_RUN_SESSION_BIN=""
+if ! DBUS_RUN_SESSION_BIN="$(resolve_dbus_tool dbus-run-session)"; then
+    printf '[ERROR] Required D-Bus tool is missing: dbus-run-session. / [HATA] Gerekli D-Bus aracı bulunamadı: dbus-run-session.\n' >&2
+    exit 127
+fi
+
+if ! SYS_DBUS_PID="$("$DBUS_DAEMON_BIN" --session --address=unix:path=/run/dbus/system_bus_socket --fork --nopidfile --print-pid --syslog-only)"; then
     printf '[ERROR] System D-Bus could not start. / [HATA] Sistem D-Bus başlatılamadı.\n' >&2
     exit 1
 fi
 
 run_guest_session() {
     local status
-    if dbus-run-session -- "$@"; then
+    if "$DBUS_RUN_SESSION_BIN" --dbus-daemon="$DBUS_DAEMON_BIN" -- "$@"; then
         return 0
     else
         status=$?
     fi
-    printf '[ERROR] Desktop session "%s" failed to start (exit code %d). / [HATA] "%s" masaüstü oturumu başlatılamadı (çıkış kodu %d).\n' \
-        "$selected_desktop" "$status" "$selected_desktop" "$status" >&2
+    if [ -n "${DISPLAY:-}" ] && command -v xlsclients >/dev/null 2>&1 && ! xlsclients -display "$DISPLAY" >/dev/null 2>&1; then
+        printf '[INFO] Desktop session "%s" ended after X11 display %s closed (exit code %d). / [BİLGİ] "%s" masaüstü oturumu X11 ekranı (%s) kapandığı için sonlandı (çıkış kodu %d).\n' \
+            "$selected_desktop" "$DISPLAY" "$status" "$selected_desktop" "$DISPLAY" "$status" >&2
+    else
+        printf '[ERROR] Desktop session "%s" exited with error (exit code %d). / [HATA] "%s" masaüstü oturumu hata ile sonlandı (çıkış kodu %d).\n' \
+            "$selected_desktop" "$status" "$selected_desktop" "$status" >&2
+    fi
     return "$status"
 }
 
@@ -232,12 +317,19 @@ if [ "$selected_desktop" = "cinnamon" ]; then
     # Apply Cinnamon defaults inside the session D-Bus before starting Cinnamon 2D.
     cat > /tmp/.guest-session.sh << 'EOF'
 #!/usr/bin/env bash
-dconf write /org/cinnamon/desktop/background/picture-uri "'none'" || true
-dconf write /org/cinnamon/desktop/background/primary-color "'#2b2b2b'" || true
-dconf write /org/cinnamon/desktop/background/color-shading-type "'solid'" || true
-dconf write /org/cinnamon/desktop/interface/cursor-theme "'DMZ-White'" || true
-dconf write /org/cinnamon/desktop/interface/gtk-theme "'Adwaita'" || true
-dconf write /org/cinnamon/desktop/interface/icon-theme "'Adwaita'" || true
+if command -v dconf >/dev/null 2>&1; then
+    dconf load /org/cinnamon/desktop/ << 'DCONF' || true
+[background]
+picture-uri='none'
+primary-color='#2b2b2b'
+color-shading-type='solid'
+
+[interface]
+cursor-theme='DMZ-White'
+gtk-theme='Adwaita'
+icon-theme='Adwaita'
+DCONF
+fi
 exec cinnamon-session --session cinnamon2d
 EOF
     chmod +x /tmp/.guest-session.sh

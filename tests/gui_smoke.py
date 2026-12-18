@@ -92,14 +92,49 @@ def main():
                 for name in expected_pages:
                     assert gui.pages.get_child_by_name(name) is not None, f"Missing UI page: {name}"
 
+                assert Adw.StyleManager.get_default().get_color_scheme() == Adw.ColorScheme.DEFAULT
                 assert gui.language == "tr"
                 assert gui.btn_start.get_label() == safebox_gui_state.translate("tr", "start")
                 assert gui.window_title.get_subtitle() == safebox_gui_state.translate("tr", "subtitle")
+
+                def find_label_with_text(widget, expected_text):
+                    if isinstance(widget, Gtk.Label) and widget.get_text() == expected_text:
+                        return widget
+                    child = widget.get_first_child()
+                    while child is not None:
+                        found = find_label_with_text(child, expected_text)
+                        if found is not None:
+                            return found
+                        child = child.get_next_sibling()
+                    return None
+
+                def wait_layout_and_check(expected_text):
+                    import time
+
+                    ctx = GLib.MainContext.default()
+                    lbl = None
+                    for _ in range(60):
+                        while ctx.pending():
+                            ctx.iteration(False)
+                        lbl = find_label_with_text(gui.sandbox_mode_combo, expected_text)
+                        if lbl is not None and lbl.get_width() > 0:
+                            break
+                        time.sleep(0.01)
+                    assert lbl is not None, f"Missing ComboRow label {expected_text!r}"
+                    _min_w, nat_w, _b1, _b2 = lbl.measure(Gtk.Orientation.HORIZONTAL, -1)
+                    alloc_w = lbl.get_width()
+                    assert alloc_w >= nat_w, (
+                        f"Sandbox mode label {expected_text!r} truncated: alloc={alloc_w} < nat={nat_w}"
+                    )
+
+                gui.nav_list.select_row(gui.nav_rows[4])
+                wait_layout_and_check(safebox_gui_state.translate("tr", "sandbox_mode_host"))
 
                 gui.language_combo.set_selected(1)
                 assert gui.language == "en"
                 assert gui.btn_start.get_label() == safebox_gui_state.translate("en", "start")
                 assert gui.window_title.get_subtitle() == safebox_gui_state.translate("en", "subtitle")
+                wait_layout_and_check(safebox_gui_state.translate("en", "sandbox_mode_host"))
 
                 gui.language_combo.set_selected(0)
                 assert gui.language == "tr"

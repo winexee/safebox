@@ -66,8 +66,10 @@ Ubuntu 24.04+ / Debian 13 (Trixie)+ üzerinde:
 
 ```bash
 sudo apt update
-sudo apt install build-essential bubblewrap xserver-xephyr x11-utils dbus-x11 openbox debootstrap pkexec python3 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 librsvg2-common adwaita-icon-theme gsettings-desktop-schemas
+sudo apt install build-essential bubblewrap xserver-xephyr x11-utils dbus-x11 dbus-daemon openbox pkexec python3 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 librsvg2-common adwaita-icon-theme gsettings-desktop-schemas
 ```
+
+*(İsteğe bağlı: Yalnızca Tam İzole RootFS modu için `sudo apt install debootstrap` kurun; `.deb` paketinde `debootstrap` `Suggests` olarak yer alır ve `safebox-setup` eksikse otomatik kurar.)*
 
 > **Not (Rust 1.82+):** Debian 13 (`trixie`)+ üzerinde `cargo` ve `rustc` paketleri `1.82+` koşulunu karşılar. Ubuntu 22.04/24.04 üzerinde sistem `rustc` sürümü `1.75` olduğundan kaynaktan derleme için [rustup](https://rustup.rs/) kararlı (`stable`) araç zincirini kurun.
 
@@ -96,6 +98,16 @@ sudo safebox-setup
 ```
 *(Etkileşimsiz çalıştırma için `sudo safebox-setup --yes`. Bu işlem internet hızınıza bağlı olarak birkaç dakika sürebilir ve Cinnamon tabanlı minimal bir Ubuntu sistemini `/var/lib/safebox/rootfs` dizinine kurar.)*
 `--distro` yalnızca `noble` (Ubuntu 24.04) ve `jammy` (Ubuntu 22.04) değerlerini kabul eder; diğer kod adları ve kontrol karakterleri kurulmadan reddedilir.
+
+### RootFS Optimizasyonu ve Benchmark Altyapısı (`perf/rootfs-runtime-optimization`)
+
+- **Minimal doğrudan Cinnamon 2D paket listesi:** `cinnamon-core` yerine doğrudan Cinnamon bileşenleri (`cinnamon`, `cinnamon-session`, `cinnamon-control-center`, `cinnamon-settings-daemon`, `cinnamon-screensaver`, `muffin`, `cinnamon-l10n`, `dconf-gsettings-backend`, `librsvg2-common`) kurulur. Nemo, GNOME Terminal, GNOME System Monitor, Gedit, Epiphany, `Yaru`/`Adwaita`/`DMZ-White` temaları ve Türkçe (`tr_TR.UTF-8`, `C.UTF-8`) desteği eksiksiz korunurken Xephyr mimarisinde gerekmeyen `lightdm`, `xserver-xorg*`, `desktop-base` ve `plymouth` bağımlılıkları dışlanır.
+- **Font ve yardımcı araç sadeleştirmesi:** `fonts-noto` yerine `fonts-liberation` + `fonts-dejavu-core`, XFCE'ye özgü `tumbler` çıkarılarak (Nemo dahili thumbnailer kullanır) gereksiz boyut azaltıldı.
+- **`dpkg` `path-exclude` ve `apt` temizliği:** Kurulum öncesi `/etc/dpkg/dpkg.cfg.d/01-safebox-nodoc` yazılarak dokümantasyon/man/info/groff/lintian ve yabancı yereller (`tr*`, `en*`, `C*`, `locale.alias` ve `/usr/share/i18n` korunarak) dışlanır; Aşama 1 `debootstrap` `--components=main` ve `apt-get update -o Acquire::Languages=none` kullanır.
+- **Ölçülen / simüle edilen değerler:**
+  - *Ubuntu 24.04 (`noble`) `apt` bağımlılık simülasyonu (`scripts/benchmark/bench_disk.sh --simulate-noble`)*: Toplam paket `696 -> 656` (`-40` paket), `Installed-Size` `1216.82 -> 1135.30 MiB` (`-81.52 MiB`, `dpkg` `path-exclude` hariç), Aşama 2 indirme `296.08 -> 271.01 MiB` (`-25.07 MiB`).
+  - *İzole GUI ölçümleri (`xvfb-run`)*: Boşta `RSS ~163.5–163.8 MiB`, `PSS ~100.7–101.8 MiB`, `CPU 0.000%` (6 sn), `safebox-core status --json` medyanı `~0.9–1.4 ms`, GUI pencere aktivasyonu `~527–530 ms`.
+  - *Sınırlama:* Geliştirme/CI ortamında `debootstrap`, `/var/lib/safebox/rootfs` ve yazılabilir `/tmp/.X11-unix` bulunmadığından canlı RootFS kurulum boyutu ve canlı Cinnamon 2D oturum RAM/CPU/açılış ölçümleri gerçek bir Ubuntu 24.04 masaüstünde [`scripts/benchmark/run_all.sh`](scripts/benchmark/README.md) ile çalıştırılmalıdır.
 
 ---
 

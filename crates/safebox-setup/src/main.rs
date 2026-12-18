@@ -18,6 +18,64 @@ const DEFAULT_DISTRO: &str = "noble";
 const COMPLETE_MARKER: &str = ".safebox-rootfs-complete";
 const IN_PROGRESS_MARKER: &str = ".safebox-rootfs-in-progress";
 
+const DPKG_NODOC_CONFIG: &str = "\
+path-exclude=/usr/share/doc/*
+path-include=/usr/share/doc/*/copyright
+path-exclude=/usr/share/man/*
+path-exclude=/usr/share/info/*
+path-exclude=/usr/share/groff/*
+path-exclude=/usr/share/lintian/*
+path-exclude=/usr/share/locale/*
+path-include=/usr/share/locale/locale.alias
+path-include=/usr/share/locale/C/*
+path-include=/usr/share/locale/en/*
+path-include=/usr/share/locale/en_US/*
+path-include=/usr/share/locale/en_GB/*
+path-include=/usr/share/locale/tr/*
+path-include=/usr/share/locale/tr_TR/*
+";
+
+const ROOTFS_DESKTOP_PACKAGES: &[&str] = &[
+    "cinnamon",
+    "cinnamon-session",
+    "cinnamon-control-center",
+    "cinnamon-settings-daemon",
+    "cinnamon-screensaver",
+    "muffin",
+    "cinnamon-l10n",
+    "dconf-gsettings-backend",
+    "librsvg2-common",
+    "nemo",
+    "gnome-terminal",
+    "gnome-system-monitor",
+    "gedit",
+    "epiphany-browser",
+    "adwaita-icon-theme",
+    "dmz-cursor-theme",
+    "gnome-themes-extra",
+    "fonts-liberation",
+    "fonts-dejavu-core",
+    "dconf-cli",
+    "dbus-x11",
+    "locales",
+    "yaru-theme-icon",
+    "yaru-theme-gtk",
+    "xdg-utils",
+    "libgtk-3-0",
+    "gvfs",
+];
+
+fn build_stage2_install_script() -> String {
+    let packages = ROOTFS_DESKTOP_PACKAGES.join(" ");
+    format!(
+        "export DEBIAN_FRONTEND=noninteractive\n\
+         apt-get update -qq -o Acquire::Languages=none\n\
+         apt-get install -y --no-install-recommends {packages}\n\
+         apt-get clean\n\
+         rm -rf /var/lib/apt/lists/*\n"
+    )
+}
+
 const MS_BIND: u64 = 4096;
 const MS_REC: u64 = 16384;
 const MS_SLAVE: u64 = 1 << 19;
@@ -1682,7 +1740,7 @@ fn run_setup_with(cfg: SetupConfig, platform: &dyn SetupPlatform) -> i32 {
             guard.cleanup();
             return abort_exit_code(platform);
         }
-        let mut install_args = vec!["install", "-y", "-qq"];
+        let mut install_args = vec!["install", "-y", "-qq", "--no-install-recommends"];
         install_args.extend(missing_deps.iter().copied());
         if let Err(e) = platform.run_command(
             "apt-get",
@@ -1721,7 +1779,7 @@ fn run_setup_with(cfg: SetupConfig, platform: &dyn SetupPlatform) -> i32 {
         "debootstrap",
         &[
             "--variant=minbase",
-            "--components=main,universe,restricted,multiverse",
+            "--components=main",
             &cfg.distro,
             &tmp_str,
             "http://archive.ubuntu.com/ubuntu",
@@ -1805,20 +1863,24 @@ fn run_setup_with(cfg: SetupConfig, platform: &dyn SetupPlatform) -> i32 {
         return abort_exit_code(platform);
     }
 
-    let install_script = "\
-        export DEBIAN_FRONTEND=noninteractive\n\
-        apt-get update -qq\n\
-        apt-get install -y --no-install-recommends \
-            cinnamon-core nemo gnome-terminal gnome-system-monitor gedit \
-            epiphany-browser adwaita-icon-theme dmz-cursor-theme gnome-themes-extra \
-            fonts-liberation dconf-cli dbus-x11 locales fonts-noto yaru-theme-icon \
-            yaru-theme-gtk xdg-utils libgtk-3-0 gvfs tumbler\n\
-        apt-get clean\n\
-        rm -rf /var/lib/apt/lists/*\n";
+    if let Err(e) = write_tmp_regular_file(
+        &guard.rootfs_tmp,
+        Path::new("etc/dpkg/dpkg.cfg.d/01-safebox-nodoc"),
+        DPKG_NODOC_CONFIG.as_bytes(),
+        0o644,
+        true,
+        platform,
+    ) {
+        print_error(&format!("dpkg nodoc yapılandırması yazılamadı: {e}"));
+        guard.cleanup();
+        return abort_exit_code(platform);
+    }
+
+    let install_script = build_stage2_install_script();
 
     if let Err(e) = platform.run_command(
         "chroot",
-        &[&tmp_str, "/bin/bash", "-c", install_script],
+        &[&tmp_str, "/bin/bash", "-c", &install_script],
         &[],
     ) {
         print_error(&e);
@@ -1841,6 +1903,7 @@ fn run_setup_with(cfg: SetupConfig, platform: &dyn SetupPlatform) -> i32 {
         "gedit",
         "epiphany",
         "dbus-daemon",
+        "dbus-run-session",
     ];
     let mut missing_bins = Vec::new();
     for bin in required_bins {
@@ -1895,7 +1958,7 @@ fn run_setup_with(cfg: SetupConfig, platform: &dyn SetupPlatform) -> i32 {
             &tmp_str,
             "/bin/bash",
             "-c",
-            "apt-get clean && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /var/cache/apt/archives/*.deb /tmp/*",
+            "apt-get clean && rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin /var/cache/apt/archives/*.deb /var/cache/apt/archives/partial/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/groff/* /usr/share/lintian/* /tmp/*",
         ],
         &[],
     ) {
@@ -2456,6 +2519,8 @@ mod tests {
         leave_mount_in_mountinfo: bool,
         unmount_calls: RefCell<Vec<PathBuf>>,
         bind_mount_calls: RefCell<Vec<(PathBuf, PathBuf)>>,
+        missing_bins: RefCell<Vec<String>>,
+        commands: RefCell<Vec<(String, Vec<String>)>>,
         next_mount_id: RefCell<u64>,
     }
 
@@ -2476,6 +2541,8 @@ mod tests {
                 leave_mount_in_mountinfo: false,
                 unmount_calls: RefCell::new(Vec::new()),
                 bind_mount_calls: RefCell::new(Vec::new()),
+                missing_bins: RefCell::new(Vec::new()),
+                commands: RefCell::new(Vec::new()),
                 next_mount_id: RefCell::new(200),
             }
         }
@@ -2531,8 +2598,8 @@ mod tests {
             false
         }
 
-        fn find_in_path(&self, _bin: &str) -> bool {
-            true
+        fn find_in_path(&self, bin: &str) -> bool {
+            !self.missing_bins.borrow().iter().any(|item| item == bin)
         }
 
         fn aborted_signal(&self) -> Option<i32> {
@@ -2581,6 +2648,10 @@ mod tests {
             if let Err(code) = check_aborted_signal_with(self) {
                 return Err(format!("İşlem sinyal ile durduruldu (kod {code})"));
             }
+            self.commands.borrow_mut().push((
+                prog.to_string(),
+                args.iter().map(|s| (*s).to_string()).collect(),
+            ));
             if prog == "debootstrap" {
                 let tmp_dir = Path::new(args[3]);
                 create_dir_0755(&tmp_dir.join("usr/sbin"));
@@ -2621,6 +2692,7 @@ mod tests {
                         "gedit",
                         "epiphany",
                         "dbus-daemon",
+                        "dbus-run-session",
                     ] {
                         write_file_0644(&tmp_dir.join("usr/bin").join(bin), b"#!/bin/sh\n");
                     }
@@ -3196,5 +3268,137 @@ mod tests {
             fs::read(unmarked.join("important.db")).unwrap(),
             b"precious"
         );
+    }
+
+    #[test]
+    fn rootfs_package_list_uses_minimal_cinnamon_and_preserves_apps_themes_l10n() {
+        for required in [
+            "cinnamon",
+            "cinnamon-session",
+            "cinnamon-control-center",
+            "cinnamon-settings-daemon",
+            "cinnamon-screensaver",
+            "muffin",
+            "cinnamon-l10n",
+            "dconf-gsettings-backend",
+            "librsvg2-common",
+            "nemo",
+            "gnome-terminal",
+            "gnome-system-monitor",
+            "gedit",
+            "epiphany-browser",
+            "yaru-theme-icon",
+            "yaru-theme-gtk",
+            "adwaita-icon-theme",
+            "fonts-liberation",
+            "fonts-dejavu-core",
+            "dbus-x11",
+            "locales",
+        ] {
+            assert!(
+                ROOTFS_DESKTOP_PACKAGES.contains(&required),
+                "missing required RootFS package: {required}"
+            );
+        }
+
+        for excluded in [
+            "cinnamon-core",
+            "lightdm",
+            "gdm3",
+            "xserver-xorg",
+            "tumbler",
+            "fonts-noto",
+        ] {
+            assert!(
+                !ROOTFS_DESKTOP_PACKAGES.contains(&excluded),
+                "unneeded heavy/meta package should not be in ROOTFS_DESKTOP_PACKAGES: {excluded}"
+            );
+        }
+
+        for keep_rule in [
+            "path-include=/usr/share/locale/locale.alias",
+            "path-include=/usr/share/locale/C/*",
+            "path-include=/usr/share/locale/en/*",
+            "path-include=/usr/share/locale/en_US/*",
+            "path-include=/usr/share/locale/en_GB/*",
+            "path-include=/usr/share/locale/tr/*",
+            "path-include=/usr/share/locale/tr_TR/*",
+        ] {
+            assert!(
+                DPKG_NODOC_CONFIG.contains(keep_rule),
+                "missing locale preserve rule: {keep_rule}"
+            );
+        }
+        assert!(!DPKG_NODOC_CONFIG.contains("/usr/share/i18n"));
+
+        let script = build_stage2_install_script();
+        assert!(script.contains("--no-install-recommends"));
+        assert!(script.contains("-o Acquire::Languages=none"));
+    }
+
+    #[test]
+    fn mock_setup_writes_dpkg_nodoc_config_into_completed_rootfs() {
+        let tmp = TestTempDir::new("mock_nodoc_cfg");
+        let rootfs = tmp.path().join("rootfs");
+        let mock = MockPlatform::new(tmp.path().join("mountinfo"));
+        let rc = run_setup_with(
+            SetupConfig {
+                auto_yes: true,
+                rootfs_dir: rootfs.clone(),
+                distro: "noble".into(),
+            },
+            &mock,
+        );
+        assert_eq!(rc, 0);
+        let nodoc_path = rootfs.join("etc/dpkg/dpkg.cfg.d/01-safebox-nodoc");
+        assert!(nodoc_path.is_file());
+        let content = fs::read_to_string(nodoc_path).unwrap();
+        assert_eq!(content, DPKG_NODOC_CONFIG);
+        assert!(rootfs.join(COMPLETE_MARKER).is_file());
+    }
+
+    #[test]
+    fn missing_debootstrap_triggers_apt_install_with_no_install_recommends() {
+        let tmp = TestTempDir::new("missing_debootstrap");
+        let rootfs = tmp.path().join("rootfs");
+        let mock = MockPlatform::new(tmp.path().join("mountinfo"));
+        mock.missing_bins.borrow_mut().push("debootstrap".into());
+
+        let rc = run_setup_with(
+            SetupConfig {
+                auto_yes: true,
+                rootfs_dir: rootfs.clone(),
+                distro: "noble".into(),
+            },
+            &mock,
+        );
+        assert_eq!(rc, 0);
+
+        let commands = mock.commands.borrow();
+        let update_pos = commands
+            .iter()
+            .position(|(prog, args)| prog == "apt-get" && args == &["update", "-qq"])
+            .expect("apt-get update should run when debootstrap is missing");
+        let install_pos = commands
+            .iter()
+            .position(|(prog, args)| {
+                prog == "apt-get"
+                    && args
+                        == &[
+                            "install",
+                            "-y",
+                            "-qq",
+                            "--no-install-recommends",
+                            "debootstrap",
+                        ]
+            })
+            .expect("apt-get install --no-install-recommends debootstrap should run");
+        let debootstrap_pos = commands
+            .iter()
+            .position(|(prog, _)| prog == "debootstrap")
+            .expect("stage 1 debootstrap should proceed after install");
+
+        assert!(update_pos < install_pos);
+        assert!(install_pos < debootstrap_pos);
     }
 }
