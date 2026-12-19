@@ -8,7 +8,7 @@ export XDG_DATA_DIRS=/usr/local/share:/usr/share
 guest_lang="C.UTF-8"
 if [ -n "${SAFEBOX_LANG:-}" ] && command -v locale >/dev/null 2>&1; then
     req_norm="${SAFEBOX_LANG%.UTF-8}.utf8"
-    if locale -a 2>/dev/null | grep -Fqx "$SAFEBOX_LANG" || locale -a 2>/dev/null | grep -Fqx "$req_norm"; then
+    if locale -a 2>/dev/null | grep -Fx "$SAFEBOX_LANG" >/dev/null || locale -a 2>/dev/null | grep -Fx "$req_norm" >/dev/null; then
         guest_lang="$SAFEBOX_LANG"
     fi
 fi
@@ -216,6 +216,7 @@ fi
 # only WebKitGTK's inner nested bwrap sandbox (blocked by Seccomp / missing /sys/block)
 # and GPU DMA-BUF rendering (no host GPU nodes exposed) are disabled for Epiphany.
 mkdir -p /home/safebox/.local/bin
+_epi_dbus_bin=""
 for _epi_bin in epiphany epiphany-browser; do
     if [ -x "/usr/bin/${_epi_bin}" ]; then
         cat > "/home/safebox/.local/bin/${_epi_bin}" << EOF
@@ -223,8 +224,27 @@ for _epi_bin in epiphany epiphany-browser; do
 exec env WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 /usr/bin/${_epi_bin} "\$@"
 EOF
         chmod 0755 "/home/safebox/.local/bin/${_epi_bin}" 2>/dev/null || true
+        if [ -z "$_epi_dbus_bin" ]; then
+            _epi_dbus_bin="/home/safebox/.local/bin/${_epi_bin}"
+        fi
     fi
 done
+if [ -n "$_epi_dbus_bin" ]; then
+    mkdir -p /home/safebox/.local/share/dbus-1/services
+    cat > /home/safebox/.local/share/dbus-1/services/org.gnome.Epiphany.service << EOF
+[D-BUS Service]
+Name=org.gnome.Epiphany
+Exec=${_epi_dbus_bin} --gapplication-service
+EOF
+fi
+if [ -x /usr/bin/xdg-open ]; then
+    cat > /home/safebox/.local/bin/xdg-open << 'EOF'
+#!/usr/bin/env sh
+unset WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS WEBKIT_DISABLE_DMABUF_RENDERER
+exec /usr/bin/xdg-open "$@"
+EOF
+    chmod 0755 /home/safebox/.local/bin/xdg-open 2>/dev/null || true
+fi
 
 # Masaüstü Simgeleri
 GUEST_APPS=(browser home terminal editor monitor)

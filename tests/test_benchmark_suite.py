@@ -55,6 +55,26 @@ class TestBenchmarkSuite(unittest.TestCase):
         disp = bench_common.find_free_display(70, 99)
         self.assertRegex(disp, r"^:\d+$")
 
+    def test_summarize_samples_stats_never_fabricate_zero(self):
+        empty = bench_common.summarize_samples([])
+        self.assertEqual(empty["count"], 0)
+        for key in ("mean", "median", "p95", "min", "max"):
+            self.assertIsNone(empty[key])
+
+        single = bench_common.summarize_samples([42.0, None])
+        self.assertEqual(single["count"], 1)
+        self.assertEqual(single["mean"], 42.0)
+        self.assertEqual(single["median"], 42.0)
+        self.assertIsNone(single["p95"])
+
+        five = bench_common.summarize_samples([10, 20, 30, 40, 50])
+        self.assertEqual(five["count"], 5)
+        self.assertEqual(five["mean"], 30.0)
+        self.assertEqual(five["median"], 30.0)
+        self.assertEqual(five["p95"], 48.0)
+        self.assertEqual(five["min"], 10.0)
+        self.assertEqual(five["max"], 50.0)
+
     def test_compare_missing_old_baseline_never_uses_zero(self):
         new_summary = {
             "metadata": {

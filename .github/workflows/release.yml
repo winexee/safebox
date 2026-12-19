@@ -47,7 +47,13 @@ jobs:
         run: cargo test --offline --locked --workspace
 
       - name: Build Debian package
-        run: dpkg-buildpackage -us -uc -b
+        run: |
+          dpkg-buildpackage -us -uc -b
+          deb_file="$(ls -1 ../safebox_*.deb | head -n 1)"
+          dpkg-deb -c "$deb_file" > /tmp/safebox_release_contents.txt
+          for req in ./usr/bin/safebox ./usr/bin/safebox-core ./usr/bin/safebox-setup ./usr/share/safebox/guest-init; do
+            grep -qF "$req" /tmp/safebox_release_contents.txt
+          done
 
       - name: Collect package and generate checksums
         run: |

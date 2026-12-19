@@ -514,17 +514,24 @@ impl Drop for RuntimeGuard {
     }
 }
 
+fn run_systemctl_bounded(args: &[&str]) {
+    let Ok(mut child) = Command::new("systemctl")
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    if !wait_child_briefly(&mut child, Duration::from_secs(3)) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 fn stop_user_scope() {
-    let _ = Command::new("systemctl")
-        .args(["--user", "stop", "safebox-app.scope"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = Command::new("systemctl")
-        .args(["--user", "reset-failed", "safebox-app.scope"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    run_systemctl_bounded(&["--user", "stop", "safebox-app.scope"]);
+    run_systemctl_bounded(&["--user", "reset-failed", "safebox-app.scope"]);
 }
 
 pub(crate) fn ensure_runtime_dirs(paths: &RuntimePaths) -> Result<(), String> {
@@ -1031,6 +1038,7 @@ pub(crate) fn run_engine(cfg: SandboxConfig) -> i32 {
     cmd.args(["-c", &cpu_affinity]);
     cmd.arg(systemd_run_bin);
     cmd.args(["--user", "--scope", "--unit=safebox-app.scope"]);
+    cmd.args(["-p", "TimeoutStopSec=3s"]);
     cmd.args(["-p", &format!("MemoryMax={}G", cfg.ram_gb)]);
     cmd.args(["-p", &format!("CPUQuota={cpu_quota_val}%")]);
     cmd.arg(&self_exe);
@@ -1201,10 +1209,7 @@ fn monitor_sandbox(
 
         if let Some(sig) = sys::take_received_signal() {
             abort_probe(&mut desktop_probe);
-            stop_user_scope();
-            let pid = systemd_child.id();
-            sys::send_sigterm(pid);
-            let _ = wait_child_briefly(systemd_child, Duration::from_secs(2));
+            stop_sandbox_child(systemd_child);
             if sys::is_owned_regular_file(&guard.paths.xephyr_closed_flag) {
                 return sys::EXIT_OK;
             }

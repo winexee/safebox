@@ -1858,13 +1858,9 @@ class SafeBoxGUI:
         self._busy_importing = False
         self.btn_start.set_label(translate(self.language, "start"))
         self.refresh_status()
-        self.append_log(
-            translate(self.language, "sandbox_unexpected_exit_log", code=returncode),
-            is_error=True,
-        )
-
-        # Hata detaylarını yalnızca son oturum logundan çıkar
+        # Son oturum logunu önce oku; 107 çıkış kodu cgroup dışı bwrap/AppArmor/D-Bus/oturum hatalarını da kapsar.
         log_path = os.path.expanduser("~/.local/share/safebox/safebox-engine.log")
+        recent_lines = []
         if os.path.exists(log_path):
             try:
                 with open(log_path, "r", encoding="utf-8") as f:
@@ -1874,21 +1870,52 @@ class SafeBoxGUI:
                     if line.startswith("=== ["):
                         last_session_idx = idx
                 recent_lines = lines[last_session_idx:]
-                error_lines = [
-                    line.strip()
-                    for line in recent_lines
-                    if "bwrap:" in line
-                    or "failed to exec" in line
-                    or "[HATA]" in line
-                    or "[ERROR]" in line
-                ]
-                if error_lines:
-                    self.append_log(translate(self.language, "sandbox_error_details_header"))
-                    for el in error_lines[-3:]:
-                        self.append_log(el, is_error=True)
-                    self.append_log("-------------------")
             except Exception:
-                pass
+                recent_lines = []
+
+        if returncode == 107:
+            recent_lower = "\n".join(recent_lines).lower()
+            non_cgroup_error = any(
+                marker in recent_lower
+                for marker in (
+                    "apparmor",
+                    "bwrap:",
+                    "dbus",
+                    "failed to connect to bus",
+                    "desktop session",
+                    "masaüstü oturumu",
+                )
+            )
+            if non_cgroup_error:
+                self.append_log(
+                    translate(self.language, "sandbox_unexpected_exit_log", code=returncode),
+                    is_error=True,
+                )
+            else:
+                self.append_log(
+                    translate(self.language, "sandbox_cgroup_failed_log"),
+                    is_error=True,
+                )
+        else:
+            self.append_log(
+                translate(self.language, "sandbox_unexpected_exit_log", code=returncode),
+                is_error=True,
+            )
+
+        if recent_lines:
+            error_lines = [
+                line.strip()
+                for line in recent_lines
+                if "bwrap:" in line
+                or "failed to exec" in line
+                or "[HATA]" in line
+                or "[ERROR]" in line
+            ]
+            if error_lines:
+                self.append_log(translate(self.language, "sandbox_error_details_header"))
+                for el in error_lines[-3:]:
+                    self.append_log(el, is_error=True)
+                self.append_log("-------------------")
 
     def _on_rootfs_dialog_response(self, dialog, response):
         if response != "setup":

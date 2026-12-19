@@ -30,6 +30,7 @@ from bench_common import (  # noqa: E402
     resolve_core_bin,
     sample_live_session,
     sanitize_json,
+    summarize_samples,
 )
 
 
@@ -91,6 +92,7 @@ def _measure_gui_idle(
     resolution: str,
     duration_s: float,
     iso_dir: str,
+    repeats: int = 5,
 ) -> dict[str, Any]:
     if not shutil.which("xvfb-run"):
         return _unmeasured("gui_idle", "xvfb-run is not installed")
@@ -100,9 +102,10 @@ def _measure_gui_idle(
     gui_env = build_isolated_env(iso_dir, bin_dir=bin_dir, share_dir=share_dir)
     hz = os.sysconf("SC_CLK_TCK")
     polling = _read_polling_contract(share_dir)
+    repeats = max(1, int(repeats))
 
-    # Measure GUI launch-to-activate time first
-    gui_activate_ms: float | None = None
+    # Measure cold start (first launch) vs warm start (subsequent launches)
+    activate_samples_ms: list[float | None] = []
     smoke_code = (
         "import os, sys, time, gi\n"
         "t0 = float(os.environ['SB_T0'])\n"
@@ -124,18 +127,26 @@ def _measure_gui_idle(
         "app.connect('activate', on_act)\n"
         "app.run([])\n"
     )
-    act_env = gui_env.copy()
-    act_env["SB_T0"] = str(time.monotonic())
-    act_res = subprocess.run(
-        ["xvfb-run", "-a", "-s", f"-screen 0 {resolution}x24", "python3", "-c", smoke_code],
-        env=act_env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    for line in act_res.stdout.splitlines():
-        if line.startswith("GUI_READY_MS="):
-            gui_activate_ms = float(line.split("=", 1)[1])
+    for _ in range(repeats):
+        act_env = gui_env.copy()
+        act_env["SB_T0"] = str(time.monotonic())
+        act_res = subprocess.run(
+            ["xvfb-run", "-a", "-s", f"-screen 0 {resolution}x24", "python3", "-c", smoke_code],
+            env=act_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        sample_ms: float | None = None
+        for line in act_res.stdout.splitlines():
+            if line.startswith("GUI_READY_MS="):
+                sample_ms = float(line.split("=", 1)[1])
+        activate_samples_ms.append(sample_ms)
+
+    cold_activate_ms = activate_samples_ms[0] if activate_samples_ms else None
+    warm_activate_stats = summarize_samples(activate_samples_ms[1:]) if len(activate_samples_ms) > 1 else None
+    activate_stats = summarize_samples(activate_samples_ms)
+    gui_activate_ms = activate_stats["median"]
 
     proc = subprocess.Popen(
         ["xvfb-run", "-a", "-s", f"-screen 0 {resolution}x24", "python3", gui_script],
@@ -156,30 +167,56 @@ def _measure_gui_idle(
                 "gui_idle",
                 "Could not locate isolated safebox_gui.py process under Xvfb",
                 gui_activate_ms=round(gui_activate_ms, 2) if gui_activate_ms is not None else None,
+                cold_activate_ms=round(cold_activate_ms, 2) if cold_activate_ms is not None else None,
+                warm_activate_stats=warm_activate_stats,
                 polling=polling,
             )
 
         time.sleep(2.5)
-        c0 = read_cpu_ticks(gui_pid)
-        t0 = time.monotonic()
-        time.sleep(max(0.5, duration_s))
-        c1 = read_cpu_ticks(gui_pid)
-        dt = time.monotonic() - t0
-        rss_kib, pss_kib = read_mem_kib(gui_pid)
-        cpu_pct = (
-            round(((c1 - c0) / hz) / dt * 100.0, 4)
-            if (c0 is not None and c1 is not None and dt > 0)
-            else None
-        )
+        rss_samples: list[float | int | None] = []
+        pss_samples: list[float | int | None] = []
+        cpu_samples: list[float | None] = []
+        total_dt = 0.0
+        for _ in range(repeats):
+            c0 = read_cpu_ticks(gui_pid)
+            t0 = time.monotonic()
+            time.sleep(max(0.5, duration_s))
+            c1 = read_cpu_ticks(gui_pid)
+            dt = time.monotonic() - t0
+            total_dt += dt
+            r_kib, p_kib = read_mem_kib(gui_pid)
+            rss_samples.append(r_kib)
+            pss_samples.append(p_kib)
+            cpu_samples.append(
+                round(((c1 - c0) / hz) / dt * 100.0, 4)
+                if (c0 is not None and c1 is not None and dt > 0)
+                else None
+            )
+        rss_stats = summarize_samples(rss_samples)
+        pss_stats = summarize_samples(pss_samples)
+        cpu_stats = summarize_samples(cpu_samples)
+        rss_kib = int(round(rss_stats["median"])) if rss_stats["median"] is not None else None
+        pss_kib = int(round(pss_stats["median"])) if pss_stats["median"] is not None else None
+        cpu_pct = cpu_stats["median"]
         return {
             "scenario": "gui_idle",
             "measured": rss_kib is not None,
             "pid": gui_pid,
-            "duration_s": round(dt, 3),
+            "repeats": repeats,
+            "duration_s": round(total_dt, 3),
+            "per_sample_duration_s": round(total_dt / repeats, 3),
             "gui_activate_ms": round(gui_activate_ms, 2) if gui_activate_ms is not None else None,
+            "cold_activate_ms": round(cold_activate_ms, 2) if cold_activate_ms is not None else None,
+            "warm_activate_stats": warm_activate_stats,
+            "activate_stats": activate_stats,
             "rss_kib": rss_kib,
             "pss_kib": pss_kib,
             "cpu_percent": cpu_pct,
+            "stats": {
+                "rss_kib": rss_stats,
+                "pss_kib": pss_stats,
+                "cpu_percent": cpu_stats,
+            },
             "polling": polling,
         }
     finally:
@@ -472,7 +509,8 @@ def main() -> int:
     parser.add_argument("--mode", choices=("rootfs", "host"), default="rootfs")
     parser.add_argument("--desktop", choices=("cinnamon", "auto", "openbox"), default="cinnamon")
     parser.add_argument("--resolution", default="1280x800")
-    parser.add_argument("--duration", type=float, default=6.0)
+    parser.add_argument("--duration", type=float, default=30.0)
+    parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--settle", type=float, default=5.0)
     parser.add_argument("--net", type=int, choices=(0, 1), default=0)
     parser.add_argument("--core-bin", default=None)
@@ -495,6 +533,7 @@ def main() -> int:
         net=args.net,
         label=args.label,
     )
+    metadata["repeats"] = max(1, int(args.repeats))
     scenarios: dict[str, Any] = {}
     heartbeat_check: dict[str, Any] = {"checked": False}
     iso_dir = tempfile.mkdtemp(prefix="sb_bench_suite_")
@@ -510,6 +549,7 @@ def main() -> int:
             resolution=args.resolution,
             duration_s=args.duration,
             iso_dir=iso_gui_dir,
+            repeats=args.repeats,
         )
 
         # Safety guard before starting any live sandbox session
