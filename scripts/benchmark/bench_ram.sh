@@ -7,13 +7,19 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 MODE=""
 SCENARIO="idle"
 JSON_OUT=""
+CORE_BIN_OVERRIDE=""
+GUI_SCRIPT_OVERRIDE=""
+SHARE_DIR_OVERRIDE=""
 
 usage() {
     cat << 'EOF'
 Usage: bench_ram.sh [OPTIONS]
   --gui-idle              Launch isolated SafeBox GUI under Xvfb and measure idle RSS/PSS
   --live-session          Measure currently active SafeBox session RSS/PSS & cgroup memory
-  --scenario <NAME>       Label for live-session report (idle|cinnamon-boot|cinnamon-idle|nemo|epiphany|full)
+  --scenario <NAME>       Label for live-session report (idle|cinnamon-boot|cinnamon-idle|nemo|epiphany|terminal|multi-app|shutdown)
+  --core-bin <PATH>       Override safebox-core executable path
+  --gui-script <PATH>     Override safebox_gui.py path
+  --share-dir <PATH>      Override share directory path
   --json <FILE>           Write JSON results to FILE
   -h, --help              Show this help message
 EOF
@@ -31,6 +37,18 @@ while [ "$#" -gt 0 ]; do
             ;;
         --scenario)
             SCENARIO="${2:?--scenario requires a name}"
+            shift 2
+            ;;
+        --core-bin)
+            CORE_BIN_OVERRIDE="${2:?--core-bin requires a path}"
+            shift 2
+            ;;
+        --gui-script)
+            GUI_SCRIPT_OVERRIDE="${2:?--gui-script requires a path}"
+            shift 2
+            ;;
+        --share-dir)
+            SHARE_DIR_OVERRIDE="${2:?--share-dir requires a path}"
             shift 2
             ;;
         --json)
@@ -54,7 +72,9 @@ if [ -z "$MODE" ]; then
 fi
 
 resolve_core_bin() {
-    if [ -x "${REPO_ROOT}/target/release/safebox-core" ]; then
+    if [ -n "$CORE_BIN_OVERRIDE" ] && [ -x "$CORE_BIN_OVERRIDE" ]; then
+        printf '%s\n' "$CORE_BIN_OVERRIDE"
+    elif [ -x "${REPO_ROOT}/target/release/safebox-core" ]; then
         printf '%s\n' "${REPO_ROOT}/target/release/safebox-core"
     elif command -v safebox-core >/dev/null 2>&1; then
         command -v safebox-core
@@ -65,7 +85,7 @@ resolve_core_bin() {
 }
 
 if [ "$MODE" = "gui_idle" ]; then
-    python3 - "$REPO_ROOT" "$JSON_OUT" << 'PY'
+    python3 - "$REPO_ROOT" "$JSON_OUT" "$GUI_SCRIPT_OVERRIDE" "$SHARE_DIR_OVERRIDE" "$CORE_BIN_OVERRIDE" << 'PY'
 import glob
 import json
 import os
@@ -76,28 +96,9 @@ import sys
 import tempfile
 import time
 
-repo_root, json_out = sys.argv[1], sys.argv[2]
-
-def read_mem_kib(pid):
-    rss_kib = pss_kib = None
-    try:
-        with open(f"/proc/{pid}/smaps_rollup", encoding="utf-8") as fh:
-            for line in fh:
-                if line.startswith("Rss:"):
-                    rss_kib = int(line.split()[1])
-                elif line.startswith("Pss:"):
-                    pss_kib = int(line.split()[1])
-    except OSError:
-        pass
-    if rss_kib is None:
-        try:
-            with open(f"/proc/{pid}/status", encoding="utf-8") as fh:
-                for line in fh:
-                    if line.startswith("VmRSS:"):
-                        rss_kib = int(line.split()[1])
-        except OSError:
-            pass
-    return rss_kib, pss_kib
+repo_root, json_out, gui_override, share_override, core_override = sys.argv[1:6]
+sys.path.insert(0, os.path.join(repo_root, "scripts/benchmark"))
+from bench_common import read_mem_kib, sanitize_json
 
 td = tempfile.mkdtemp(prefix="sb_bench_ram_")
 proc = None
@@ -112,11 +113,14 @@ try:
     env["XDG_CONFIG_HOME"] = os.path.join(td, "config")
     env["XDG_RUNTIME_DIR"] = os.path.join(td, "run")
     os.makedirs(env["XDG_RUNTIME_DIR"], mode=0o700, exist_ok=True)
-    if os.path.isdir(os.path.join(repo_root, "target/release")):
+    if core_override and os.path.isfile(core_override):
+        env["SAFEBOX_BIN_DIR"] = os.path.dirname(core_override)
+    elif os.path.isdir(os.path.join(repo_root, "target/release")):
         env["SAFEBOX_BIN_DIR"] = os.path.join(repo_root, "target/release")
-    env["SAFEBOX_SHARE_DIR"] = os.path.join(repo_root, "usr/share/safebox")
+    share_dir = share_override or os.path.join(repo_root, "usr/share/safebox")
+    env["SAFEBOX_SHARE_DIR"] = share_dir
 
-    gui_script = os.path.join(repo_root, "usr/share/safebox/safebox_gui.py")
+    gui_script = gui_override or os.path.join(share_dir, "safebox_gui.py")
     proc = subprocess.Popen(
         ["xvfb-run", "-a", "-s", "-screen 0 1280x800x24", "python3", gui_script],
         env=env,
@@ -154,13 +158,17 @@ try:
     if json_out:
         with open(json_out, "w", encoding="utf-8") as fh:
             json.dump(
-                {
-                    "mode": "gui_idle",
-                    "measured": True,
-                    "pid": gui_pid,
-                    "rss_kib": rss_kib,
-                    "pss_kib": pss_kib,
-                },
+                sanitize_json(
+                    {
+                        "mode": "gui_idle",
+                        "measured": rss_kib is not None,
+                        "pid": gui_pid,
+                        "rss_kib": rss_kib,
+                        "pss_kib": pss_kib,
+                    },
+                    repo_root=repo_root,
+                    tmp_root=td,
+                ),
                 fh,
                 indent=2,
             )
@@ -182,34 +190,15 @@ finally:
 PY
 else
     CORE_BIN="$(resolve_core_bin)"
-    python3 - "$CORE_BIN" "$SCENARIO" "$JSON_OUT" << 'PY'
+    python3 - "$REPO_ROOT" "$CORE_BIN" "$SCENARIO" "$JSON_OUT" << 'PY'
 import json
 import os
 import subprocess
 import sys
 
-core_bin, scenario, json_out = sys.argv[1], sys.argv[2], sys.argv[3]
-
-def read_mem_kib(pid):
-    rss_kib = pss_kib = None
-    try:
-        with open(f"/proc/{pid}/smaps_rollup", encoding="utf-8") as fh:
-            for line in fh:
-                if line.startswith("Rss:"):
-                    rss_kib = int(line.split()[1])
-                elif line.startswith("Pss:"):
-                    pss_kib = int(line.split()[1])
-    except OSError:
-        pass
-    if rss_kib is None:
-        try:
-            with open(f"/proc/{pid}/status", encoding="utf-8") as fh:
-                for line in fh:
-                    if line.startswith("VmRSS:"):
-                        rss_kib = int(line.split()[1])
-        except OSError:
-            pass
-    return rss_kib, pss_kib
+repo_root, core_bin, scenario, json_out = sys.argv[1:5]
+sys.path.insert(0, os.path.join(repo_root, "scripts/benchmark"))
+from bench_common import read_mem_kib, sanitize_json
 
 status = subprocess.run([core_bin, "status", "--json"], capture_output=True, text=True, check=True)
 data = json.loads(status.stdout)
@@ -259,8 +248,16 @@ if child_pid:
 
 print(f"=== SafeBox Live Session RAM Benchmark (scenario={scenario}) ===")
 print(f"Desktop / Mode     : {data.get('desktop')} ({data.get('mode')})")
-print(f"safebox-core PID {core_pid}: RSS={core_rss/1024:.2f} MiB, PSS={core_pss/1024 if core_pss else 0:.2f} MiB" if core_rss else "safebox-core: N/A")
-print(f"Xephyr PID {xephyr_pid}: RSS={xep_rss/1024:.2f} MiB, PSS={xep_pss/1024 if xep_pss else 0:.2f} MiB" if xep_rss else "Xephyr: N/A")
+if core_rss is not None:
+    core_pss_s = f"{core_pss/1024:.2f} MiB" if core_pss is not None else "N/A"
+    print(f"safebox-core PID {core_pid}: RSS={core_rss/1024:.2f} MiB, PSS={core_pss_s}")
+else:
+    print("safebox-core: N/A")
+if xep_rss is not None:
+    xep_pss_s = f"{xep_pss/1024:.2f} MiB" if xep_pss is not None else "N/A"
+    print(f"Xephyr PID {xephyr_pid}: RSS={xep_rss/1024:.2f} MiB, PSS={xep_pss_s}")
+else:
+    print("Xephyr: N/A")
 print(f"Cgroup mem.current : {cg_cur/1048576:.2f} MiB" if cg_cur is not None else "Cgroup mem.current : N/A")
 print(f"Cgroup mem.peak    : {cg_peak/1048576:.2f} MiB" if cg_peak is not None else "Cgroup mem.peak    : N/A")
 if scope_procs:
@@ -273,18 +270,21 @@ if scope_procs:
 if json_out:
     with open(json_out, "w", encoding="utf-8") as fh:
         json.dump(
-            {
-                "mode": "live_session",
-                "scenario": scenario,
-                "measured": True,
-                "desktop": data.get("desktop"),
-                "sandbox_mode": data.get("mode"),
-                "core": {"pid": core_pid, "rss_kib": core_rss, "pss_kib": core_pss},
-                "xephyr": {"pid": xephyr_pid, "rss_kib": xep_rss, "pss_kib": xep_pss},
-                "cgroup_memory_current_bytes": cg_cur,
-                "cgroup_memory_peak_bytes": cg_peak,
-                "scope_processes": scope_procs,
-            },
+            sanitize_json(
+                {
+                    "mode": "live_session",
+                    "scenario": scenario,
+                    "measured": True,
+                    "desktop": data.get("desktop"),
+                    "sandbox_mode": data.get("mode"),
+                    "core": {"pid": core_pid, "rss_kib": core_rss, "pss_kib": core_pss},
+                    "xephyr": {"pid": xephyr_pid, "rss_kib": xep_rss, "pss_kib": xep_pss},
+                    "cgroup_memory_current_bytes": cg_cur,
+                    "cgroup_memory_peak_bytes": cg_peak,
+                    "scope_processes": scope_procs,
+                },
+                repo_root=repo_root,
+            ),
             fh,
             indent=2,
         )

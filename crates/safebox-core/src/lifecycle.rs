@@ -128,6 +128,7 @@ impl StderrLevel {
 struct StderrCapture {
     missing_tool: Option<String>,
     had_fatal_xephyr_error: bool,
+    apparmor_userns_denied: bool,
 }
 
 fn strip_known_log_tag(line: &str) -> &str {
@@ -207,6 +208,24 @@ fn classify_stderr_line(
                 && trimmed.contains("known processed")))
     {
         return StderrLevel::Info;
+    }
+
+    if component == "systemd-run" {
+        if trimmed.starts_with("Gjs-Message:")
+            || (trimmed.starts_with("dbus-daemon[")
+                && (trimmed.contains("Activating service name=")
+                    || trimmed.contains("Successfully activated service")))
+        {
+            return StderrLevel::Info;
+        }
+        if trimmed.starts_with("Xlib:  extension \"DPMS\" missing")
+            || ((trimmed.contains("WARNING **:") || trimmed.contains("-WARNING **:"))
+                && !trimmed.contains("CRITICAL")
+                && !trimmed.contains("Fatal")
+                && !trimmed.contains("ERROR"))
+        {
+            return StderrLevel::Warn;
+        }
     }
 
     if [
@@ -337,6 +356,12 @@ where
                 }
                 if component == "Xephyr" && is_fatal_xephyr_stderr(&line, level) {
                     state.had_fatal_xephyr_error = true;
+                }
+                if component == "systemd-run"
+                    && (line.contains("setting up uid map: Permission denied")
+                        || line.contains("Failed to set up uid map"))
+                {
+                    state.apparmor_userns_denied = true;
                 }
             }
             let body = strip_known_log_tag(&line);
@@ -1304,6 +1329,15 @@ fn monitor_sandbox(
                     }
                     return sys::EXIT_MISSING_TOOL_OR_XEPHYR;
                 }
+                let apparmor_denied = systemd_capture
+                    .lock()
+                    .ok()
+                    .is_some_and(|s| s.apparmor_userns_denied);
+                if apparmor_denied {
+                    guard.log_line(
+                        "[HATA] Bubblewrap kullanıcı ad alanı oluşturulamadı (muhtemelen Ubuntu 24.04+ AppArmor apparmor_restrict_unprivileged_userns=1 kısıtı). Çözüm: sudo apt install apparmor-profiles && sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/ && sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict",
+                    );
+                }
                 guard.log_line(&format!(
                     "[HATA] systemd-run başarısız oldu (Hata Kodu: {rc})"
                 ));
@@ -2073,5 +2107,50 @@ mod tests {
 
         let code23 = ExitStatus::from_raw(23 << 8);
         assert!(!is_normal_xephyr_user_close(code23, false));
+    }
+
+    #[test]
+    fn classify_systemd_run_guest_messages_without_false_errors() {
+        let mut in_xkb = false;
+        assert_eq!(
+            classify_stderr_line(
+                "systemd-run",
+                "dbus-daemon[29]: [session uid=1000 pid=29] Activating service name='ca.desrt.dconf'",
+                &mut in_xkb,
+            ),
+            StderrLevel::Info
+        );
+        assert_eq!(
+            classify_stderr_line(
+                "systemd-run",
+                "Gjs-Message: 22:05:37.123: JS LOG: About to start Cinnamon (X11 backend)",
+                &mut in_xkb,
+            ),
+            StderrLevel::Info
+        );
+        assert_eq!(
+            classify_stderr_line(
+                "systemd-run",
+                "Xlib:  extension \"DPMS\" missing on display \":10\".",
+                &mut in_xkb,
+            ),
+            StderrLevel::Warn
+        );
+        assert_eq!(
+            classify_stderr_line(
+                "systemd-run",
+                "** (csd-color:94): WARNING **: 22:05:36.651: There is no colord server available",
+                &mut in_xkb,
+            ),
+            StderrLevel::Warn
+        );
+        assert_eq!(
+            classify_stderr_line(
+                "systemd-run",
+                "bwrap: setting up uid map: Permission denied",
+                &mut in_xkb,
+            ),
+            StderrLevel::Error
+        );
     }
 }

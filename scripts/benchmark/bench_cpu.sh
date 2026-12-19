@@ -8,6 +8,9 @@ MODE=""
 DURATION=10
 SCENARIO="idle"
 JSON_OUT=""
+CORE_BIN_OVERRIDE=""
+GUI_SCRIPT_OVERRIDE=""
+SHARE_DIR_OVERRIDE=""
 
 usage() {
     cat << 'EOF'
@@ -16,6 +19,9 @@ Usage: bench_cpu.sh [OPTIONS]
   --live-session          Sample active SafeBox session CPU% (core, Xephyr, cgroup)
   --duration <SECS>       Sampling duration in seconds (default: 10)
   --scenario <NAME>       Scenario label (idle|app-launch|browser)
+  --core-bin <PATH>       Override safebox-core executable path
+  --gui-script <PATH>     Override safebox_gui.py path
+  --share-dir <PATH>      Override share directory path
   --json <FILE>           Write JSON results to FILE
   -h, --help              Show this help message
 EOF
@@ -39,6 +45,18 @@ while [ "$#" -gt 0 ]; do
             SCENARIO="${2:?--scenario requires a name}"
             shift 2
             ;;
+        --core-bin)
+            CORE_BIN_OVERRIDE="${2:?--core-bin requires a path}"
+            shift 2
+            ;;
+        --gui-script)
+            GUI_SCRIPT_OVERRIDE="${2:?--gui-script requires a path}"
+            shift 2
+            ;;
+        --share-dir)
+            SHARE_DIR_OVERRIDE="${2:?--share-dir requires a path}"
+            shift 2
+            ;;
         --json)
             JSON_OUT="${2:?--json requires a file path}"
             shift 2
@@ -60,7 +78,9 @@ if [ -z "$MODE" ]; then
 fi
 
 resolve_core_bin() {
-    if [ -x "${REPO_ROOT}/target/release/safebox-core" ]; then
+    if [ -n "$CORE_BIN_OVERRIDE" ] && [ -x "$CORE_BIN_OVERRIDE" ]; then
+        printf '%s\n' "$CORE_BIN_OVERRIDE"
+    elif [ -x "${REPO_ROOT}/target/release/safebox-core" ]; then
         printf '%s\n' "${REPO_ROOT}/target/release/safebox-core"
     elif command -v safebox-core >/dev/null 2>&1; then
         command -v safebox-core
@@ -71,7 +91,7 @@ resolve_core_bin() {
 }
 
 if [ "$MODE" = "gui_idle" ]; then
-    python3 - "$REPO_ROOT" "$DURATION" "$JSON_OUT" << 'PY'
+    python3 - "$REPO_ROOT" "$DURATION" "$JSON_OUT" "$GUI_SCRIPT_OVERRIDE" "$SHARE_DIR_OVERRIDE" "$CORE_BIN_OVERRIDE" << 'PY'
 import glob
 import json
 import os
@@ -82,13 +102,17 @@ import sys
 import tempfile
 import time
 
-repo_root, duration, json_out = sys.argv[1], float(sys.argv[2]), sys.argv[3]
+repo_root, duration, json_out, gui_override, share_override, core_override = (
+    sys.argv[1],
+    float(sys.argv[2]),
+    sys.argv[3],
+    sys.argv[4],
+    sys.argv[5],
+    sys.argv[6],
+)
+sys.path.insert(0, os.path.join(repo_root, "scripts/benchmark"))
+from bench_common import read_cpu_ticks, sanitize_json
 hz = os.sysconf("SC_CLK_TCK")
-
-def read_cpu_ticks(pid):
-    with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
-        fields = fh.read().rsplit(")", 1)[1].split()
-        return int(fields[11]) + int(fields[12])
 
 td = tempfile.mkdtemp(prefix="sb_bench_cpu_")
 proc = None
@@ -103,11 +127,14 @@ try:
     env["XDG_CONFIG_HOME"] = os.path.join(td, "config")
     env["XDG_RUNTIME_DIR"] = os.path.join(td, "run")
     os.makedirs(env["XDG_RUNTIME_DIR"], mode=0o700, exist_ok=True)
-    if os.path.isdir(os.path.join(repo_root, "target/release")):
+    if core_override and os.path.isfile(core_override):
+        env["SAFEBOX_BIN_DIR"] = os.path.dirname(core_override)
+    elif os.path.isdir(os.path.join(repo_root, "target/release")):
         env["SAFEBOX_BIN_DIR"] = os.path.join(repo_root, "target/release")
-    env["SAFEBOX_SHARE_DIR"] = os.path.join(repo_root, "usr/share/safebox")
+    share_dir = share_override or os.path.join(repo_root, "usr/share/safebox")
+    env["SAFEBOX_SHARE_DIR"] = share_dir
 
-    gui_script = os.path.join(repo_root, "usr/share/safebox/safebox_gui.py")
+    gui_script = gui_override or os.path.join(share_dir, "safebox_gui.py")
     proc = subprocess.Popen(
         ["xvfb-run", "-a", "-s", "-screen 0 1280x800x24", "python3", gui_script],
         env=env,
@@ -150,13 +177,17 @@ try:
     if json_out:
         with open(json_out, "w", encoding="utf-8") as fh:
             json.dump(
-                {
-                    "mode": "gui_idle",
-                    "measured": True,
-                    "pid": gui_pid,
-                    "duration_s": round(dt, 3),
-                    "cpu_percent": round(cpu_pct, 4),
-                },
+                sanitize_json(
+                    {
+                        "mode": "gui_idle",
+                        "measured": cpu_pct is not None,
+                        "pid": gui_pid,
+                        "duration_s": round(dt, 3),
+                        "cpu_percent": round(cpu_pct, 4) if cpu_pct is not None else None,
+                    },
+                    repo_root=repo_root,
+                    tmp_root=td,
+                ),
                 fh,
                 indent=2,
             )
@@ -178,22 +209,17 @@ finally:
 PY
 else
     CORE_BIN="$(resolve_core_bin)"
-    python3 - "$CORE_BIN" "$DURATION" "$SCENARIO" "$JSON_OUT" << 'PY'
+    python3 - "$REPO_ROOT" "$CORE_BIN" "$DURATION" "$SCENARIO" "$JSON_OUT" << 'PY'
 import json
+import os
 import subprocess
 import sys
 import time
 
-core_bin, duration, scenario, json_out = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4]
-hz = os.sysconf("SC_CLK_TCK") if "os" in globals() else __import__("os").sysconf("SC_CLK_TCK")
-
-def read_cpu_ticks(pid):
-    try:
-        with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
-            fields = fh.read().rsplit(")", 1)[1].split()
-            return int(fields[11]) + int(fields[12])
-    except OSError:
-        return None
+repo_root, core_bin, duration, scenario, json_out = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4], sys.argv[5]
+sys.path.insert(0, os.path.join(repo_root, "scripts/benchmark"))
+from bench_common import read_cpu_ticks, sanitize_json
+hz = os.sysconf("SC_CLK_TCK")
 
 def query_status():
     res = subprocess.run([core_bin, "status", "--json"], capture_output=True, text=True, check=True)
@@ -239,15 +265,18 @@ print(f"Sandbox cgroup CPU%: {cg_pct:.3f}%" if cg_pct is not None else "Sandbox 
 if json_out:
     with open(json_out, "w", encoding="utf-8") as fh:
         json.dump(
-            {
-                "mode": "live_session",
-                "scenario": scenario,
-                "measured": True,
-                "duration_s": round(dt, 3),
-                "core_cpu_percent": round(core_pct, 4) if core_pct is not None else None,
-                "xephyr_cpu_percent": round(xep_pct, 4) if xep_pct is not None else None,
-                "sandbox_cgroup_cpu_percent": round(cg_pct, 4) if cg_pct is not None else None,
-            },
+            sanitize_json(
+                {
+                    "mode": "live_session",
+                    "scenario": scenario,
+                    "measured": True,
+                    "duration_s": round(dt, 3),
+                    "core_cpu_percent": round(core_pct, 4) if core_pct is not None else None,
+                    "xephyr_cpu_percent": round(xep_pct, 4) if xep_pct is not None else None,
+                    "sandbox_cgroup_cpu_percent": round(cg_pct, 4) if cg_pct is not None else None,
+                },
+                repo_root=repo_root,
+            ),
             fh,
             indent=2,
         )

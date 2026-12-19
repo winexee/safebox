@@ -13,7 +13,6 @@ license=('MIT')
 depends=(
   'bubblewrap'
   'dbus'
-  'debootstrap'
   'gtk4'
   'libadwaita'
   'librsvg'
@@ -26,6 +25,9 @@ depends=(
   'util-linux'
   'xorg-server-xephyr'
   'xorg-xlsclients'
+)
+optdepends=(
+  'debootstrap: create the isolated Ubuntu Cinnamon 2D RootFS'
 )
 makedepends=('rust' 'cargo')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/winexee/safebox/archive/refs/tags/v$pkgver.tar.gz")

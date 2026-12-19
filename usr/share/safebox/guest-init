@@ -5,8 +5,15 @@ export USER=safebox
 export LOGNAME=safebox
 
 export XDG_DATA_DIRS=/usr/local/share:/usr/share
-export LANG=C.UTF-8
-export LC_ALL=C.UTF-8
+guest_lang="C.UTF-8"
+if [ -n "${SAFEBOX_LANG:-}" ] && command -v locale >/dev/null 2>&1; then
+    req_norm="${SAFEBOX_LANG%.UTF-8}.utf8"
+    if locale -a 2>/dev/null | grep -Fqx "$SAFEBOX_LANG" || locale -a 2>/dev/null | grep -Fqx "$req_norm"; then
+        guest_lang="$SAFEBOX_LANG"
+    fi
+fi
+export LANG="$guest_lang"
+export LC_ALL="$guest_lang"
 
 export XDG_SESSION_TYPE=x11
 export LIBGL_ALWAYS_SOFTWARE=1
@@ -204,6 +211,21 @@ if [ "${SAFEBOX_SHARE:-1}" = "1" ]; then
     mkdir -p /home/safebox/Paylasim
 fi
 
+# Scoped Epiphany wrappers: keep WEBKIT_DISABLE_* out of the global session env.
+# Outer SafeBox bwrap + NoNewPrivs + Seccomp BPF + Cgroup v2 remain enforced;
+# only WebKitGTK's inner nested bwrap sandbox (blocked by Seccomp / missing /sys/block)
+# and GPU DMA-BUF rendering (no host GPU nodes exposed) are disabled for Epiphany.
+mkdir -p /home/safebox/.local/bin
+for _epi_bin in epiphany epiphany-browser; do
+    if [ -x "/usr/bin/${_epi_bin}" ]; then
+        cat > "/home/safebox/.local/bin/${_epi_bin}" << EOF
+#!/usr/bin/env sh
+exec env WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 /usr/bin/${_epi_bin} "\$@"
+EOF
+        chmod 0755 "/home/safebox/.local/bin/${_epi_bin}" 2>/dev/null || true
+    fi
+done
+
 # Masaüstü Simgeleri
 GUEST_APPS=(browser home terminal editor monitor)
 if [ "${SAFEBOX_SHARE:-1}" = "1" ]; then
@@ -232,21 +254,43 @@ for app in "${GUEST_APPS[@]}"; do
     fi
 done
 
-# GTK Tema ve İkon Ayarları (Görünümün düzelmesi için)
-mkdir -p /home/safebox/.config/gtk-3.0
-cat > /home/safebox/.config/gtk-3.0/settings.ini << 'EOF'
+# GTK Tema ve İkon Ayarları (Ubuntu 24.04 Adwaita 46 bazı masaüstü uygulama simgelerini içermediği için Yaru varsa tercih edilir)
+GUEST_GTK_THEME="Adwaita"
+GUEST_ICON_THEME="Adwaita"
+if [ -d /usr/share/themes/Yaru-dark ] && [ -d /usr/share/icons/Yaru ]; then
+    GUEST_GTK_THEME="Yaru-dark"
+    GUEST_ICON_THEME="Yaru"
+fi
+
+mkdir -p /home/safebox/.config/gtk-3.0 /home/safebox/.config/gtk-4.0
+cat > /home/safebox/.config/gtk-3.0/settings.ini << EOF
 [Settings]
-gtk-theme-name=Adwaita
-gtk-icon-theme-name=Adwaita
+gtk-theme-name=${GUEST_GTK_THEME}
+gtk-icon-theme-name=${GUEST_ICON_THEME}
 gtk-font-name=Sans 10
 gtk-application-prefer-dark-theme=1
 EOF
 
-cat > /home/safebox/.gtkrc-2.0 << 'EOF'
-gtk-theme-name="Adwaita"
-gtk-icon-theme-name="Adwaita"
+cat > /home/safebox/.config/gtk-4.0/settings.ini << EOF
+[Settings]
+gtk-theme-name=${GUEST_GTK_THEME}
+gtk-icon-theme-name=${GUEST_ICON_THEME}
+gtk-font-name=Sans 10
+gtk-application-prefer-dark-theme=1
+EOF
+
+cat > /home/safebox/.gtkrc-2.0 << EOF
+gtk-theme-name="${GUEST_GTK_THEME}"
+gtk-icon-theme-name="${GUEST_ICON_THEME}"
 gtk-font-name="Sans 10"
 EOF
+
+if [ -n "${SAFEBOX_RESOLUTION:-}" ] && command -v xrandr >/dev/null 2>&1; then
+    xrandr -s "$SAFEBOX_RESOLUTION" >/dev/null 2>&1 || true
+fi
+if [ -n "${SAFEBOX_KB_LAYOUT:-}" ] && command -v setxkbmap >/dev/null 2>&1; then
+    setxkbmap -layout "$SAFEBOX_KB_LAYOUT" >/dev/null 2>&1 || true
+fi
 
 # Host izolasyonunu sağlamak için sahte (mock) bir System DBus başlat (Cinnamon çökmesini engeller)
 # --session yerine özel adres ile başlatılır; --fork soket dinlemeye hazır olana kadar bekler
@@ -315,10 +359,16 @@ run_guest_session() {
 
 if [ "$selected_desktop" = "cinnamon" ]; then
     # Apply Cinnamon defaults inside the session D-Bus before starting Cinnamon 2D.
-    cat > /tmp/.guest-session.sh << 'EOF'
+    cat > /tmp/.guest-session.sh << EOF
 #!/usr/bin/env bash
+if [ -n "\${SAFEBOX_RESOLUTION:-}" ] && command -v xrandr >/dev/null 2>&1; then
+    xrandr -s "\$SAFEBOX_RESOLUTION" >/dev/null 2>&1 || true
+fi
+if [ -n "\${SAFEBOX_KB_LAYOUT:-}" ] && command -v setxkbmap >/dev/null 2>&1; then
+    setxkbmap -layout "\$SAFEBOX_KB_LAYOUT" >/dev/null 2>&1 || true
+fi
 if command -v dconf >/dev/null 2>&1; then
-    dconf load /org/cinnamon/desktop/ << 'DCONF' || true
+    dconf load /org/cinnamon/desktop/ << DCONF || true
 [background]
 picture-uri='none'
 primary-color='#2b2b2b'
@@ -326,9 +376,11 @@ color-shading-type='solid'
 
 [interface]
 cursor-theme='DMZ-White'
-gtk-theme='Adwaita'
-icon-theme='Adwaita'
+gtk-theme='${GUEST_GTK_THEME}'
+icon-theme='${GUEST_ICON_THEME}'
 DCONF
+    dconf write /org/x/editor/preferences/ui/color-scheme "'prefer-dark'" >/dev/null 2>&1 || true
+    dconf write /org/gnome/desktop/interface/color-scheme "'prefer-dark'" >/dev/null 2>&1 || true
 fi
 exec cinnamon-session --session cinnamon2d
 EOF
