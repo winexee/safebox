@@ -36,6 +36,10 @@ path-include=/usr/share/locale/tr_TR/*
 ";
 
 const ROOTFS_DESKTOP_PACKAGES: &[&str] = &[
+    // Keep policykit-1-gnome explicitly before cinnamon so apt satisfies
+    // network-manager-gnome's OR dependency (gnome-shell | policykit-1-gnome)
+    // without pulling gnome-shell, libmutter-*, or ubuntu-wallpapers*.
+    "policykit-1-gnome",
     "cinnamon",
     "cinnamon-session",
     "cinnamon-control-center",
@@ -58,6 +62,7 @@ const ROOTFS_DESKTOP_PACKAGES: &[&str] = &[
     "dconf-cli",
     "dbus-x11",
     "locales",
+    "language-pack-gnome-tr-base",
     "yaru-theme-icon",
     "yaru-theme-gtk",
     "xdg-utils",
@@ -65,14 +70,19 @@ const ROOTFS_DESKTOP_PACKAGES: &[&str] = &[
     "gvfs",
 ];
 
+const STAGE2_CLEANUP_SCRIPT: &str = "\
+apt-get clean
+rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin /var/cache/apt/archives/*.deb /var/cache/apt/archives/partial/* /usr/share/man/* /usr/share/info/* /usr/share/groff/* /usr/share/lintian/* /tmp/*
+if [ -d /usr/share/doc ]; then find /usr/share/doc -mindepth 1 ! -type d ! -name copyright -delete && find /usr/share/doc -mindepth 1 -type d -empty -delete; fi
+if [ -d /usr/share/locale ]; then find /usr/share/locale -mindepth 1 -maxdepth 1 ! -name locale.alias ! -name C ! -name en ! -name 'en_*' ! -name tr ! -name 'tr_*' -exec rm -rf {} +; fi
+";
+
 fn build_stage2_install_script() -> String {
     let packages = ROOTFS_DESKTOP_PACKAGES.join(" ");
     format!(
         "export DEBIAN_FRONTEND=noninteractive\n\
          apt-get update -qq -o Acquire::Languages=none\n\
-         apt-get install -y --no-install-recommends {packages}\n\
-         apt-get clean\n\
-         rm -rf /var/lib/apt/lists/*\n"
+         apt-get install -y --no-install-recommends {packages}\n"
     )
 }
 
@@ -1357,6 +1367,30 @@ fn ensure_subdir_no_symlinks(base: &Path, rel: &Path) -> Result<PathBuf, String>
     Ok(cur)
 }
 
+fn ensure_etc_hosts_mountpoint(base: &Path, platform: &dyn SetupPlatform) -> Result<(), String> {
+    let etc_dir = ensure_subdir_no_symlinks(base, Path::new("etc"))?;
+    let hosts_path = etc_dir.join("hosts");
+    match fs::symlink_metadata(&hosts_path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(()),
+        Ok(_) => Err(format!(
+            "etc/hosts normal bir dosya değil (symlink veya dizin reddedildi): {}",
+            hosts_path.display()
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => write_tmp_regular_file(
+            base,
+            Path::new("etc/hosts"),
+            b"127.0.0.1 localhost\n::1 localhost\n",
+            0o644,
+            false,
+            platform,
+        ),
+        Err(e) => Err(format!(
+            "etc/hosts denetlenemedi ({}): {e}",
+            hosts_path.display()
+        )),
+    }
+}
+
 fn write_tmp_regular_file(
     base: &Path,
     rel_file: &Path,
@@ -1553,7 +1587,7 @@ fn run_checked_cmd_with(
 }
 
 fn dir_human_size(path: &Path) -> String {
-    if let Ok(out) = Command::new("du").arg("-sh").arg(path).output() {
+    if let Ok(out) = Command::new("du").args(["-x", "-sh"]).arg(path).output() {
         if out.status.success() {
             if let Some(first) = String::from_utf8_lossy(&out.stdout)
                 .split_whitespace()
@@ -1951,22 +1985,24 @@ fn run_setup_with(cfg: SetupConfig, platform: &dyn SetupPlatform) -> i32 {
     }
     print_ok("Dil desteği ayarlandı.");
 
+    let pre_cleanup_size = platform.dir_human_size(&guard.rootfs_tmp);
+    print_info(&format!(
+        "Temizlik öncesi RootFS boyutu: {pre_cleanup_size}"
+    ));
     print_info("Gereksiz dosyalar temizleniyor...");
     if let Err(e) = platform.run_command(
         "chroot",
-        &[
-            &tmp_str,
-            "/bin/bash",
-            "-c",
-            "apt-get clean && rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin /var/cache/apt/archives/*.deb /var/cache/apt/archives/partial/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/groff/* /usr/share/lintian/* /tmp/*",
-        ],
+        &[&tmp_str, "/bin/bash", "-c", STAGE2_CLEANUP_SCRIPT],
         &[],
     ) {
         print_error(&e);
         guard.cleanup();
         return abort_exit_code(platform);
     }
-    print_ok("Temizlik tamamlandı.");
+    let post_cleanup_size = platform.dir_human_size(&guard.rootfs_tmp);
+    print_ok(&format!(
+        "Temizlik tamamlandı (sonrası: {post_cleanup_size})."
+    ));
 
     let policy_rc = guard.rootfs_tmp.join("usr/sbin/policy-rc.d");
     if let Err(e) = inspect_path_components_no_symlinks(&guard.rootfs_tmp.join("usr/sbin")) {
@@ -1980,6 +2016,11 @@ fn run_setup_with(cfg: SetupConfig, platform: &dyn SetupPlatform) -> i32 {
             guard.cleanup();
             return 1;
         }
+    }
+    if let Err(e) = ensure_etc_hosts_mountpoint(&guard.rootfs_tmp, platform) {
+        print_error(&format!("etc/hosts hazırlanamadı: {e}"));
+        guard.cleanup();
+        return 1;
     }
     if let Err(e) = guard.unmount_rootfs_tmp() {
         print_error(&e);
@@ -3272,7 +3313,20 @@ mod tests {
 
     #[test]
     fn rootfs_package_list_uses_minimal_cinnamon_and_preserves_apps_themes_l10n() {
+        let polkit_pos = ROOTFS_DESKTOP_PACKAGES
+            .iter()
+            .position(|&p| p == "policykit-1-gnome")
+            .expect("policykit-1-gnome must be explicitly listed");
+        let cinnamon_pos = ROOTFS_DESKTOP_PACKAGES
+            .iter()
+            .position(|&p| p == "cinnamon")
+            .expect("cinnamon must be listed");
+        assert!(
+            polkit_pos < cinnamon_pos,
+            "policykit-1-gnome must appear before cinnamon to prevent apt pulling gnome-shell"
+        );
         for required in [
+            "policykit-1-gnome",
             "cinnamon",
             "cinnamon-session",
             "cinnamon-control-center",
@@ -3294,6 +3348,7 @@ mod tests {
             "fonts-dejavu-core",
             "dbus-x11",
             "locales",
+            "language-pack-gnome-tr-base",
         ] {
             assert!(
                 ROOTFS_DESKTOP_PACKAGES.contains(&required),
@@ -3303,6 +3358,7 @@ mod tests {
 
         for excluded in [
             "cinnamon-core",
+            "gnome-shell",
             "lightdm",
             "gdm3",
             "xserver-xorg",
@@ -3334,6 +3390,25 @@ mod tests {
         let script = build_stage2_install_script();
         assert!(script.contains("--no-install-recommends"));
         assert!(script.contains("-o Acquire::Languages=none"));
+
+        assert!(DPKG_NODOC_CONFIG.contains("path-include=/usr/share/doc/*/copyright"));
+        assert!(!STAGE2_CLEANUP_SCRIPT.contains("rm -rf /usr/share/doc/*"));
+        assert!(STAGE2_CLEANUP_SCRIPT.contains("! -name copyright"));
+        for keep_locale in [
+            "! -name locale.alias",
+            "! -name C",
+            "! -name en",
+            "! -name 'en_*'",
+            "! -name tr",
+            "! -name 'tr_*'",
+        ] {
+            assert!(
+                STAGE2_CLEANUP_SCRIPT.contains(keep_locale),
+                "cleanup script missing locale preserve guard: {keep_locale}"
+            );
+        }
+        assert!(!STAGE2_CLEANUP_SCRIPT.contains("/usr/share/i18n"));
+        assert!(!STAGE2_CLEANUP_SCRIPT.contains("/usr/share/locale-langpack"));
     }
 
     #[test]
@@ -3400,5 +3475,45 @@ mod tests {
 
         assert!(update_pos < install_pos);
         assert!(install_pos < debootstrap_pos);
+    }
+
+    #[test]
+    fn ensure_etc_hosts_mountpoint_creates_missing_regular_file() {
+        let tmp = TestTempDir::new("hosts_create_missing");
+        let mock = MockPlatform::new(tmp.path().join("mountinfo"));
+        ensure_etc_hosts_mountpoint(tmp.path(), &mock).unwrap();
+        let hosts = tmp.path().join("etc/hosts");
+        let meta = fs::symlink_metadata(&hosts).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+        assert_eq!(
+            fs::read_to_string(&hosts).unwrap(),
+            "127.0.0.1 localhost\n::1 localhost\n"
+        );
+    }
+
+    #[test]
+    fn ensure_etc_hosts_mountpoint_preserves_existing_file() {
+        let tmp = TestTempDir::new("hosts_preserve_existing");
+        let mock = MockPlatform::new(tmp.path().join("mountinfo"));
+        fs::create_dir_all(tmp.path().join("etc")).unwrap();
+        let hosts = tmp.path().join("etc/hosts");
+        fs::write(&hosts, "127.0.0.1 existing-host\n").unwrap();
+        ensure_etc_hosts_mountpoint(tmp.path(), &mock).unwrap();
+        assert_eq!(
+            fs::read_to_string(&hosts).unwrap(),
+            "127.0.0.1 existing-host\n"
+        );
+    }
+
+    #[test]
+    fn ensure_etc_hosts_mountpoint_rejects_symlink() {
+        let tmp = TestTempDir::new("hosts_reject_symlink");
+        let mock = MockPlatform::new(tmp.path().join("mountinfo"));
+        fs::create_dir_all(tmp.path().join("etc")).unwrap();
+        let target = tmp.path().join("outside");
+        fs::write(&target, "secret").unwrap();
+        std::os::unix::fs::symlink(&target, tmp.path().join("etc/hosts")).unwrap();
+        assert!(ensure_etc_hosts_mountpoint(tmp.path(), &mock).is_err());
     }
 }

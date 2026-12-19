@@ -315,6 +315,12 @@ pub(crate) fn build_bwrap_args(
         &paths.sys_mock_dir.join("devices/system/cpu/online"),
         "/sys/devices/system/cpu/online",
     );
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &paths.sys_mock_dir.join("devices/system/cpu/possible"),
+        "/sys/devices/system/cpu/possible",
+    );
 
     if cfg.mode == SandboxMode::Host {
         args.extend([
@@ -396,9 +402,26 @@ pub(crate) fn build_bwrap_args(
         "--setenv".into(),
         "SAFEBOX_DESKTOP".into(),
         cfg.desktop.as_str().into(),
+        "--setenv".into(),
+        "SAFEBOX_RESOLUTION".into(),
+        cfg.resolution.clone(),
         "--chdir".into(),
         "/home/safebox".into(),
     ]);
+
+    let forwarded_lang = resolve_guest_lang(
+        env::var("SAFEBOX_LANG").ok().as_deref(),
+        env::var("LANG").ok().as_deref(),
+    );
+    if let Some(lang) = forwarded_lang.as_deref() {
+        args.extend(["--setenv".into(), "SAFEBOX_LANG".into(), lang.into()]);
+    }
+    if let Some(layout) = resolve_guest_kb_layout(
+        env::var("SAFEBOX_KB_LAYOUT").ok().as_deref(),
+        forwarded_lang.as_deref(),
+    ) {
+        args.extend(["--setenv".into(), "SAFEBOX_KB_LAYOUT".into(), layout]);
+    }
 
     push_bind(
         &mut args,
@@ -514,6 +537,43 @@ pub(crate) fn build_bwrap_args(
     );
     args.push("/home/safebox/.local/bin/guest-init".into());
     Ok(args)
+}
+
+fn resolve_guest_lang(safebox_lang: Option<&str>, host_lang: Option<&str>) -> Option<String> {
+    let valid_locale = |raw: &str| {
+        let s = raw.trim();
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
+    if let Some(raw) = safebox_lang.filter(|s| valid_locale(s)) {
+        return Some(raw.trim().to_string());
+    }
+    if host_lang.is_some_and(|l| l.trim().starts_with("tr_")) {
+        return Some("tr_TR.UTF-8".to_string());
+    }
+    None
+}
+
+fn resolve_guest_kb_layout(
+    safebox_layout: Option<&str>,
+    forwarded_lang: Option<&str>,
+) -> Option<String> {
+    let valid_layout = |raw: &str| {
+        let s = raw.trim();
+        !s.is_empty()
+            && s.len() <= 16
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    };
+    if let Some(raw) = safebox_layout.filter(|s| valid_layout(s)) {
+        return Some(raw.trim().to_string());
+    }
+    if forwarded_lang.is_some_and(|l| l.starts_with("tr_")) {
+        return Some("tr".to_string());
+    }
+    None
 }
 
 fn parse_cpu_list(spec: &str) -> Result<Vec<usize>, String> {
@@ -657,6 +717,25 @@ mod tests {
         assert!(args.contains(&"--unshare-net".to_string()));
         assert!(args.windows(2).any(|w| w == ["--seccomp", "7"]));
         assert!(args.windows(2).any(|w| w == ["--info-fd", "8"]));
+        assert!(args
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[2] == "/sys/devices/system/cpu/possible"));
+        assert!(args
+            .windows(3)
+            .any(|w| w == ["--setenv", "SAFEBOX_RESOLUTION", "1280x720"]));
+        assert_eq!(
+            resolve_guest_lang(None, Some("tr_TR.UTF-8")),
+            Some("tr_TR.UTF-8".into())
+        );
+        assert_eq!(
+            resolve_guest_kb_layout(None, Some("tr_TR.UTF-8")),
+            Some("tr".into())
+        );
+        assert_eq!(resolve_guest_lang(None, Some("en_US.UTF-8")), None);
+        assert_eq!(
+            resolve_guest_lang(Some("bad;rm"), Some("en_US.UTF-8")),
+            None
+        );
         assert!(args
             .iter()
             .any(|a| a == "/home/safebox/.local/bin/guest-init"));

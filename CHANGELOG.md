@@ -1,4 +1,26 @@
-## Unreleased (`perf/rootfs-runtime-optimization`)
+## Unreleased (`quality/runtime-verification-and-hardening`)
+
+### Türkçe
+
+- **Canlı Ubuntu 24.04 & 22.04 Doğrulama ve Düzeltmeleri (AŞAMA 1–3):**
+  - `safebox-core`: `mock.rs` + `mounts.rs` içine `/sys/devices/system/cpu/possible` (`0600`, salt-okunur bağlama) eklendi (`gnome-system-monitor` `lscpu` uyarısı giderildi); `SAFEBOX_RESOLUTION`, `SAFEBOX_LANG` ve `SAFEBOX_KB_LAYOUT` geçişi eklendi; `lifecycle.rs` içine Ubuntu 24.04+ AppArmor `bwrap` userns ret teşhisi ve `systemd-run` `dbus-daemon`/`Gjs-Message`/`DPMS`/GLib uyarı sınıflandırması eklendi.
+  - `safebox-setup`: `language-pack-gnome-tr-base` eklendi; `STAGE2_CLEANUP_SCRIPT` ile `/usr/share/doc/*/copyright` dosyaları (`noble`: `706`, `jammy`: `682`) ve `tr*`/`en*`/`C*` yerelleştirmeleri korunarak gereksiz Stage-1 dilleri temizlendi; `du -x -sh` kullanıldı; **Ubuntu 22.04 (`jammy`)** `minbase` içinde eksik olan `/etc/hosts` dosyası için fail-closed `ensure_etc_hosts_mountpoint` eklendi (3 birim testi).
+  - `guest-init`: İç içe `bwrap`/WebKitGTK 6.0 çökmesini önlemek için `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1` ve `WEBKIT_DISABLE_DMABUF_RENDERER=1` aktarıldı; `Yaru-dark`/`Yaru` otomatik tema seçimi (yoksa `Adwaita`) GTK3/GTK4 ve Cinnamon `dconf` ayarlarına uygulandı.
+- **Benchmark Altyapısı ve Otomatik Eski/Yeni Karşılaştırma (AŞAMA 4–5):** `bench_common.py`, `bench_session.py` (izole `HOME`/`XDG_*` ve dinamik `Xvfb` altında 8 senaryolu canlı runner, `safebox-app.scope` cgroup yerleşimi, `/proc/<pid>/comm` takibi, 2s motor heartbeat ve 10s/2s adaptif polling kontrolü), `compare_versions.py` (maskelenmiş `comparison.json` + `comparison.md`), `bench_disk.sh` (`--simulate-jammy`, `--simulate-distro`, `signed-by` keyring düzeltmesi, `libgtk-3-0t64` gösterimi) ve `tests/test_benchmark_suite.py` (6 birim testi) eklendi.
+  - *Gerçek Ubuntu 24.04.5 LTS VM karşılaştırması (`d01983e` vs güncel çalışma ağacı, `1280x800`, `6s`, `net=0`):* RootFS `1262.37 -> 1249.29 MiB` (`-13.08 MiB`, `678 -> 715` paket — gerçek kurulumda `network-manager-gnome` OR bağımlılığı nedeniyle `gnome-shell` çekildiği için tam disk kazancı sınırlandı); GUI boşta `141.07 -> 141.58 MiB` (`0.333% -> 0.000%` CPU); Cinnamon boşta `cg 317.05 -> 331.41 MiB` (`PSS 443.68 -> 457.34 MiB`, `0.81% -> 0.86%` CPU); sağlıklı oturum açılışı `165.2 -> 112.0 ms`.
+- **Paketleme ve 13 Maddelik Güvenlik Doğrulaması (AŞAMA 6–7):** `debian/control` içinde `dbus-daemon` → `dbus-daemon | dbus` (Ubuntu 22.04 uyumu), `packaging/arch/PKGBUILD` içinde `'debootstrap'` → `optdepends` (Host modu `debootstrap` gerektirmez). İzole VM'de `safebox_2.1.1-1_amd64.deb` (`404 KB`) derlendi, kuruldu (`APT_CHECK_OK`) ve temiz kaldırıldı (`DEB_REMOVE_CLEAN_OK`). 13/13 güvenlik maddesi (Host RO, `/home`, X11, GPU, 6 namespace, `Seccomp: 2`, Cgroup v2 limitleri, watchdog, Acil Durdurma, symlink/TOCTOU, `--import-file`, atomik RootFS, `/etc/xdg/autostart` maskeleme) **PASS**.
+
+### English
+
+- **Live Ubuntu 24.04 & 22.04 Verification & Fixes (Stages 1–3):**
+  - `safebox-core`: Added `/sys/devices/system/cpu/possible` (`0600`, read-only bind) in `mock.rs` + `mounts.rs`, forwarded validated `SAFEBOX_RESOLUTION`, `SAFEBOX_LANG`, and `SAFEBOX_KB_LAYOUT`, and added Ubuntu 24.04+ AppArmor `bwrap` userns denial diagnostics plus refined `systemd-run` log classification in `lifecycle.rs`.
+  - `safebox-setup`: Added `language-pack-gnome-tr-base`, preserved `/usr/share/doc/*/copyright` (`706` on `noble`, `682` on `jammy`) and `tr*`/`en*`/`C*` locales in `STAGE2_CLEANUP_SCRIPT`, switched `dir_human_size()` to `du -x -sh`, and added fail-closed `ensure_etc_hosts_mountpoint` (fixing missing `/etc/hosts` in Ubuntu 22.04 `jammy` `minbase` that blocked `bwrap` launch).
+  - `guest-init`: Exported `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1` and `WEBKIT_DISABLE_DMABUF_RENDERER=1` (fixing Epiphany/WebKitGTK nested `bwrap` crashes) and configured `Yaru-dark`/`Yaru` (fallback `Adwaita`) across GTK3, GTK4, and Cinnamon `dconf`.
+- **Benchmark Suite & Automated Version Comparison (Stages 4–5):** Added `bench_common.py`, `bench_session.py` (isolated 8-scenario live runner placing guest apps inside `safebox-app.scope`, exact `/proc/<pid>/comm` tracking, 2s heartbeat & 10s/2s adaptive polling verification), `compare_versions.py` (sanitized JSON + Markdown reports with zero `/home/<user>` leaks), `bench_disk.sh` (`--simulate-jammy`, `--simulate-distro`, `signed-by` keyring fix, `libgtk-3-0t64` display), and `tests/test_benchmark_suite.py`.
+  - *Real Ubuntu 24.04.5 LTS VM comparison (`d01983e` vs working tree, `1280x800`, `6s`, `net=0`):* RootFS `1262.37 -> 1249.29 MiB` (`-13.08 MiB`, `678 -> 715` pkgs — real builds pulled `gnome-shell` via `network-manager-gnome`'s OR dependency, offsetting package-list savings); GUI idle `141.07 -> 141.58 MiB` (`0.333% -> 0.000%` CPU); Cinnamon idle `cg 317.05 -> 331.41 MiB` (`PSS 443.68 -> 457.34 MiB`, `0.81% -> 0.86%` CPU); healthy session startup `165.2 -> 112.0 ms`.
+- **Packaging & 13-Point Security Regression (Stages 6–7):** Changed `dbus-daemon` to `dbus-daemon | dbus` in `debian/control` and moved `'debootstrap'` to `optdepends` in `packaging/arch/PKGBUILD`. Built, installed, and cleanly removed `safebox_2.1.1-1_amd64.deb` (`404 KB`) in an isolated Ubuntu 24.04 VM. All 13/13 security checks passed.
+
+## Previous Unreleased (`perf/rootfs-runtime-optimization`)
 
 ### Türkçe
 

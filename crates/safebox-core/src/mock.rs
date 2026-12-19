@@ -66,9 +66,11 @@ pub fn write_mock_environment(
         .map_err(io::Error::other)?;
 
     let max_core = effective_cores.saturating_sub(1);
+    let cpu_range = format!("0-{max_core}\n");
     let online_path = paths.sys_mock_dir.join("devices/system/cpu/online");
-    sys::write_secure_file(&online_path, format!("0-{max_core}\n").as_bytes())
-        .map_err(io::Error::other)?;
+    sys::write_secure_file(&online_path, cpu_range.as_bytes()).map_err(io::Error::other)?;
+    let possible_path = paths.sys_mock_dir.join("devices/system/cpu/possible");
+    sys::write_secure_file(&possible_path, cpu_range.as_bytes()).map_err(io::Error::other)?;
     Ok(())
 }
 
@@ -286,6 +288,7 @@ mod tests {
             paths.proc_mock_dir.join("cpuinfo"),
             paths.proc_mock_dir.join("stat"),
             paths.sys_mock_dir.join("devices/system/cpu/online"),
+            paths.sys_mock_dir.join("devices/system/cpu/possible"),
         ] {
             assert_eq!(
                 fs::symlink_metadata(&file).unwrap().permissions().mode() & 0o7777,
