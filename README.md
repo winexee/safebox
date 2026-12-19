@@ -60,6 +60,20 @@ SafeBox, Linux üzerinde şüpheli dosyaları incelemek, güvenli ortamda gezinm
 
 ## 🚀 Derleme ve Kurulum
 
+### Hazır `.deb` Paketi ile Kurulum (Önerilen)
+
+Ubuntu 24.04+ / Debian 13 (Trixie)+ (`amd64`) için hazır `.deb` paketini doğrudan indirebilirsiniz:
+
+- **İndir:** [`safebox_2.1.1-1_amd64.deb`](https://github.com/winexee/safebox/releases/download/v2.1.1/safebox_2.1.1-1_amd64.deb) · [`SHA256SUMS`](https://github.com/winexee/safebox/releases/download/v2.1.1/SHA256SUMS) · [Tüm sürümler (`v2.1.1`)](https://github.com/winexee/safebox/releases/tag/v2.1.1)
+
+```bash
+# (İsteğe bağlı) İndirilen paketin SHA-256 bütünlük doğrulaması:
+sha256sum -c SHA256SUMS
+
+# Kurulum (gerekli sistem bağımlılıklarını otomatik kurar):
+sudo apt install ./safebox_2.1.1-1_amd64.deb
+```
+
 ### 1. Sistem Bağımlılıkları ve Rust Araç Zinciri (MSRV: Rust 1.82+)
 
 Ubuntu 24.04+ / Debian 13 (Trixie)+ üzerinde:
