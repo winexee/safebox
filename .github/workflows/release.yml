@@ -51,7 +51,13 @@ jobs:
           dpkg-buildpackage -us -uc -b
           deb_file="$(ls -1 ../safebox_*.deb | head -n 1)"
           dpkg-deb -c "$deb_file" > /tmp/safebox_release_contents.txt
-          for req in ./usr/bin/safebox ./usr/bin/safebox-core ./usr/bin/safebox-setup ./usr/share/safebox/guest-init; do
+          for req in \
+            ./usr/bin/safebox \
+            ./usr/bin/safebox-core \
+            ./usr/bin/safebox-setup \
+            ./usr/share/safebox/guest-init \
+            ./usr/share/applications/safebox.desktop \
+            ./usr/share/icons/hicolor/scalable/apps/safebox.svg; do
             grep -qF "$req" /tmp/safebox_release_contents.txt
           done
 
@@ -76,4 +82,8 @@ jobs:
           notes = m.group(0).strip() if m else text.strip()
           print(notes)
           PY
-          gh release create "$GITHUB_REF_NAME" dist/*.deb dist/SHA256SUMS --notes-file dist/RELEASE_NOTES.md
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/*.deb dist/SHA256SUMS --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/*.deb dist/SHA256SUMS --notes-file dist/RELEASE_NOTES.md
+          fi
