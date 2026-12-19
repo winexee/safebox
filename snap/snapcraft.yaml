@@ -34,6 +34,7 @@ parts:
   safebox-core-rust:
     plugin: rust
     source: .
+    rust-channel: stable
     rust-path:
       - crates/safebox-core
     build-packages:
@@ -44,6 +45,7 @@ parts:
   safebox-setup-rust:
     plugin: rust
     source: .
+    rust-channel: stable
     rust-path:
       - crates/safebox-setup
     build-packages:
@@ -74,6 +76,7 @@ parts:
       - debootstrap
       - pulseaudio-utils
     prime:
+      - -.git
       - -crates
       - -Cargo.toml
       - -Cargo.lock

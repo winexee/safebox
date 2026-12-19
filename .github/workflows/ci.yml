@@ -500,3 +500,50 @@ jobs:
             echo "### ARM64 / AArch64 — Status: \`${JOB_STATUS}\` (STATIC CROSS-COMPILE ONLY)"
             echo "- Live ARM64 runtime, Bubblewrap, Seccomp execution, Xephyr, and GUI tests: **NOT RUN** (x86_64 host)."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  snap-validate:
+    name: Snap Manifest Static Validation
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Validate snap/snapcraft.yaml structure and paths
+        run: |
+          python3 - <<'PY'
+          import os, yaml
+          with open("snap/snapcraft.yaml", encoding="utf-8") as fh:
+              data = yaml.safe_load(fh)
+          assert data.get("base") == "core24", f"Unexpected base: {data.get('base')}"
+          assert data.get("confinement") == "classic", f"Unexpected confinement: {data.get('confinement')}"
+          icon = data.get("icon")
+          assert icon and os.path.isfile(icon), f"Missing icon: {icon}"
+          app = data["apps"]["safebox"]
+          for key in ("command", "desktop"):
+              p = app.get(key)
+              assert p and os.path.isfile(p), f"Missing apps.safebox.{key}: {p}"
+          parts = data["parts"]
+          for rust_part in ("safebox-core-rust", "safebox-setup-rust"):
+              part = parts[rust_part]
+              assert part.get("rust-channel"), f"Missing rust-channel in {rust_part}"
+              for rp in part.get("rust-path", []):
+                  assert os.path.isdir(rp), f"Missing rust-path in {rust_part}: {rp}"
+          prime = parts["safebox-app"].get("prime", [])
+          assert "-.git" in prime, "safebox-app prime list must exclude -.git"
+          for entry in prime:
+              if isinstance(entry, str) and entry.startswith("-"):
+                  rel = entry[1:]
+                  if rel not in ("target", "usr/share/safebox/__pycache__"):
+                      assert os.path.exists(rel), f"prime exclude path missing: {rel}"
+          print("snap/snapcraft.yaml static validation OK")
+          PY
+
+      - name: Write honest Snap validation summary
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "### Snap Manifest Validation — Status: \`${JOB_STATUS}\` (STATIC ONLY)"
+            echo "- Full \`snapcraft pack\` and Snap Store \`classic\` runtime verification: **NOT RUN** (requires Snapcraft/LXD and Store \`classic\` approval)."
+          } >> "$GITHUB_STEP_SUMMARY"
