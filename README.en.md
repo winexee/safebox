@@ -87,7 +87,7 @@ sudo safebox-setup
 
 *(For non-interactive setup, run `sudo safebox-setup --yes`. `--distro` accepts only `noble` and `jammy`.)*
 
-### RootFS Optimization & Benchmark Suite (`perf/rootfs-runtime-optimization`)
+### RootFS Optimization & Benchmark Suite
 
 - **Minimal direct Cinnamon 2D package set:** Replaces the `cinnamon-core` metapackage with explicit Cinnamon components (`cinnamon`, `cinnamon-session`, `cinnamon-control-center`, `cinnamon-settings-daemon`, `cinnamon-screensaver`, `muffin`, `cinnamon-l10n`, `dconf-gsettings-backend`, `librsvg2-common`). Preserves Nemo, GNOME Terminal, GNOME System Monitor, Gedit, Epiphany, `Yaru`/`Adwaita`/`DMZ-White` themes, and Turkish (`tr_TR.UTF-8`, `C.UTF-8`) localization while excluding Xephyr-unused `lightdm`, `xserver-xorg*`, `desktop-base`, and `plymouth`.
 - **Font and thumbnailer cleanup:** Replaces `fonts-noto` with `fonts-dejavu-core` alongside `fonts-liberation`, and removes XFCE's `tumbler` (Nemo uses its own thumbnailer).

@@ -9,7 +9,8 @@ ROOTFS_PATH="/var/lib/safebox/rootfs"
 SESSION_MODE="rootfs"
 DESKTOP="cinnamon"
 RESOLUTION="1280x800"
-CPU_DURATION=6
+CPU_DURATION=30
+REPEATS=5
 SETTLE_SECS=5
 NET_MODE=0
 SIMULATE_NOBLE=0
@@ -31,7 +32,8 @@ Usage: run_all.sh [OPTIONS]
   --mode <rootfs|host>        Sandbox session mode (default: rootfs)
   --desktop <cinnamon|auto|openbox>  Desktop environment (default: cinnamon)
   --resolution <WxH>          Virtual display resolution (default: 1280x800)
-  --duration <SECS>           Sampling duration per scenario in seconds (default: 6)
+  --duration <SECS>           Sampling duration per scenario in seconds (default: 30)
+  --repeats <N>               Number of repeated runs per scenario (default: 5)
   --settle <SECS>             Settle time after Cinnamon boot before idle sampling (default: 5)
   --net <0|1>                 Guest network mode for benchmark (default: 0)
   --simulate-noble            Include Ubuntu 24.04 (noble) apt metadata simulation
@@ -56,6 +58,7 @@ while [ "$#" -gt 0 ]; do
         --desktop) DESKTOP="${2:?--desktop requires a desktop}"; shift 2 ;;
         --resolution) RESOLUTION="${2:?--resolution requires WxH}"; shift 2 ;;
         --duration) CPU_DURATION="${2:?--duration requires seconds}"; shift 2 ;;
+        --repeats) REPEATS="${2:?--repeats requires a count}"; shift 2 ;;
         --settle) SETTLE_SECS="${2:?--settle requires seconds}"; shift 2 ;;
         --net) NET_MODE="${2:?--net requires 0 or 1}"; shift 2 ;;
         --simulate-noble) SIMULATE_NOBLE=1; shift ;;
@@ -118,6 +121,7 @@ session_args=(
     --desktop "$DESKTOP"
     --resolution "$RESOLUTION"
     --duration "$CPU_DURATION"
+    --repeats "$REPEATS"
     --settle "$SETTLE_SECS"
     --net "$NET_MODE"
     --json-out "${OUT_DIR}/sessions.json"

@@ -44,8 +44,23 @@ def main():
     with tempfile.TemporaryDirectory() as isolated_home:
         config_home = os.path.join(isolated_home, "config")
         runtime_home = os.path.join(isolated_home, "run")
-        os.makedirs(config_home, exist_ok=True)
+        os.makedirs(os.path.join(config_home, "safebox"), exist_ok=True)
         os.makedirs(runtime_home, mode=0o700, exist_ok=True)
+        # Pre-seed settings with injected security-expanding flags to verify session-only loading.
+        import json
+
+        with open(os.path.join(config_home, "safebox", "settings.json"), "w", encoding="utf-8") as sf:
+            json.dump(
+                {
+                    "language": "tr",
+                    "appearance": "system",
+                    "network": True,
+                    "audio": True,
+                    "shared_folder": True,
+                    "seccomp": False,
+                },
+                sf,
+            )
 
         previous_env = {
             key: os.environ.get(key)
@@ -141,13 +156,72 @@ def main():
                 assert gui.btn_start.get_label() == safebox_gui_state.translate("tr", "start")
                 assert gui.active_profile_name == "balanced"
                 assert safebox_gui_state.translate("tr", "active_profile_balanced") in gui.profile_badge.get_text()
+                # Verify injected persisted permissions were discarded (session-only defaults).
+                assert not gui.chk_net.get_active()
+                assert not gui.chk_audio.get_active()
+                assert not gui.chk_share.get_active()
+                assert gui.chk_seccomp.get_active()
 
+                # Verify profile switching via profile_combo and custom seccomp warning badge.
+                gui.profile_combo.set_selected(1)
+                assert gui.active_profile_name == "strict", gui.active_profile_name
+                gui.profile_combo.set_selected(3)
+                assert gui.active_profile_name == "dev", gui.active_profile_name
+                gui.profile_combo.set_selected(2)
+                assert gui.active_profile_name == "balanced", gui.active_profile_name
                 gui.chk_seccomp.set_active(False)
                 assert gui.active_profile_name == "custom"
                 assert gui.seccomp_warning_badge.get_visible()
                 gui.chk_seccomp.set_active(True)
                 assert not gui.seccomp_warning_badge.get_visible()
                 assert gui.active_profile_name == "balanced"
+
+                # Verify RAM/CPU resource monitor updates (live values and fail-closed cgroup_error).
+                gui._update_resource_monitor(
+                    {
+                        "running": True,
+                        "cgroup_ok": True,
+                        "memory_usage_bytes": 256 * 1024 * 1024,
+                        "cpu_usage_usec": 1_000_000,
+                    },
+                    resample_cpu=True,
+                )
+                assert "256" in gui.memory_usage_value.get_text(), gui.memory_usage_value.get_text()
+                gui._update_resource_monitor(
+                    {
+                        "running": True,
+                        "cgroup_ok": False,
+                        "cgroup_error": "missing memory.current",
+                        "memory_usage_bytes": None,
+                        "cpu_usage_usec": None,
+                    },
+                    resample_cpu=True,
+                )
+                cgroup_unavail = safebox_gui_state.translate("tr", "resource_cgroup_unavailable")
+                assert gui.memory_usage_value.get_text() == cgroup_unavail
+                assert gui.cpu_usage_value.get_text() == cgroup_unavail
+                gui._update_resource_monitor({"running": False})
+
+                # Verify start/stop button states across idle, busy, and running.
+                gui._status_data = {"running": True, "host_mode_ok": True, "rootfs_ok": True}
+                gui._update_status_labels()
+                assert gui.btn_stop.get_visible()
+                assert gui.btn_stop.get_sensitive()
+                gui._status_data = {"running": False, "host_mode_ok": True, "rootfs_ok": True}
+                gui._busy_starting = True
+                gui._update_status_labels()
+                assert not gui.btn_start.get_sensitive()
+                assert not gui.btn_stop.get_visible()
+                gui._busy_starting = False
+                gui._update_status_labels()
+                assert gui.btn_start.get_sensitive()
+
+                # Verify exit 107 error visibility in console buffer.
+                gui.on_sandbox_finished(107)
+                buf = gui.console_view.get_buffer()
+                console_text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
+                assert "107" in console_text, f"Expected exit 107 message in console: {console_text!r}"
+                assert gui.btn_start.get_sensitive()
 
                 gui.appearance_combo.set_selected(1)
                 assert not gui.window.has_css_class("light")
@@ -163,9 +237,16 @@ def main():
                 errors.append(exc)
             finally:
                 def quit_cleanly():
-                    if gui is not None:
-                        gui.window.close()
-                    application.quit()
+                    try:
+                        if gui is not None:
+                            gui.window.close()
+                            assert gui._poll_source_id is None, (
+                                f"Polling timer leaked after close: {gui._poll_source_id}"
+                            )
+                    except BaseException as exc:  # pragma: no cover - surfaced below
+                        errors.append(exc)
+                    finally:
+                        application.quit()
                     return False
 
                 GLib.idle_add(quit_cleanly)

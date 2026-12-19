@@ -82,6 +82,7 @@ fn build_stage2_install_script() -> String {
     format!(
         "export DEBIAN_FRONTEND=noninteractive\n\
          apt-get update -qq -o Acquire::Languages=none\n\
+         apt-get install -y --no-install-recommends policykit-1-gnome\n\
          apt-get install -y --no-install-recommends {packages}\n"
     )
 }
@@ -1658,7 +1659,17 @@ fn run_setup_with(cfg: SetupConfig, platform: &dyn SetupPlatform) -> i32 {
             }
             let has_complete =
                 has_owned_regular_marker_with(&rootfs_dir, COMPLETE_MARKER, platform);
-            let has_in_progress = fs::symlink_metadata(rootfs_dir.join(IN_PROGRESS_MARKER)).is_ok();
+            let has_in_progress = match fs::symlink_metadata(rootfs_dir.join(IN_PROGRESS_MARKER)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Ok(_) => true,
+                Err(e) => {
+                    print_error(&format!(
+                        "Hedef RootFS işaret dosyası denetlenemedi ({}): {e}",
+                        rootfs_dir.display()
+                    ));
+                    return 1;
+                }
+            };
             let complete = has_complete && !has_in_progress;
             if !complete {
                 if let Err(e) = ensure_no_mountpoints_under(&rootfs_dir, &platform.mountinfo_path())
@@ -1693,9 +1704,19 @@ fn run_setup_with(cfg: SetupConfig, platform: &dyn SetupPlatform) -> i32 {
         }
     };
 
-    if fs::symlink_metadata(&guard.rootfs_old).is_ok() {
-        if let Err(e) = validate_old_rootfs_backup(&guard.rootfs_old, platform) {
-            print_error(&e);
+    match fs::symlink_metadata(&guard.rootfs_old) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            if let Err(e) = validate_old_rootfs_backup(&guard.rootfs_old, platform) {
+                print_error(&e);
+                return 1;
+            }
+        }
+        Err(e) => {
+            print_error(&format!(
+                "Eski RootFS yedeği denetlenemedi ({}): {e}",
+                guard.rootfs_old.display()
+            ));
             return 1;
         }
     }
@@ -1738,12 +1759,25 @@ fn run_setup_with(cfg: SetupConfig, platform: &dyn SetupPlatform) -> i32 {
         return abort_exit_code(platform);
     }
 
-    if !rootfs_complete && fs::symlink_metadata(&rootfs_dir).is_ok() {
-        print_info("Mevcut eksik hedef dizin temizleniyor...");
-        if let Err(e) = remove_incomplete_target_dir_with(&rootfs_dir, platform) {
-            print_error(&e);
-            guard.cleanup();
-            return abort_exit_code(platform);
+    if !rootfs_complete {
+        match fs::symlink_metadata(&rootfs_dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                print_info("Mevcut eksik hedef dizin temizleniyor...");
+                if let Err(e) = remove_incomplete_target_dir_with(&rootfs_dir, platform) {
+                    print_error(&e);
+                    guard.cleanup();
+                    return abort_exit_code(platform);
+                }
+            }
+            Err(e) => {
+                print_error(&format!(
+                    "Hedef dizin denetlenemedi ({}): {e}",
+                    rootfs_dir.display()
+                ));
+                guard.cleanup();
+                return 1;
+            }
         }
     }
 
@@ -2034,6 +2068,11 @@ fn run_setup_with(cfg: SetupConfig, platform: &dyn SetupPlatform) -> i32 {
         guard.cleanup();
         return 1;
     }
+    if let Err(e) = write_owned_marker_with(&guard.rootfs_tmp, COMPLETE_MARKER, 0o644, platform) {
+        print_error(&format!("Tamamlama bayrağı yazılamadı: {e}"));
+        guard.cleanup();
+        return 1;
+    }
     let in_progress_path = guard.rootfs_tmp.join(IN_PROGRESS_MARKER);
     if let Err(e) = fs::remove_file(&in_progress_path) {
         if e.kind() != io::ErrorKind::NotFound {
@@ -2041,11 +2080,6 @@ fn run_setup_with(cfg: SetupConfig, platform: &dyn SetupPlatform) -> i32 {
             guard.cleanup();
             return 1;
         }
-    }
-    if let Err(e) = write_owned_marker_with(&guard.rootfs_tmp, COMPLETE_MARKER, 0o644, platform) {
-        print_error(&format!("Tamamlama bayrağı yazılamadı: {e}"));
-        guard.cleanup();
-        return 1;
     }
 
     // Re-check signals & security invariants before performing the atomic swap over target.
@@ -2071,13 +2105,42 @@ fn run_setup_with(cfg: SetupConfig, platform: &dyn SetupPlatform) -> i32 {
                 guard.cleanup();
                 return 1;
             }
-            if has_owned_regular_marker_with(&rootfs_dir, COMPLETE_MARKER, platform)
-                && fs::symlink_metadata(rootfs_dir.join(IN_PROGRESS_MARKER)).is_err()
+            let in_progress_check = match fs::symlink_metadata(rootfs_dir.join(IN_PROGRESS_MARKER))
+            {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                Ok(_) => Ok(true),
+                Err(e) => Err(format!(
+                    "Hedef RootFS işaret dosyası denetlenemedi ({}): {e}",
+                    rootfs_dir.display()
+                )),
+            };
+            let has_in_progress = match in_progress_check {
+                Ok(v) => v,
+                Err(e) => {
+                    print_error(&e);
+                    guard.cleanup();
+                    return 1;
+                }
+            };
+            if !has_in_progress
+                && has_owned_regular_marker_with(&rootfs_dir, COMPLETE_MARKER, platform)
             {
                 print_info("Mevcut rootfs yedekleniyor (.old)...");
-                if fs::symlink_metadata(&guard.rootfs_old).is_ok() {
-                    if let Err(e) = safe_remove_verified_old_backup(&guard.rootfs_old, platform) {
-                        print_error(&e);
+                match fs::symlink_metadata(&guard.rootfs_old) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Ok(_) => {
+                        if let Err(e) = safe_remove_verified_old_backup(&guard.rootfs_old, platform)
+                        {
+                            print_error(&e);
+                            guard.cleanup();
+                            return 1;
+                        }
+                    }
+                    Err(e) => {
+                        print_error(&format!(
+                            "Eski RootFS yedeği denetlenemedi ({}): {e}",
+                            guard.rootfs_old.display()
+                        ));
                         guard.cleanup();
                         return 1;
                     }
@@ -2127,10 +2190,19 @@ fn run_setup_with(cfg: SetupConfig, platform: &dyn SetupPlatform) -> i32 {
     }
 
     guard.setup_complete = true;
-    if fs::symlink_metadata(&guard.rootfs_old).is_ok() {
-        if let Err(e) = safe_remove_verified_old_backup(&guard.rootfs_old, platform) {
+    match fs::symlink_metadata(&guard.rootfs_old) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            if let Err(e) = safe_remove_verified_old_backup(&guard.rootfs_old, platform) {
+                print_warn(&format!(
+                    "Yeni RootFS hazır, ancak eski yedek silinemedi ve korunuyor: {e}"
+                ));
+            }
+        }
+        Err(e) => {
             print_warn(&format!(
-                "Yeni RootFS hazır, ancak eski yedek silinemedi ve korunuyor: {e}"
+                "Yeni RootFS hazır, ancak eski yedek denetlenemedi ({}): {e}",
+                guard.rootfs_old.display()
             ));
         }
     }

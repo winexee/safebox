@@ -99,7 +99,7 @@ sudo safebox-setup
 *(Etkileşimsiz çalıştırma için `sudo safebox-setup --yes`. Bu işlem internet hızınıza bağlı olarak birkaç dakika sürebilir ve Cinnamon tabanlı minimal bir Ubuntu sistemini `/var/lib/safebox/rootfs` dizinine kurar.)*
 `--distro` yalnızca `noble` (Ubuntu 24.04) ve `jammy` (Ubuntu 22.04) değerlerini kabul eder; diğer kod adları ve kontrol karakterleri kurulmadan reddedilir.
 
-### RootFS Optimizasyonu ve Benchmark Altyapısı (`perf/rootfs-runtime-optimization`)
+### RootFS Optimizasyonu ve Benchmark Altyapısı
 
 - **Minimal doğrudan Cinnamon 2D paket listesi:** `cinnamon-core` yerine doğrudan Cinnamon bileşenleri (`cinnamon`, `cinnamon-session`, `cinnamon-control-center`, `cinnamon-settings-daemon`, `cinnamon-screensaver`, `muffin`, `cinnamon-l10n`, `dconf-gsettings-backend`, `librsvg2-common`) kurulur. Nemo, GNOME Terminal, GNOME System Monitor, Gedit, Epiphany, `Yaru`/`Adwaita`/`DMZ-White` temaları ve Türkçe (`tr_TR.UTF-8`, `C.UTF-8`) desteği eksiksiz korunurken Xephyr mimarisinde gerekmeyen `lightdm`, `xserver-xorg*`, `desktop-base` ve `plymouth` bağımlılıkları dışlanır.
 - **Font ve yardımcı araç sadeleştirmesi:** `fonts-noto` yerine `fonts-liberation` + `fonts-dejavu-core`, XFCE'ye özgü `tumbler` çıkarılarak (Nemo dahili thumbnailer kullanır) gereksiz boyut azaltıldı.

@@ -314,6 +314,33 @@ def _query_status(core_bin: str, iso_env: dict[str, str], rootfs_path: str) -> d
     return json.loads(res.stdout)
 
 
+def summarize_samples(values: list[float | int | None]) -> dict[str, float | int | None]:
+    """Compute mean, median, p95, min, max without ever fabricating 0 for missing data."""
+    clean = sorted(float(v) for v in values if v is not None)
+    n = len(clean)
+    if n == 0:
+        return {"count": 0, "mean": None, "median": None, "p95": None, "min": None, "max": None}
+    mean_v = sum(clean) / n
+    mid = n // 2
+    median_v = clean[mid] if (n % 2 == 1) else (clean[mid - 1] + clean[mid]) / 2.0
+    if n >= 2:
+        idx = 0.95 * (n - 1)
+        lo = int(idx)
+        hi = min(lo + 1, n - 1)
+        frac = idx - lo
+        p95_v: float | None = clean[lo] + frac * (clean[hi] - clean[lo])
+    else:
+        p95_v = None
+    return {
+        "count": n,
+        "mean": round(mean_v, 4),
+        "median": round(median_v, 4),
+        "p95": round(p95_v, 4) if p95_v is not None else None,
+        "min": round(clean[0], 4),
+        "max": round(clean[-1], 4),
+    }
+
+
 def sample_live_session(
     core_bin: str,
     iso_env: dict[str, str],

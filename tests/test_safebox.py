@@ -1145,6 +1145,92 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
         self.assertEqual(res.returncode, 1)
         self.assertIn("İç içe sandbox", res.stdout)
 
+    def test_webkit_flags_are_scoped_to_epiphany_only(self):
+        guest_init_path = os.path.join(REPO_ROOT, "usr", "share", "safebox", "guest-init")
+        with open(guest_init_path, encoding="utf-8") as fh:
+            guest_init_text = fh.read()
+        lines = guest_init_text.splitlines()
+
+        webkit_lines = [
+            (idx + 1, line)
+            for idx, line in enumerate(lines)
+            if "WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS" in line
+            or "WEBKIT_DISABLE_DMABUF_RENDERER" in line
+        ]
+        self.assertEqual(len(webkit_lines), 2, f"Expected epiphany exec + xdg-open unset lines, got: {webkit_lines}")
+        _, wrapper_line = webkit_lines[0]
+        _, xdg_unset_line = webkit_lines[1]
+        self.assertNotIn("export ", wrapper_line)
+        self.assertIn("exec env WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1", wrapper_line)
+        self.assertIn("WEBKIT_DISABLE_DMABUF_RENDERER=1", wrapper_line)
+        self.assertIn('/usr/bin/${_epi_bin}', wrapper_line)
+        self.assertEqual(
+            xdg_unset_line.strip(),
+            "unset WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS WEBKIT_DISABLE_DMABUF_RENDERER",
+        )
+        self.assertIn("org.gnome.Epiphany.service", guest_init_text)
+        self.assertIn("Exec=${_epi_dbus_bin} --gapplication-service", guest_init_text)
+        self.assertIn('exec /usr/bin/xdg-open "$@"', guest_init_text)
+
+        with tempfile.TemporaryDirectory() as td:
+            local_bin = os.path.join(td, "local_bin")
+            fake_usr_bin = os.path.join(td, "usr_bin")
+            os.makedirs(local_bin)
+            os.makedirs(fake_usr_bin)
+            probe_body = (
+                "#!/bin/sh\n"
+                "printf 'SANDBOX=%s|DMABUF=%s|ARGS=%s\\n' "
+                "\"${WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS:-unset}\" "
+                "\"${WEBKIT_DISABLE_DMABUF_RENDERER:-unset}\" "
+                "\"$*\"\n"
+            )
+            for bin_name in ("epiphany", "xdg-open", "other-app"):
+                p = os.path.join(fake_usr_bin, bin_name)
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(probe_body)
+                os.chmod(p, 0o755)
+
+            wrapper_src = os.path.join(local_bin, "epiphany")
+            with open(wrapper_src, "w", encoding="utf-8") as fh:
+                fh.write("#!/usr/bin/env sh\n")
+                fh.write(
+                    wrapper_line.replace("/usr/bin/${_epi_bin}", os.path.join(fake_usr_bin, "epiphany"))
+                    .replace(r'"\$@"', '"$@"')
+                    + "\n"
+                )
+            os.chmod(wrapper_src, 0o755)
+
+            xdg_wrapper_src = os.path.join(local_bin, "xdg-open")
+            with open(xdg_wrapper_src, "w", encoding="utf-8") as fh:
+                fh.write("#!/usr/bin/env sh\n")
+                fh.write(xdg_unset_line + "\n")
+                fh.write(f'exec {os.path.join(fake_usr_bin, "xdg-open")} "$@"\n')
+            os.chmod(xdg_wrapper_src, 0o755)
+
+            clean_env = {"PATH": f"{local_bin}:{fake_usr_bin}:/usr/bin:/bin"}
+            epi_res = subprocess.run(
+                ["epiphany", "--gapplication-service"],
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            other_res = subprocess.run(["other-app"], env=clean_env, capture_output=True, text=True, check=True)
+            child_env = clean_env | {
+                "WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS": "1",
+                "WEBKIT_DISABLE_DMABUF_RENDERER": "1",
+            }
+            xdg_res = subprocess.run(
+                ["xdg-open", "https://example.org"],
+                env=child_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(epi_res.stdout.strip(), "SANDBOX=1|DMABUF=1|ARGS=--gapplication-service")
+            self.assertEqual(other_res.stdout.strip(), "SANDBOX=unset|DMABUF=unset|ARGS=")
+            self.assertEqual(xdg_res.stdout.strip(), "SANDBOX=unset|DMABUF=unset|ARGS=https://example.org")
+
     def test_gui_module_helpers_are_headless(self):
         probe_py = (
             "import os, sys, json, tempfile\n"

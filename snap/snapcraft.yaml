@@ -16,6 +16,9 @@ issues: https://github.com/winexee/safebox/issues
 contact: https://github.com/winexee/safebox/issues
 icon: usr/share/icons/hicolor/scalable/apps/safebox.svg
 grade: stable
+# Classic confinement is required because nested Bubblewrap user namespaces,
+# systemd-run --user cgroup scopes, and pkexec safebox-setup cannot run cleanly
+# under strict Snap confinement (documented in SECURITY.md).
 confinement: classic
 base: core24
 

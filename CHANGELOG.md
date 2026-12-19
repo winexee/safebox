@@ -1,3 +1,24 @@
+## Unreleased (`main` hardening & audit)
+
+### Türkçe
+
+- **Güvenlik İstisnası ve Kapsam Doğrulaması:** `guest-init` içinde `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1` ve `WEBKIT_DISABLE_DMABUF_RENDERER=1` değişkenlerinin yalnızca `/home/safebox/.local/bin/{epiphany,epiphany-browser}` sarmalayıcılarına sınırlandırıldığı (`SECURITY.md` istisna maddesi olarak) belgelendi ve `test_webkit_flags_are_scoped_to_epiphany_only` ile doğrulandı.
+- **Fail-Closed RootFS ve Sinyal Kapatma:** `safebox-setup` atomik geçişinde `IN_PROGRESS_MARKER` ve `.old` yedek `symlink_metadata` kontrolleri `NotFound` / `Ok(_)` / `Err(e)` fail-closed eşleşmesine geçirildi. `safebox-core/src/lifecycle.rs` içinde sinyal kesintisinde `stop_sandbox_child` yeniden kullanılarak `SIGKILL` yükseltmesi sağlandı.
+- **GUI, Benchmark ve CI/Paketleme:** `safebox_gui.py` / `safebox_gui_state.py` içine `exit 107` (cgroup v2 / `systemd-run`) için açık TR/EN açıklama eklendi; `tests/gui_smoke.py` ayar yükleme, profil değişimi, RAM/CPU/cgroup hatası, buton durumları, `exit 107` görünürlüğü ve kapanış timer temizliğiyle genişletildi. `scripts/benchmark/` varsayılan `30s` × `5` tekrar, `mean`/`median`/`p95` (`summarize_samples`) ve soğuk/sıcak GUI başlangıç ayrımıyla güncellendi. `.github/workflows/ci.yml` içine dürüst `$GITHUB_STEP_SUMMARY` (`SKIPPED` vs `PASS` ayrımı) ve Debian `.deb` kur/kaldır adımı, `release.yml` içine `dpkg-deb -c` kontrolü ve `snap/snapcraft.yaml` içine `classic` confinement açıklaması eklendi.
+- **Ölçüm Ortamı ve Sonuç Özeti (Simülasyon vs Gerçek):**
+  - *APT metadata simülasyonu (canlı disk boyutu değildir; `policykit-1-gnome` paketi `cinnamon` öncesinde tutuluyor, `gnome-shell` çekilmiyor):* Ubuntu 24.04 (`noble`) `698 -> 662` pkg (`-36`), `1217.36 -> 1150.12 MiB` (`-67.24 MiB` Installed-Size, `-21.78 MiB` indirme); Ubuntu 22.04 (`jammy`) `681 -> 641` pkg (`-40`), `1290.28 -> 1254.32 MiB` (`-35.97 MiB` Installed-Size, `-11.81 MiB` indirme).
+  - *Canlı `gui_idle` ölçümü (`xvfb-run`, `1280x800`, 5×1s; canlı RootFS yok, diğer 7 senaryo `Ölçülmedi`):* soğuk `734.27 ms`, sıcak medyan `362.98 ms` (ort `365.52`, p95 `383.06`), RSS medyan `156328 KiB`, PSS medyan `106760 KiB`, CPU medyan `0.0%`.
+  - *(Not: Önceki `Ubuntu 24.04.5 LTS VM` `d01983e` vs çalışma ağacı karşılaştırması aşağıda tarihsel kayıt olarak korunmuştur.)*
+
+### English
+
+- **Scoped WebKitGTK Exception:** Documented the `epiphany` / `epiphany-browser`-only `WEBKIT_DISABLE_*` wrapper exception in `SECURITY.md` and `docs/ARCHITECTURE.md`, and added `test_webkit_flags_are_scoped_to_epiphany_only`.
+- **Fail-Closed RootFS & Signal Escalation:** Converted `IN_PROGRESS_MARKER` and `.old` `symlink_metadata` checks in `safebox-setup` atomic swap to explicit fail-closed `NotFound` / `Ok(_)` / `Err(e)` matching; reused `stop_sandbox_child` in `lifecycle.rs` signal exit for `SIGKILL` escalation.
+- **GUI, Benchmark & CI/Packaging:** Added bilingual `exit 107` guidance in `safebox_gui.py` / `safebox_gui_state.py`; expanded `tests/gui_smoke.py`; upgraded `scripts/benchmark/` to default `30s` × `5` repeats with `mean`/`median`/`p95` and cold/warm GUI launch separation; added honest `$GITHUB_STEP_SUMMARY` reporting and Debian `.deb` build/install/remove verification to `ci.yml`, `dpkg-deb -c` check to `release.yml`, and `classic` confinement rationale comment to `snap/snapcraft.yaml`.
+- **Measurements (Simulation vs Live):**
+  - *APT metadata simulation (NOT live disk):* Ubuntu 24.04 (`noble`) `698 -> 662` pkgs (`-36`), `1217.36 -> 1150.12 MiB` (`-67.24 MiB` Installed-Size, `-21.78 MiB` download); Ubuntu 22.04 (`jammy`) `681 -> 641` pkgs (`-40`), `1290.28 -> 1254.32 MiB` (`-35.97 MiB` Installed-Size, `-11.81 MiB` download).
+  - *Live `gui_idle` (`xvfb-run`, `1280x800`, 5×1s; no live RootFS, remaining 7 scenarios unmeasured):* cold `734.27 ms`, warm median `362.98 ms` (mean `365.52`, p95 `383.06`), RSS median `156328 KiB`, PSS median `106760 KiB`, CPU median `0.0%`.
+
 ## Unreleased (`quality/runtime-verification-and-hardening`)
 
 ### Türkçe
