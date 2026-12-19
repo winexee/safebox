@@ -8,7 +8,7 @@ export XDG_DATA_DIRS=/usr/local/share:/usr/share
 guest_lang="C.UTF-8"
 if [ -n "${SAFEBOX_LANG:-}" ] && command -v locale >/dev/null 2>&1; then
     req_norm="${SAFEBOX_LANG%.UTF-8}.utf8"
-    if locale -a 2>/dev/null | grep -Fqx "$SAFEBOX_LANG" || locale -a 2>/dev/null | grep -Fqx "$req_norm"; then
+    if locale -a 2>/dev/null | grep -Fx "$SAFEBOX_LANG" >/dev/null || locale -a 2>/dev/null | grep -Fx "$req_norm" >/dev/null; then
         guest_lang="$SAFEBOX_LANG"
     fi
 fi
