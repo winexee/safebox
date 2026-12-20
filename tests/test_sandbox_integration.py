@@ -470,6 +470,10 @@ class TestSafeBoxSandboxIntegration(unittest.TestCase):
                 "#!/bin/sh\nexit 0\n",
             )
             write_executable(
+                os.path.join(rootfs, "usr/bin/xsetroot"),
+                "#!/bin/sh\nexit 0\n",
+            )
+            write_executable(
                 os.path.join(rootfs, "usr/bin/cinnamon-session"),
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$HOME/.cinnamon-session-args\"\n",
             )
