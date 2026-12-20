@@ -149,20 +149,33 @@ def main():
                         f"Sandbox mode label {expected_text!r} truncated: alloc={alloc_w} < nat={nat_w}"
                     )
 
+                expected_mode = (
+                    "rootfs"
+                    if safebox_gui_state.has_bundled_rootfs_squashfs()
+                    else "host"
+                )
+                expected_profile = "strict" if expected_mode == "rootfs" else "balanced"
                 gui.nav_list.select_row(gui.nav_rows[4])
-                wait_layout_and_check(safebox_gui_state.translate("tr", "sandbox_mode_host"))
+                wait_layout_and_check(
+                    safebox_gui_state.translate("tr", f"sandbox_mode_{expected_mode}")
+                )
 
                 gui.language_combo.set_selected(1)
                 assert gui.language == "en"
                 assert gui.btn_start.get_label() == safebox_gui_state.translate("en", "start")
                 assert gui.window_title.get_subtitle() == safebox_gui_state.translate("en", "subtitle")
-                wait_layout_and_check(safebox_gui_state.translate("en", "sandbox_mode_host"))
+                wait_layout_and_check(
+                    safebox_gui_state.translate("en", f"sandbox_mode_{expected_mode}")
+                )
 
                 gui.language_combo.set_selected(0)
                 assert gui.language == "tr"
                 assert gui.btn_start.get_label() == safebox_gui_state.translate("tr", "start")
-                assert gui.active_profile_name == "balanced"
-                assert safebox_gui_state.translate("tr", "active_profile_balanced") in gui.profile_badge.get_text()
+                assert gui.active_profile_name == expected_profile
+                assert (
+                    safebox_gui_state.translate("tr", f"active_profile_{expected_profile}")
+                    in gui.profile_badge.get_text()
+                )
                 # Verify injected persisted permissions were discarded (session-only defaults).
                 assert not gui.chk_net.get_active()
                 assert not gui.chk_audio.get_active()

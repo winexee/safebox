@@ -23,7 +23,11 @@ RESOLUTIONS = (
     "1920x1080",
 )
 SANDBOX_MODES = ("host", "rootfs")
-DESKTOP_ENVIRONMENTS = ("auto", "openbox", "icewm", "xfce", "cinnamon")
+DESKTOP_ENVIRONMENTS = ("cinnamon", "xfce")
+HOST_DESKTOP_BINARIES = {
+    "cinnamon": ("cinnamon-session",),
+    "xfce": ("xfce4-session",),
+}
 SECURITY_PROFILES = ("strict", "balanced", "dev")
 WATCHDOG_STALE_SECONDS = 15
 WATCHDOG_DESKTOP_STALE_SECONDS = 20
@@ -114,6 +118,8 @@ TRANSLATIONS = {
         "desktop_icewm": "IceWM",
         "desktop_xfce": "XFCE",
         "desktop_cinnamon": "Cinnamon",
+        "desktop_host_missing_hint": "{desktop} is not installed on this host — SafeBox will open the themed Openbox fallback session (or use Isolated RootFS).",
+        "desktop_host_installed_hint": "{desktop} is installed on this host and ready for Instant Host mode.",
         "host_mode_ready": "Instant Host ready",
         "host_mode_unavailable": "Instant Host unavailable",
         "core_binary_missing": "safebox-core binary not found in PATH, the source build, or /usr/bin.",
@@ -314,6 +320,8 @@ TRANSLATIONS = {
         "desktop_icewm": "IceWM",
         "desktop_xfce": "XFCE",
         "desktop_cinnamon": "Cinnamon",
+        "desktop_host_missing_hint": "{desktop} bu bilgisayarda kurulu değil — temalı Openbox yedek oturumu açılır (veya Tam İzole RootFS kullanabilirsiniz).",
+        "desktop_host_installed_hint": "{desktop} bu bilgisayarda kurulu ve Anında Başlat modu için hazır.",
         "host_mode_ready": "Anında Ana Sistem hazır",
         "host_mode_unavailable": "Anında Ana Sistem kullanılamıyor",
         "core_binary_missing": "safebox-core ikilisi PATH, kaynak derlemesi veya /usr/bin içinde bulunamadı.",
@@ -450,7 +458,36 @@ TRANSLATIONS = {
 }
 
 
-def default_user_settings():
+def bundled_rootfs_squashfs_path(share_dir=None):
+    """Return the path to a valid bundled rootfs.squashfs image if present."""
+    if share_dir is not None:
+        candidates = [os.path.join(share_dir, "rootfs.squashfs")]
+    else:
+        candidates = []
+        env_share = os.environ.get("SAFEBOX_SHARE_DIR")
+        if env_share:
+            candidates.append(os.path.join(env_share, "rootfs.squashfs"))
+        candidates.append(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "rootfs.squashfs")
+        )
+        candidates.append("/usr/share/safebox/rootfs.squashfs")
+    for path in candidates:
+        try:
+            if os.path.isfile(path) and os.path.getsize(path) >= 96:
+                with open(path, "rb") as fh:
+                    if fh.read(4) == b"hsqs":
+                        return path
+        except OSError:
+            continue
+    return None
+
+
+def has_bundled_rootfs_squashfs(share_dir=None):
+    """Return True when a pre-baked SquashFS RootFS image is available."""
+    return bundled_rootfs_squashfs_path(share_dir) is not None
+
+
+def default_user_settings(share_dir=None):
     """Return safe launcher preferences without any sandbox permission state."""
     return {
         "language": "tr",
@@ -458,10 +495,16 @@ def default_user_settings():
         "cpu_limit": max(1, allowed_cpu_count() // 2),
         "ram_limit": min(4, max(available_ram_limits())),
         "resolution": "1280x600",
-        "sandbox_mode": "host",
-        "desktop_environment": "auto",
+        "sandbox_mode": "rootfs" if has_bundled_rootfs_squashfs(share_dir) else "host",
+        "desktop_environment": "cinnamon",
         "watchdog_enabled": True,
     }
+
+
+def is_host_desktop_installed(desktop, which=shutil.which):
+    """Return True if the selected desktop session binary is installed on the host."""
+    binaries = HOST_DESKTOP_BINARIES.get(desktop, ())
+    return any(bool(which(binary)) for binary in binaries)
 
 
 def available_resolutions(workarea_width, workarea_height):
@@ -969,11 +1012,16 @@ def _stat_signature(path):
 
 def idle_runtime_fingerprint(rt_dir, rootfs_path="/var/lib/safebox/rootfs"):
     """Lightweight stat fingerprint for detecting external runtime/RootFS changes while idle."""
+    rootfs_marker = (
+        rootfs_path
+        if isinstance(rootfs_path, str) and rootfs_path.endswith(".squashfs")
+        else os.path.join(rootfs_path, ".safebox-rootfs-complete")
+    )
     return (
         _stat_signature(os.path.join(rt_dir, "safebox-state.json")),
         _stat_signature(os.path.join(rt_dir, "safebox-bwrap.json")),
         _stat_signature(os.path.join(rt_dir, "safebox-core.pid")),
-        _stat_signature(os.path.join(rootfs_path, ".safebox-rootfs-complete")),
+        _stat_signature(rootfs_marker),
     )
 
 

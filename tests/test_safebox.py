@@ -143,13 +143,52 @@ class TestSafeBoxUserSettings(unittest.TestCase):
                     "ram_limit": min(safebox_gui_state.available_ram_limits()),
                     "resolution": "1024x768",
                     "sandbox_mode": "host",
-                    "desktop_environment": "auto",
+                    "desktop_environment": "cinnamon",
                     "watchdog_enabled": True,
                 },
             )
             self.assertTrue(safebox_gui_state.save_user_settings(injected, config_home))
             with open(settings_path, encoding="utf-8") as settings_file:
                 self.assertEqual(set(json.load(settings_file)), set(loaded))
+
+    def test_desktop_environments_and_legacy_migration(self):
+        self.assertEqual(safebox_gui_state.DESKTOP_ENVIRONMENTS, ("cinnamon", "xfce"))
+        with tempfile.TemporaryDirectory() as config_home:
+            settings_dir = os.path.join(config_home, "safebox")
+            os.makedirs(settings_dir)
+            settings_path = os.path.join(settings_dir, "settings.json")
+            for legacy in ("auto", "openbox", "icewm"):
+                with open(settings_path, "w", encoding="utf-8") as settings_file:
+                    json.dump({"desktop_environment": legacy}, settings_file)
+                loaded = safebox_gui_state.load_user_settings(config_home)
+                self.assertEqual(loaded["desktop_environment"], "cinnamon")
+        self.assertTrue(
+            safebox_gui_state.is_host_desktop_installed(
+                "cinnamon", which=lambda name: "/usr/bin/cinnamon-session" if name == "cinnamon-session" else None
+            )
+        )
+        self.assertFalse(
+            safebox_gui_state.is_host_desktop_installed("xfce", which=lambda _name: None)
+        )
+
+    def test_bundled_squashfs_switches_default_mode_to_rootfs(self):
+        with tempfile.TemporaryDirectory() as share_dir:
+            self.assertFalse(safebox_gui_state.has_bundled_rootfs_squashfs(share_dir))
+            self.assertEqual(
+                safebox_gui_state.default_user_settings(share_dir)["sandbox_mode"],
+                "host",
+            )
+            sq_path = os.path.join(share_dir, "rootfs.squashfs")
+            with open(sq_path, "wb") as fh:
+                fh.write(b"hsqs" + b"\x00" * 128)
+            self.assertEqual(
+                safebox_gui_state.bundled_rootfs_squashfs_path(share_dir),
+                sq_path,
+            )
+            self.assertEqual(
+                safebox_gui_state.default_user_settings(share_dir)["sandbox_mode"],
+                "rootfs",
+            )
 
 
 class TestSafeBoxStatusHelpers(unittest.TestCase):

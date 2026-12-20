@@ -6,7 +6,10 @@ use std::path::Path;
 use std::process;
 use std::time::SystemTime;
 
-use crate::config::{find_in_path, validate_rootfs, RuntimePaths, SandboxConfig, VERSION};
+use crate::config::{
+    find_bundled_squashfs, find_in_path, resolve_default_share_dir, validate_rootfs,
+    validate_rootfs_with_share, RuntimePaths, SandboxConfig, DEFAULT_ROOTFS, VERSION,
+};
 use crate::sys;
 
 pub(crate) const WATCHDOG_ENGINE_STALE_SECS: u32 = 15;
@@ -322,7 +325,13 @@ fn try_build_status_json_payload(
     proc_root: &Path,
     cgroup_root: &Path,
 ) -> Result<String, String> {
-    let rootfs_ok = validate_rootfs(rootfs);
+    let share_dir = resolve_default_share_dir();
+    let rootfs_ok = validate_rootfs_with_share(rootfs, &share_dir);
+    let effective_rootfs = if !validate_rootfs(rootfs) && rootfs == Path::new(DEFAULT_ROOTFS) {
+        find_bundled_squashfs(&share_dir).unwrap_or_else(|| rootfs.to_path_buf())
+    } else {
+        rootfs.to_path_buf()
+    };
     let host_mode_missing = missing_host_mode_requirements();
     let host_mode_ok = host_mode_missing.is_empty();
     let host_mode_missing_json = format!(
@@ -600,7 +609,7 @@ fn try_build_status_json_payload(
         json_escape(VERSION),
         json_escape(&desktop),
         opt_str(mode),
-        json_escape(&rootfs.to_string_lossy()),
+        json_escape(&effective_rootfs.to_string_lossy()),
         json_escape(&paths.runtime_dir.to_string_lossy()),
         opt_u32(active_child_pid),
         opt_u32(core_pid),

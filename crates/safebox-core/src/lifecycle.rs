@@ -13,7 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::{
-    find_in_path, validate_rootfs, RuntimePaths, SandboxConfig, SandboxMode, VERSION,
+    find_bundled_squashfs, find_in_path, is_squashfs_image, validate_rootfs_dir,
+    validate_rootfs_with_share, RuntimePaths, SandboxConfig, SandboxMode, VERSION,
 };
 use crate::import_file::{clear_import_files, stage_import_file};
 use crate::mock;
@@ -462,6 +463,7 @@ pub(crate) struct RuntimeGuard {
     target_disp: Option<String>,
     xephyr_stderr_reader: Option<thread::JoinHandle<()>>,
     xephyr_stderr_capture: Arc<Mutex<StderrCapture>>,
+    squashfuse_mount: Option<PathBuf>,
     pub(crate) session_started: bool,
     cleaned_up: bool,
     log: Option<EngineLog>,
@@ -476,6 +478,7 @@ impl RuntimeGuard {
             target_disp: None,
             xephyr_stderr_reader: None,
             xephyr_stderr_capture: Arc::new(Mutex::new(StderrCapture::default())),
+            squashfuse_mount: None,
             session_started: false,
             cleaned_up: false,
             log: None,
@@ -510,6 +513,9 @@ impl RuntimeGuard {
         if self.session_started {
             self.log_line("[BİLGİ] Oturum kapatılıyor...");
             stop_user_scope();
+        }
+        if let Some(mount_dir) = self.squashfuse_mount.take() {
+            unmount_squashfuse_dir(&mount_dir);
         }
 
         let xephyr_pid = self.xephyr_pid;
@@ -582,6 +588,7 @@ fn cleanup_runtime_artifacts(paths: &RuntimePaths) {
     ] {
         let _ = fs::remove_file(artifact);
     }
+    unmount_squashfuse_dir(&paths.runtime_dir.join("rootfs-mnt"));
 }
 
 impl Drop for RuntimeGuard {
@@ -886,14 +893,145 @@ fn validate_share_and_etc(guard: &mut RuntimeGuard, share_dir: &Path) -> Result<
     Ok(())
 }
 
-pub(crate) fn run_engine(cfg: SandboxConfig) -> i32 {
+fn unmount_squashfuse_dir(mount_dir: &Path) {
+    if !mount_dir.exists() {
+        return;
+    }
+    for (tool, args) in [
+        ("fusermount3", &["-u", "-z"][..]),
+        ("fusermount", &["-u", "-z"][..]),
+        ("umount", &["-l"][..]),
+    ] {
+        if let Some(bin) = find_in_path(tool) {
+            if let Ok(status) = Command::new(bin)
+                .args(args)
+                .arg(mount_dir)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+            {
+                if status.success() {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir(mount_dir);
+}
+
+fn prepare_squashfs_rootfs(squashfs_path: &Path, guard: &mut RuntimeGuard) -> Result<PathBuf, i32> {
+    let fuse_available = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/fuse")
+        .is_ok();
+    if fuse_available {
+        if let Some(squashfuse_bin) = find_in_path("squashfuse") {
+            let mount_dir = guard.paths.runtime_dir.join("rootfs-mnt");
+            unmount_squashfuse_dir(&mount_dir);
+            if sys::ensure_secure_dir(&mount_dir).is_ok() {
+                let status = Command::new(&squashfuse_bin)
+                    .arg(squashfs_path)
+                    .arg(&mount_dir)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                if matches!(status, Ok(s) if s.success()) && validate_rootfs_dir(&mount_dir) {
+                    guard.squashfuse_mount = Some(mount_dir.clone());
+                    guard.log_line(&format!(
+                        "[BİLGİ] Gömülü SquashFS RootFS bağlandı (squashfuse): {}",
+                        squashfs_path.display()
+                    ));
+                    return Ok(mount_dir);
+                }
+                unmount_squashfuse_dir(&mount_dir);
+            }
+        }
+    }
+
+    let Some(unsquashfs_bin) = find_in_path("unsquashfs") else {
+        guard.log_line(
+            "[HATA] SquashFS RootFS açılamadı: ne /dev/fuse + squashfuse ne de unsquashfs kullanılabilir.",
+        );
+        return Err(sys::EXIT_MISSING_ROOTFS);
+    };
+
+    let meta = match fs::metadata(squashfs_path) {
+        Ok(m) => m,
+        Err(err) => {
+            guard.log_line(&format!(
+                "[HATA] SquashFS imajı okunamadı ({}): {err}",
+                squashfs_path.display()
+            ));
+            return Err(sys::EXIT_MISSING_ROOTFS);
+        }
+    };
+    let stamp = format!("{}:{}\n", meta.len(), meta.mtime());
+    let extracted_dir = guard.paths.log_dir.join("rootfs-extracted");
+    let stamp_path = extracted_dir.join(".safebox-squashfs-stamp");
+    if validate_rootfs_dir(&extracted_dir)
+        && fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str())
+    {
+        guard.log_line(&format!(
+            "[BİLGİ] Yerel önbellekten açılmış SquashFS RootFS kullanılıyor: {}",
+            extracted_dir.display()
+        ));
+        return Ok(extracted_dir);
+    }
+
+    guard.log_line(&format!(
+        "[BİLGİ] /dev/fuse veya squashfuse kullanılamıyor; yerel SquashFS imajı unsquashfs ile açılıyor ({})...",
+        squashfs_path.display()
+    ));
+    let tmp_dir = guard.paths.log_dir.join(".rootfs-extracted.tmp");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let status = Command::new(unsquashfs_bin)
+        .args(["-f", "-no-xattrs", "-d"])
+        .arg(&tmp_dir)
+        .arg(squashfs_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output();
+    match status {
+        Ok(out) if out.status.success() && validate_rootfs_dir(&tmp_dir) => {
+            let _ = fs::write(tmp_dir.join(".safebox-squashfs-stamp"), stamp.as_bytes());
+            let _ = fs::remove_dir_all(&extracted_dir);
+            if let Err(err) = fs::rename(&tmp_dir, &extracted_dir) {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                guard.log_line(&format!(
+                    "[HATA] Açılan SquashFS dizini taşınamadı ({}): {err}",
+                    extracted_dir.display()
+                ));
+                return Err(sys::EXIT_MISSING_ROOTFS);
+            }
+            Ok(extracted_dir)
+        }
+        Ok(out) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            let detail = String::from_utf8_lossy(&out.stderr);
+            guard.log_line(&format!(
+                "[HATA] unsquashfs başarısız oldu ({}): {}",
+                out.status,
+                detail.trim()
+            ));
+            Err(sys::EXIT_MISSING_ROOTFS)
+        }
+        Err(err) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            guard.log_line(&format!("[HATA] unsquashfs çalıştırılamadı: {err}"));
+            Err(sys::EXIT_MISSING_ROOTFS)
+        }
+    }
+}
+
+pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
     let paths = RuntimePaths::from_env();
     if let Err(e) = ensure_runtime_dirs(&paths) {
         eprintln!("[HATA] Çalışma dizinleri oluşturulamadı: {e}");
         return 1;
     }
 
-    if cfg.mode == SandboxMode::Rootfs && !validate_rootfs(&cfg.rootfs) {
+    if cfg.mode == SandboxMode::Rootfs && !validate_rootfs_with_share(&cfg.rootfs, &cfg.share_dir) {
         log_early_error(
             &paths.engine_log,
             &format!(
@@ -968,6 +1106,25 @@ pub(crate) fn run_engine(cfg: SandboxConfig) -> i32 {
     guard.log_line(&format!(
         "=== [{ts}] SafeBox Engine v{VERSION} Başlatılıyor ==="
     ));
+
+    if cfg.mode == SandboxMode::Rootfs && !validate_rootfs_dir(&cfg.rootfs) {
+        let squashfs_source = if is_squashfs_image(&cfg.rootfs) {
+            Some(cfg.rootfs.clone())
+        } else {
+            find_bundled_squashfs(&cfg.share_dir)
+        };
+        let Some(squashfs_path) = squashfs_source else {
+            guard.log_line(&format!(
+                "[HATA] RootFS veya SquashFS imajı bulunamadı: {}",
+                cfg.rootfs.display()
+            ));
+            return sys::EXIT_MISSING_ROOTFS;
+        };
+        match prepare_squashfs_rootfs(&squashfs_path, &mut guard) {
+            Ok(mounted_or_extracted) => cfg.rootfs = mounted_or_extracted,
+            Err(code) => return code,
+        }
+    }
 
     if let Err(error) = clear_import_files(&paths) {
         guard.log_line(&format!(

@@ -31,6 +31,7 @@ from safebox_gui_state import (
     format_memory_usage,
     get_app_version,
     idle_runtime_fingerprint,
+    is_host_desktop_installed,
     load_user_settings,
     next_cpu_sample_state,
     parse_host_mode_status,
@@ -864,6 +865,23 @@ class SafeBoxGUI:
                 else "sandbox_mode_rootfs_detail",
             )
         )
+        selected_desktop = DESKTOP_ENVIRONMENTS[
+            self.desktop_environment_combo.get_selected()
+        ]
+        if host_mode:
+            desktop_label = translate(self.language, f"desktop_{selected_desktop}")
+            hint_key = (
+                "desktop_host_installed_hint"
+                if is_host_desktop_installed(selected_desktop)
+                else "desktop_host_missing_hint"
+            )
+            self.desktop_environment_combo.set_subtitle(
+                translate(self.language, hint_key, desktop=desktop_label)
+            )
+        else:
+            self.desktop_environment_combo.set_subtitle(
+                translate(self.language, "desktop_environment_description")
+            )
         seccomp_active = self.chk_seccomp.get_active()
         if hasattr(self, "seccomp_warning_badge"):
             self.seccomp_warning_badge.set_visible(not seccomp_active)

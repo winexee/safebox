@@ -7,6 +7,7 @@ use crate::sys;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_ROOTFS: &str = "/var/lib/safebox/rootfs";
+pub const SQUASHFS_FILENAME: &str = "rootfs.squashfs";
 pub const MAX_IMPORT_FILE_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 pub const IMPORT_FREE_SPACE_HEADROOM_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 
@@ -272,9 +273,11 @@ where
     let mut rootfs_override: Option<PathBuf> = env::var_os("SAFEBOX_ROOTFS")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let mode_default = env::var("SAFEBOX_MODE").unwrap_or_else(|_| "host".into());
+    let env_mode = env::var("SAFEBOX_MODE").ok();
+    let mode_default = env_mode.as_deref().unwrap_or("host");
     let desktop_default = env::var("SAFEBOX_DESKTOP").unwrap_or_else(|_| "auto".into());
-    let mut mode = SandboxMode::parse(&mode_default)?;
+    let mut mode = SandboxMode::parse(mode_default)?;
+    let mut mode_explicit = env_mode.is_some();
     let mut desktop = DesktopEnvironment::parse(&desktop_default)?;
     let mut share_dir_override: Option<PathBuf> = None;
     let mut import_file: Option<PathBuf> = None;
@@ -292,6 +295,7 @@ where
                     return Err("[HATA] --mode için host veya rootfs gereklidir.".into());
                 }
                 mode = SandboxMode::parse(&raw[i])?;
+                mode_explicit = true;
             }
             "--desktop" => {
                 i += 1;
@@ -302,6 +306,7 @@ where
             }
             _ if arg.starts_with("--mode=") => {
                 mode = SandboxMode::parse(&arg["--mode=".len()..])?;
+                mode_explicit = true;
             }
             _ if arg.starts_with("--desktop=") => {
                 desktop = DesktopEnvironment::parse(&arg["--desktop=".len()..])?;
@@ -390,6 +395,9 @@ where
 
     let rootfs = rootfs_override.unwrap_or_else(|| PathBuf::from(DEFAULT_ROOTFS));
     let share_dir = share_dir_override.unwrap_or_else(resolve_default_share_dir);
+    if !mode_explicit && find_bundled_squashfs(&share_dir).is_some() {
+        mode = SandboxMode::Rootfs;
+    }
 
     Ok(CliAction::Run(SandboxConfig {
         mode,
@@ -532,12 +540,45 @@ pub fn find_in_path(bin_name: &str) -> Option<PathBuf> {
     None
 }
 
-pub fn validate_rootfs(rootfs: &Path) -> bool {
+pub fn is_squashfs_image(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 96 {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok() && &magic == b"hsqs"
+}
+
+pub fn find_bundled_squashfs(share_dir: &Path) -> Option<PathBuf> {
+    let candidate = share_dir.join(SQUASHFS_FILENAME);
+    if is_squashfs_image(&candidate) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+pub fn validate_rootfs_dir(rootfs: &Path) -> bool {
     let complete = rootfs.join(".safebox-rootfs-complete").is_file();
     let has_bash = sys::is_executable_file(&rootfs.join("bin/bash"))
         || sys::is_executable_file(&rootfs.join("usr/bin/bash"));
     let has_cinnamon = sys::is_executable_file(&rootfs.join("usr/bin/cinnamon"));
     complete && has_bash && has_cinnamon
+}
+
+pub fn validate_rootfs(rootfs: &Path) -> bool {
+    is_squashfs_image(rootfs) || validate_rootfs_dir(rootfs)
+}
+
+pub fn validate_rootfs_with_share(rootfs: &Path, share_dir: &Path) -> bool {
+    validate_rootfs(rootfs)
+        || (rootfs == Path::new(DEFAULT_ROOTFS) && find_bundled_squashfs(share_dir).is_some())
 }
 
 #[cfg(test)]

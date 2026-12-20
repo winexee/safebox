@@ -17,15 +17,29 @@ export LC_ALL="$guest_lang"
 
 export XDG_SESSION_TYPE=x11
 export LIBGL_ALWAYS_SOFTWARE=1
+export GALLIUM_DRIVER=llvmpipe
+export vblank_mode=0
+export CLUTTER_BACKEND=x11
+export GDK_BACKEND=x11
 export CINNAMON_SOFTWARE_RENDERING=1
 export GTK_ENABLE_ANIMATIONS=0
 export GSK_RENDERER=cairo
-export GIO_USE_VFS=local
+if [ ! -x /usr/libexec/gvfsd ] && [ ! -x /usr/lib/gvfs/gvfsd ]; then
+    export GIO_USE_VFS=local
+fi
 export GVFS_DISABLE_FUSE=1
 export NO_AT_BRIDGE=1
 
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/1000}"
+mkdir -p "$XDG_RUNTIME_DIR" /tmp/.ICE-unix 2>/dev/null || true
+chmod 0700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
+chmod 1777 /tmp/.ICE-unix 2>/dev/null || true
+
 requested_desktop="${SAFEBOX_DESKTOP:-auto}"
 case "$requested_desktop" in
+    cinnamon2d)
+        requested_desktop=cinnamon
+        ;;
     auto|openbox|icewm|xfce|cinnamon)
         ;;
     *)
@@ -41,7 +55,7 @@ desktop_available() {
             command -v openbox >/dev/null 2>&1 || command -v openbox-session >/dev/null 2>&1
             ;;
         icewm) command -v icewm-session >/dev/null 2>&1 ;;
-        xfce) command -v xfce4-session >/dev/null 2>&1 ;;
+        xfce) command -v startxfce4 >/dev/null 2>&1 || command -v xfce4-session >/dev/null 2>&1 ;;
         cinnamon) command -v cinnamon-session >/dev/null 2>&1 ;;
         *) return 1 ;;
     esac
@@ -67,9 +81,15 @@ if [ "$selected_desktop" = "auto" ]; then
 fi
 
 if [ "$selected_desktop" != "terminal" ] && ! desktop_available "$selected_desktop"; then
-    printf 'Selected desktop %s is unavailable; using terminal. / Seçilen masaüstü %s kullanılamıyor; terminal kullanılacak.\n' \
-        "$requested_desktop" "$requested_desktop" >&2
-    selected_desktop=terminal
+    if [ "$selected_desktop" != "openbox" ] && desktop_available openbox; then
+        printf '[WARN] Selected desktop "%s" is not installed; falling back to themed Openbox session. / [UYARI] Seçilen "%s" masaüstü ortamı kurulu değil; temalı Openbox yedek oturumuna geçiliyor.\n' \
+            "$requested_desktop" "$requested_desktop" >&2
+        selected_desktop=openbox
+    else
+        printf '[WARN] Selected desktop "%s" is not installed; using terminal. / [UYARI] Seçilen "%s" masaüstü ortamı kurulu değil; terminal kullanılacak.\n' \
+            "$requested_desktop" "$requested_desktop" >&2
+        selected_desktop=terminal
+    fi
 fi
 
 if [ "$selected_desktop" = "openbox" ]; then
@@ -305,9 +325,26 @@ TINT2BTN2
             "$terminal_command" "$file_manager_command" "$apps_menu_command"
     fi
 
+    write_xresources() {
+        cat << 'XRES'
+XTerm*background: #1e1e2e
+XTerm*foreground: #cdd6f4
+XTerm*cursorColor: #f5e0dc
+XTerm*faceName: Monospace
+XTerm*faceSize: 10
+XTerm*internalBorder: 6
+XTerm*selectToClipboard: true
+XTerm*scrollBar: true
+XTerm*rightScrollBar: true
+XTerm*VT100.title: SafeBox Terminal
+XRES
+    }
+    create_config_once "$HOME/.Xresources" write_xresources
+
     openbox_startup="/tmp/.guest-openbox-startup.sh"
     {
         printf '%s\n' '#!/usr/bin/env bash'
+        printf '%s\n' 'if [ -r "$HOME/.Xresources" ] && command -v xrdb >/dev/null 2>&1; then xrdb -merge "$HOME/.Xresources" >/dev/null 2>&1 || true; fi'
         if command -v xsetroot >/dev/null 2>&1; then
             wallpaper_path="$HOME/.local/share/safebox-wallpaper.xbm"
             if [ ! -r "$wallpaper_path" ]; then
@@ -363,7 +400,11 @@ panel_pid=$!
         fi
         if [ "$term_launched" -eq 0 ] && [ -n "$AUTO_TERM_CMD" ]; then
             term_launched=1
-            "$AUTO_TERM_CMD" </dev/null >&2 &
+            if [ "${AUTO_TERM_CMD##*/}" = "xterm" ]; then
+                "$AUTO_TERM_CMD" -fa Monospace -fs 10 -bg '#1e1e2e' -fg '#cdd6f4' -cr '#f5e0dc' -title 'SafeBox Terminal' </dev/null >&2 &
+            else
+                "$AUTO_TERM_CMD" </dev/null >&2 &
+            fi
         fi
     done
 ) </dev/null >&2 &
@@ -399,18 +440,22 @@ case "$selected_desktop" in
         export DESKTOP_SESSION=icewm
         ;;
     xfce)
-        session_command=(xfce4-session)
+        if command -v startxfce4 >/dev/null 2>&1; then
+            session_command=(startxfce4)
+        else
+            session_command=(xfce4-session)
+        fi
         export XDG_CURRENT_DESKTOP=XFCE
         export DESKTOP_SESSION=xfce
         ;;
     cinnamon)
         session_command=(cinnamon-session --session cinnamon2d)
         export XDG_CURRENT_DESKTOP=X-Cinnamon
-        export DESKTOP_SESSION=cinnamon
+        export DESKTOP_SESSION=cinnamon2d
         ;;
     terminal)
         if command -v xterm >/dev/null 2>&1; then
-            session_command=(xterm)
+            session_command=(xterm -fa Monospace -fs 10 -bg '#1e1e2e' -fg '#cdd6f4' -cr '#f5e0dc' -title 'SafeBox Terminal')
         elif command -v xfce4-terminal >/dev/null 2>&1; then
             session_command=(xfce4-terminal)
         elif command -v lxterminal >/dev/null 2>&1; then
@@ -430,7 +475,30 @@ esac
 if mkdir -p /var/tmp 2>/dev/null; then
     chmod 1777 /var/tmp 2>/dev/null || true
 fi
-mkdir -p /home/safebox/Desktop /home/safebox/Downloads /home/safebox/Documents
+mkdir -p /home/safebox/Desktop /home/safebox/Downloads /home/safebox/Documents /home/safebox/.config
+if [ -d /etc/skel ]; then
+    cp -rn /etc/skel/. /home/safebox/ 2>/dev/null || true
+    chmod -R u+rwX /home/safebox/.config 2>/dev/null || true
+fi
+if [ "$selected_desktop" = "xfce" ]; then
+    xfwm4_cfg="/home/safebox/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml"
+    mkdir -p "${xfwm4_cfg%/*}"
+    if [ ! -f "$xfwm4_cfg" ] || ! grep -q 'vblank_mode' "$xfwm4_cfg" 2>/dev/null; then
+        cat > "$xfwm4_cfg" << 'XFWMEOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfwm4" version="1.0">
+  <property name="general" type="empty">
+    <property name="theme" type="string" value="Arc-Dark"/>
+    <property name="title_font" type="string" value="Noto Sans Bold 10"/>
+    <property name="use_compositing" type="bool" value="false"/>
+    <property name="vblank_mode" type="string" value="off"/>
+    <property name="button_layout" type="string" value="O|HMC"/>
+    <property name="workspace_count" type="int" value="2"/>
+  </property>
+</channel>
+XFWMEOF
+    fi
+fi
 if [ "${SAFEBOX_SHARE:-1}" = "1" ]; then
     mkdir -p /home/safebox/Paylasim
 fi
@@ -489,19 +557,66 @@ for app in "${GUEST_APPS[@]}"; do
             esac
         done < "$app_file"
         exec_bin="${exec_line%% *}"
+        replacement_exec=""
+        replacement_icon=""
         if [ -n "$exec_bin" ] && ! command -v "$exec_bin" >/dev/null 2>&1; then
-            continue
+            case "$app" in
+                browser)
+                    if command -v firefox-esr >/dev/null 2>&1; then
+                        replacement_exec="firefox-esr %u"
+                        replacement_icon="firefox-esr"
+                    elif command -v firefox >/dev/null 2>&1; then
+                        replacement_exec="firefox %u"
+                        replacement_icon="firefox"
+                    fi
+                    ;;
+                editor)
+                    command -v mousepad >/dev/null 2>&1 && replacement_exec="mousepad %U"
+                    ;;
+                terminal)
+                    command -v xfce4-terminal >/dev/null 2>&1 && replacement_exec="xfce4-terminal"
+                    ;;
+                monitor)
+                    command -v xfce4-taskmanager >/dev/null 2>&1 && replacement_exec="xfce4-taskmanager"
+                    ;;
+                home)
+                    command -v thunar >/dev/null 2>&1 && replacement_exec="thunar %U"
+                    ;;
+                share)
+                    command -v thunar >/dev/null 2>&1 && replacement_exec="thunar /home/safebox/Paylasim"
+                    ;;
+            esac
+            if [ -z "$replacement_exec" ]; then
+                continue
+            fi
+        elif [ "$selected_desktop" = "xfce" ] && command -v thunar >/dev/null 2>&1; then
+            case "$app" in
+                home) replacement_exec="thunar %U" ;;
+                share) replacement_exec="thunar /home/safebox/Paylasim" ;;
+            esac
         fi
-        if cp "$app_file" /home/safebox/Desktop/ 2>/dev/null; then
-            chmod +x "/home/safebox/Desktop/${app}.desktop" 2>/dev/null || true
+        dest_app="/home/safebox/Desktop/${app}.desktop"
+        if cp "$app_file" "$dest_app" 2>/dev/null; then
+            if [ -n "$replacement_exec" ]; then
+                sed -i "s|^Exec=.*|Exec=${replacement_exec}|" "$dest_app" 2>/dev/null || true
+            fi
+            if [ -n "$replacement_icon" ]; then
+                sed -i "s|^Icon=.*|Icon=${replacement_icon}|" "$dest_app" 2>/dev/null || true
+            fi
+            chmod +x "$dest_app" 2>/dev/null || true
         fi
     fi
 done
 
-# GTK Tema ve İkon Ayarları (Ubuntu 24.04 Adwaita 46 bazı masaüstü uygulama simgelerini içermediği için Yaru varsa tercih edilir)
+# GTK Tema ve İkon Ayarları (Arc-Dark + Papirus-Dark varsa modern koyu temayı kullan, yoksa Yaru-dark veya Adwaita)
 GUEST_GTK_THEME="Adwaita"
 GUEST_ICON_THEME="Adwaita"
-if [ -d /usr/share/themes/Yaru-dark ] && [ -d /usr/share/icons/Yaru ]; then
+GUEST_FONT_NAME="Sans 10"
+if [ -d /usr/share/themes/Arc-Dark ] && [ -d /usr/share/icons/Papirus-Dark ]; then
+    GUEST_GTK_THEME="Arc-Dark"
+    GUEST_ICON_THEME="Papirus-Dark"
+    GUEST_FONT_NAME="Noto Sans 10"
+elif [ -d /usr/share/themes/Yaru-dark ] && [ -d /usr/share/icons/Yaru ]; then
     GUEST_GTK_THEME="Yaru-dark"
     GUEST_ICON_THEME="Yaru"
 fi
@@ -511,7 +626,8 @@ cat > /home/safebox/.config/gtk-3.0/settings.ini << EOF
 [Settings]
 gtk-theme-name=${GUEST_GTK_THEME}
 gtk-icon-theme-name=${GUEST_ICON_THEME}
-gtk-font-name=Sans 10
+gtk-cursor-theme-name=DMZ-White
+gtk-font-name=${GUEST_FONT_NAME}
 gtk-application-prefer-dark-theme=1
 EOF
 
@@ -519,14 +635,15 @@ cat > /home/safebox/.config/gtk-4.0/settings.ini << EOF
 [Settings]
 gtk-theme-name=${GUEST_GTK_THEME}
 gtk-icon-theme-name=${GUEST_ICON_THEME}
-gtk-font-name=Sans 10
+gtk-cursor-theme-name=DMZ-White
+gtk-font-name=${GUEST_FONT_NAME}
 gtk-application-prefer-dark-theme=1
 EOF
 
 cat > /home/safebox/.gtkrc-2.0 << EOF
 gtk-theme-name="${GUEST_GTK_THEME}"
 gtk-icon-theme-name="${GUEST_ICON_THEME}"
-gtk-font-name="Sans 10"
+gtk-font-name="${GUEST_FONT_NAME}"
 EOF
 
 if [ -n "${SAFEBOX_RESOLUTION:-}" ] && command -v xrandr >/dev/null 2>&1; then
@@ -613,7 +730,16 @@ run_guest_session() {
 }
 
 if [ "$selected_desktop" = "cinnamon" ]; then
-    # Apply Cinnamon defaults inside the session D-Bus before starting Cinnamon 2D.
+    GUEST_BG_URI="none"
+    GUEST_BG_OPTS="none"
+    for _bg_candidate in /usr/share/backgrounds/safebox/safebox-wallpaper.png "$HOME/.local/share/safebox-wallpaper.png"; do
+        if [ -r "$_bg_candidate" ]; then
+            GUEST_BG_URI="file://${_bg_candidate}"
+            GUEST_BG_OPTS="zoom"
+            break
+        fi
+    done
+    # Apply Cinnamon dark defaults & disable heavy effects inside session D-Bus before starting Cinnamon.
     cat > /tmp/.guest-session.sh << EOF
 #!/usr/bin/env bash
 if [ -n "\${SAFEBOX_RESOLUTION:-}" ] && command -v xrandr >/dev/null 2>&1; then
@@ -625,19 +751,36 @@ fi
 if command -v dconf >/dev/null 2>&1; then
     dconf load /org/cinnamon/desktop/ << DCONF || true
 [background]
-picture-uri='none'
-primary-color='#2b2b2b'
+picture-uri='${GUEST_BG_URI}'
+picture-options='${GUEST_BG_OPTS}'
+primary-color='#1e1e2e'
 color-shading-type='solid'
 
 [interface]
 cursor-theme='DMZ-White'
 gtk-theme='${GUEST_GTK_THEME}'
 icon-theme='${GUEST_ICON_THEME}'
+font-name='${GUEST_FONT_NAME}'
+clock-use-24h=true
+
+[wm/preferences]
+theme='${GUEST_GTK_THEME}'
 DCONF
+    if [ "${GUEST_GTK_THEME}" = "Arc-Dark" ]; then
+        dconf write /org/cinnamon/theme/name "'Arc-Dark'" >/dev/null 2>&1 || true
+    fi
+    dconf write /org/cinnamon/desktop-effects false >/dev/null 2>&1 || true
+    dconf write /org/cinnamon/desktop-effects-workspace false >/dev/null 2>&1 || true
+    dconf write /org/cinnamon/startup-animation false >/dev/null 2>&1 || true
+    dconf write /org/cinnamon/enable-vfade false >/dev/null 2>&1 || true
     dconf write /org/x/editor/preferences/ui/color-scheme "'prefer-dark'" >/dev/null 2>&1 || true
     dconf write /org/gnome/desktop/interface/color-scheme "'prefer-dark'" >/dev/null 2>&1 || true
 fi
-exec cinnamon-session --session cinnamon2d
+if [ ! -d /usr/share/cinnamon-session/sessions ] || [ -f /usr/share/cinnamon-session/sessions/cinnamon2d.session ]; then
+    exec cinnamon-session --session cinnamon2d
+else
+    exec cinnamon-session
+fi
 EOF
     chmod +x /tmp/.guest-session.sh
     run_guest_session /tmp/.guest-session.sh

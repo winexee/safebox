@@ -560,6 +560,15 @@ pub(crate) fn build_bwrap_args(
             "/home/safebox/.local/share/safebox-wallpaper.xbm",
         );
     }
+    let wallpaper_png = cfg.share_dir.join("safebox-wallpaper.png");
+    if wallpaper_png.is_file() {
+        push_bind(
+            &mut args,
+            "--ro-bind",
+            &wallpaper_png,
+            "/home/safebox/.local/share/safebox-wallpaper.png",
+        );
+    }
 
     push_bind(
         &mut args,
