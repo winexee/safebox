@@ -69,7 +69,7 @@ fi
 
 if [ "$selected_desktop" = "openbox" ]; then
     terminal_command=""
-    for candidate in x-terminal-emulator xfce4-terminal xterm gnome-terminal lxterminal konsole; do
+    for candidate in xterm xfce4-terminal lxterminal mate-terminal x-terminal-emulator; do
         if command -v "$candidate" >/dev/null 2>&1; then
             terminal_command="$candidate"
             break
@@ -164,7 +164,11 @@ case "$selected_desktop" in
         if command -v openbox >/dev/null 2>&1; then
             session_command=(openbox --sm-disable --startup /tmp/.guest-openbox-startup.sh)
         else
-            mkdir -p "$HOME/.config/safebox-xdg"
+            mkdir -p "$HOME/.config/safebox-xdg" "$HOME/.config/openbox"
+            if [ ! -e "$HOME/.config/openbox/autostart" ]; then
+                printf '#!/usr/bin/env bash\nexec /tmp/.guest-openbox-startup.sh\n' > "$HOME/.config/openbox/autostart"
+                chmod +x "$HOME/.config/openbox/autostart"
+            fi
             export XDG_CONFIG_DIRS="$HOME/.config/safebox-xdg"
             session_command=(openbox-session)
         fi
@@ -189,12 +193,14 @@ case "$selected_desktop" in
     terminal)
         if command -v xterm >/dev/null 2>&1; then
             session_command=(xterm)
-        elif command -v x-terminal-emulator >/dev/null 2>&1; then
-            session_command=(x-terminal-emulator)
         elif command -v xfce4-terminal >/dev/null 2>&1; then
             session_command=(xfce4-terminal)
-        elif command -v gnome-terminal >/dev/null 2>&1; then
-            session_command=(gnome-terminal)
+        elif command -v lxterminal >/dev/null 2>&1; then
+            session_command=(lxterminal)
+        elif command -v mate-terminal >/dev/null 2>&1; then
+            session_command=(mate-terminal)
+        elif command -v x-terminal-emulator >/dev/null 2>&1; then
+            session_command=(x-terminal-emulator)
         else
             session_command=(/bin/bash)
         fi

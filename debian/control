@@ -28,11 +28,13 @@ Depends: ${misc:Depends},
          gsettings-desktop-schemas,
          pkexec | policykit-1,
          openbox,
+         tint2,
+         pcmanfm,
+         xterm,
          x11-utils,
+         x11-xserver-utils,
          systemd
-Recommends: pulseaudio-utils | pipewire-pulse,
-            xterm | x-terminal-emulator,
-            x11-xserver-utils
+Recommends: pulseaudio-utils | pipewire-pulse
 Suggests: debootstrap
 Description: Namespace tabanlı izole konteyner masaüstü ortamı
  SafeBox; Bubblewrap, Xephyr ve Openbox/IceWM/XFCE/Cinnamon oturumlarını
