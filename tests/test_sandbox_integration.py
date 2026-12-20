@@ -475,7 +475,7 @@ class TestSafeBoxSandboxIntegration(unittest.TestCase):
             )
             write_executable(
                 os.path.join(rootfs, "usr/bin/cinnamon-session"),
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$HOME/.cinnamon-session-args\"\n",
+                "#!/bin/sh\nprintf 'PY_CINNAMON_SESSION_ARGS=%s\\n' \"$*\"\n",
             )
             write_executable(
                 os.path.join(rootfs, "usr/bin/xmessage"),
@@ -541,8 +541,9 @@ class TestSafeBoxSandboxIntegration(unittest.TestCase):
                 0,
                 f"RootFS auto desktop should prefer Cinnamon: stderr={auto_res.stderr}",
             )
-            with open(os.path.join(home, ".cinnamon-session-args"), encoding="utf-8") as args_file:
-                self.assertEqual(args_file.read().strip(), "--session cinnamon2d")
+            with open(os.path.join(home, ".local/share/safebox/safebox-engine.log"), encoding="utf-8") as lf:
+                auto_log = lf.read()
+            self.assertIn("PY_CINNAMON_SESSION_ARGS=--session cinnamon2d", auto_log)
 
             write_executable(ob_stub, "#!/bin/sh\necho FORCED_FAIL\nexit 37\n")
             res_fail = run_in_bwrap_tmpfs(
