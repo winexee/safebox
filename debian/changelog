@@ -1,3 +1,16 @@
+safebox (2.2.0-1) stable; urgency=medium
+
+  * Embed a pre-baked, zero-Snap Debian Bookworm SquashFS RootFS image
+    (Cinnamon 5.6, XFCE 4.18, native Firefox ESR, Arc-Dark/Papirus-Dark, and
+    lightweight desktop utilities) with squashfuse/unsquashfs runtime support.
+  * Simplify GUI desktop choices to Cinnamon and XFCE, default to Isolated
+    RootFS when rootfs.squashfs is bundled, and provide a dark themed Openbox
+    + tint2 fallback in Instant Host mode.
+  * Tune Xephyr software OpenGL/X11 session startup and enforce the 2 GiB
+    GitHub Release package limit in CI.
+
+ -- Mehmet Akif Şahin <mehmetakifsahin500@gmail.com>  Sun, 20 Dec 2026 19:40:00 +0300
+
 safebox (2.1.4-1) stable; urgency=medium
 
   * Fix Openbox guest command resolution so tint2 and xterm launch reliably.

@@ -57,6 +57,20 @@
 - **RootFS Disk, Runtime & Benchmarks (Package 3):** Replaced `cinnamon-core` with direct minimal Cinnamon 2D packages (`ROOTFS_DESKTOP_PACKAGES`), switched `fonts-noto` to `fonts-dejavu-core` alongside `fonts-liberation`, removed XFCE `tumbler`, added `/etc/dpkg/dpkg.cfg.d/01-safebox-nodoc` (preserving `tr*`/`en*`/`C*` and `/usr/share/i18n`), narrowed Stage 1 `debootstrap` to `--components=main`, and added `-o Acquire::Languages=none` (Ubuntu 24.04 `noble` apt simulation: `696 -> 656` pkgs, `-81.52 MiB` `Installed-Size`, `-25.07 MiB` download). Optimized `mock.rs` (`/proc/sys/kernel/random/uuid` first), `telemetry.rs` (single-read zero-`Vec` `/proc/<pid>/stat`), `lifecycle.rs` (adaptive `50ms`/`150ms` monitor sleep), `guest-init` (`NO_AT_BRIDGE=1`, pure-Bash `.desktop` parsing, single `dconf load`), and added `scripts/benchmark/`.
 - **Packaging & Docs (Package 4):** Moved `debootstrap` from `Depends` to `Suggests` in `debian/control` (`safebox-setup` auto-installs missing deps with `--no-install-recommends`), ensured `dbus-daemon`/`dbus` coverage across packaging targets, kept `debootstrap` in Snap while excluding `-scripts` from `prime`, and updated `README.md`, `README.en.md`, and `docs/ARCHITECTURE.md`. *(Note: live RootFS build and live Cinnamon 2D runtime benchmarks remain unmeasured in this sandboxed environment without `debootstrap` or writable `/tmp/.X11-unix`.)*
 
+# SafeBox v2.2.0
+
+## Türkçe
+
+- **Gömülü Snap'siz SquashFS RootFS (`scripts/build-rootfs.sh` & `safebox-core`):** Ek indirme gerektirmeyen Debian Bookworm tabanlı `rootfs.squashfs` imajı (koyu `Arc-Dark` + `Papirus-Dark` temalı **Cinnamon 5.6** ve **XFCE 4.18**, saf `.deb` **Firefox ESR**, `mousepad`, `ristretto`, `xarchiver`, `qpdfview`, `galculator`, `xfce4-taskmanager`) eklendi. `/dev/fuse` varsa `squashfuse` ile sıfır kopyayla bağlanır, yoksa `unsquashfs` yerel önbellek yedeğine düşer.
+- **Masaüstü Menüsü, Xephyr Uyumu ve Yedek Oturum:** GUI masaüstü seçimi **Cinnamon** ve **XFCE** olarak sadeleştirildi; `rootfs.squashfs` mevcut olduğunda varsayılan mod `rootfs` olarak açılır, `host` modunda kurulu olmayan masaüstü seçildiğinde ise koyu `xterm` + üst `tint2` + Openbox yedeğine düşer. Yazılımsal OpenGL (`llvmpipe`, `vblank_mode=0`) ve `0700` `XDG_RUNTIME_DIR` ile Xephyr oturum kararlılığı güçlendirildi.
+- **Debian Paketleme ve Yayın CI:** `debian/` ve `release.yml` içine `rootfs.squashfs` gömme, `zstd` paketleme ve `< 2 GiB` GitHub Release boyut sınırı doğrulaması eklendi.
+
+## English
+
+- **Embedded Zero-Snap SquashFS RootFS (`scripts/build-rootfs.sh` & `safebox-core`):** Added a pre-baked Debian Bookworm `rootfs.squashfs` image featuring dark-themed (`Arc-Dark` + `Papirus-Dark`) **Cinnamon 5.6** and **XFCE 4.18**, native `.deb` **Firefox ESR**, and lightweight daily utilities, mounted on demand via `squashfuse` with an offline `unsquashfs` cache fallback.
+- **Simplified Desktop Menu, Xephyr Tuning & Host Fallback:** Streamlined GUI desktop choices to **Cinnamon** and **XFCE**, defaulting to Isolated RootFS when `rootfs.squashfs` is bundled while preserving a dark `xterm` + top `tint2` + Openbox fallback in Instant Host mode. Tuned software OpenGL (`llvmpipe`, `vblank_mode=0`) and `0700` `XDG_RUNTIME_DIR` handling for Xephyr.
+- **Debian Packaging & Release CI:** Updated `debian/` and `release.yml` to embed `rootfs.squashfs` with fast `zstd` packaging and enforce the `< 2 GiB` GitHub Release asset limit.
+
 # SafeBox v2.1.4
 
 ## Türkçe
