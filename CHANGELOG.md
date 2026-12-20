@@ -57,6 +57,18 @@
 - **RootFS Disk, Runtime & Benchmarks (Package 3):** Replaced `cinnamon-core` with direct minimal Cinnamon 2D packages (`ROOTFS_DESKTOP_PACKAGES`), switched `fonts-noto` to `fonts-dejavu-core` alongside `fonts-liberation`, removed XFCE `tumbler`, added `/etc/dpkg/dpkg.cfg.d/01-safebox-nodoc` (preserving `tr*`/`en*`/`C*` and `/usr/share/i18n`), narrowed Stage 1 `debootstrap` to `--components=main`, and added `-o Acquire::Languages=none` (Ubuntu 24.04 `noble` apt simulation: `696 -> 656` pkgs, `-81.52 MiB` `Installed-Size`, `-25.07 MiB` download). Optimized `mock.rs` (`/proc/sys/kernel/random/uuid` first), `telemetry.rs` (single-read zero-`Vec` `/proc/<pid>/stat`), `lifecycle.rs` (adaptive `50ms`/`150ms` monitor sleep), `guest-init` (`NO_AT_BRIDGE=1`, pure-Bash `.desktop` parsing, single `dconf load`), and added `scripts/benchmark/`.
 - **Packaging & Docs (Package 4):** Moved `debootstrap` from `Depends` to `Suggests` in `debian/control` (`safebox-setup` auto-installs missing deps with `--no-install-recommends`), ensured `dbus-daemon`/`dbus` coverage across packaging targets, kept `debootstrap` in Snap while excluding `-scripts` from `prime`, and updated `README.md`, `README.en.md`, and `docs/ARCHITECTURE.md`. *(Note: live RootFS build and live Cinnamon 2D runtime benchmarks remain unmeasured in this sandboxed environment without `debootstrap` or writable `/tmp/.X11-unix`.)*
 
+# SafeBox v2.1.4
+
+## Türkçe
+
+- **Masaüstü ve Kaynak Algılama:** Guest command path doğrulaması düzeltildi; Host modunda üst tint2 paneli, Apps/Terminal/Files başlatıcıları ve XBM arka planı çalışır. GUI çözünürlük, CPU ve RAM seçeneklerini ana sistem donanımına göre sınırlar.
+- **Paket ve CI:** Wallpaper Debian paketine dahil edildi; canlı bwrap masaüstü test fixture'ına `mktemp`, `ln` ve `rm` araçları eklendi.
+
+## English
+
+- **Desktop & Resource Detection:** Fixed guest command-path validation; Host mode now starts the top tint2 panel, Apps/Terminal/Files launchers, and XBM wallpaper. GUI resolution, CPU, and RAM choices are bounded by detected host hardware.
+- **Package & CI:** Included the wallpaper in the Debian package and added `mktemp`, `ln`, and `rm` to the live bwrap desktop-test fixture.
+
 # SafeBox v2.1.3
 
 ## Türkçe
