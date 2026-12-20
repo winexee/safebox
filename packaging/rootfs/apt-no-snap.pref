@@ -1,0 +1,7 @@
+Package: snapd
+Pin: release *
+Pin-Priority: -1000
+
+Package: snapd-xdg-open
+Pin: release *
+Pin-Priority: -1000

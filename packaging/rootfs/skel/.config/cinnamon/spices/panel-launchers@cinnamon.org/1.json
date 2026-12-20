@@ -1,0 +1,25 @@
+{
+    "section1": {
+        "type": "section",
+        "description": "Behavior"
+    },
+    "launcherList": {
+        "type": "generic",
+        "default": [
+            "firefox-esr.desktop",
+            "xfce4-terminal.desktop",
+            "nemo.desktop"
+        ],
+        "value": [
+            "firefox-esr.desktop",
+            "xfce4-terminal.desktop",
+            "nemo.desktop"
+        ]
+    },
+    "allow-dragging": {
+        "type": "switch",
+        "default": true,
+        "description": "Allow dragging of launchers",
+        "value": true
+    }
+}

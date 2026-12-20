@@ -3,6 +3,10 @@
 *.build
 *.changes
 *.buildinfo
+*.squashfs
+rootfs.squashfs
+usr/share/safebox/rootfs.squashfs
+packaging/rootfs/work/
 
 # Rust
 /target/
