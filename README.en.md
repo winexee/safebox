@@ -52,14 +52,14 @@ SafeBox is a **Rust-powered**, **Bubblewrap**-based Linux **container (namespace
 
 Download the prebuilt `.deb` package directly for Ubuntu 24.04+ / Debian 13 (Trixie)+ (`amd64`):
 
-- **Download:** [`safebox_2.2.0-1_amd64.deb`](https://github.com/winexee/safebox/releases/download/v2.2.0/safebox_2.2.0-1_amd64.deb) · [`SHA256SUMS`](https://github.com/winexee/safebox/releases/download/v2.2.0/SHA256SUMS) · [All releases (`v2.2.0`)](https://github.com/winexee/safebox/releases/tag/v2.2.0)
+- **Download:** [Latest `.deb` package](https://github.com/winexee/safebox/releases/latest/download/safebox_latest_amd64.deb) · [`SHA256SUMS`](https://github.com/winexee/safebox/releases/latest/download/SHA256SUMS) · [All releases](https://github.com/winexee/safebox/releases/latest)
 
 ```bash
 # (Optional) Verify SHA-256 integrity of the downloaded package:
 sha256sum -c SHA256SUMS
 
 # Install (automatically resolves required system dependencies):
-sudo apt install ./safebox_2.2.0-1_amd64.deb
+sudo apt install ./safebox_latest_amd64.deb
 ```
 
 ### 1. Install Dependencies & Rust Toolchain (MSRV: Rust 1.82+)
