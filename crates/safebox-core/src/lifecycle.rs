@@ -228,6 +228,35 @@ fn classify_stderr_line(
         }
     }
 
+    let tint2_line = trimmed
+        .strip_prefix("\x1b[")
+        .and_then(|rest| rest.find('m').map(|idx| &rest[idx + 1..]))
+        .unwrap_or(trimmed);
+    if tint2_line.starts_with("tint2:") {
+        let lower = tint2_line.to_ascii_lowercase();
+        if lower.contains("pixmap background detection failed") {
+            return StderrLevel::Info;
+        }
+        let is_error = [
+            "error",
+            "fatal",
+            "failed",
+            "cannot",
+            "couldn't",
+            "segfault",
+            "abort",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+        if is_error {
+            return StderrLevel::Error;
+        }
+        if lower.contains("warning") {
+            return StderrLevel::Warn;
+        }
+        return StderrLevel::Info;
+    }
+
     if [
         "_XSERVTransmkdir:",
         "Warning:",
@@ -2156,6 +2185,38 @@ mod tests {
                 &mut in_xkb,
             ),
             StderrLevel::Error
+        );
+        assert_eq!(
+            classify_stderr_line(
+                "systemd-run",
+                "tint2: panel items: PPTSC",
+                &mut in_xkb,
+            ),
+            StderrLevel::Info
+        );
+        assert_eq!(
+            classify_stderr_line(
+                "systemd-run",
+                "tint2: Warning: icon theme not found",
+                &mut in_xkb,
+            ),
+            StderrLevel::Warn
+        );
+        assert_eq!(
+            classify_stderr_line(
+                "systemd-run",
+                "tint2: error: failed to open display",
+                &mut in_xkb,
+            ),
+            StderrLevel::Error
+        );
+        assert_eq!(
+            classify_stderr_line(
+                "systemd-run",
+                "Openbox-Message: \"/var/lib/openbox/debian-menu.xml\" geçerli menü dosyası bulunamadı",
+                &mut in_xkb,
+            ),
+            StderrLevel::Warn
         );
     }
 }

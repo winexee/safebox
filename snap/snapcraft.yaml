@@ -76,9 +76,13 @@ parts:
       - gsettings-desktop-schemas
       - bubblewrap
       - openbox
+      - tint2
+      - pcmanfm
+      - xterm
       - librsvg2-common
       - xserver-xephyr
       - x11-utils
+      - x11-xserver-utils
       - dbus-x11
       - dbus-daemon
       - debootstrap

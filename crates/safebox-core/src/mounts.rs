@@ -115,6 +115,8 @@ pub(crate) fn build_host_mount_args(
         ("X11", true, false),
         ("gtk-3.0", true, false),
         ("gtk-4.0", true, false),
+        ("localtime", false, false),
+        ("timezone", false, false),
         ("resolv.conf", false, true),
     ];
 
@@ -250,6 +252,14 @@ pub(crate) fn build_bwrap_args(
                     &format!("/etc/{f}"),
                 );
             }
+            for tz_entry in ["localtime", "timezone"] {
+                let host_tz = Path::new("/etc").join(tz_entry);
+                if let Ok(resolved) = fs::canonicalize(&host_tz) {
+                    if resolved.is_file() {
+                        push_bind(&mut args, "--ro-bind", &resolved, &format!("/etc/{tz_entry}"));
+                    }
+                }
+            }
         }
         SandboxMode::Host => {
             args.extend(build_host_mount_args(Path::new("/"), cfg.net)?);
@@ -260,6 +270,14 @@ pub(crate) fn build_bwrap_args(
                     &cfg.share_dir.join("guest-etc").join(f),
                     &format!("/etc/{f}"),
                 );
+            }
+            for tz_entry in ["localtime", "timezone"] {
+                let host_tz = Path::new("/etc").join(tz_entry);
+                if let Ok(resolved) = fs::canonicalize(&host_tz) {
+                    if resolved.is_file() {
+                        push_bind(&mut args, "--ro-bind", &resolved, &format!("/etc/{tz_entry}"));
+                    }
+                }
             }
         }
     }
@@ -421,6 +439,12 @@ pub(crate) fn build_bwrap_args(
         forwarded_lang.as_deref(),
     ) {
         args.extend(["--setenv".into(), "SAFEBOX_KB_LAYOUT".into(), layout]);
+    }
+    if let Ok(tz) = env::var("TZ") {
+        let tz_trimmed = tz.trim();
+        if !tz_trimmed.is_empty() && !tz_trimmed.contains(['\0', '\n', '\r']) {
+            args.extend(["--setenv".into(), "TZ".into(), tz_trimmed.into()]);
+        }
     }
 
     push_bind(

@@ -1884,6 +1884,8 @@ class SafeBoxGUI:
                     "failed to connect to bus",
                     "desktop session",
                     "masaüstü oturumu",
+                    "panel \"",
+                    "paneli başlatma",
                 )
             )
             if non_cgroup_error:
@@ -1902,6 +1904,7 @@ class SafeBoxGUI:
                 is_error=True,
             )
 
+        error_lines = []
         if recent_lines:
             error_lines = [
                 line.strip()
@@ -1916,6 +1919,42 @@ class SafeBoxGUI:
                 for el in error_lines[-3:]:
                     self.append_log(el, is_error=True)
                 self.append_log("-------------------")
+
+        self._show_sandbox_error_dialog(returncode, error_lines)
+
+    def _show_sandbox_error_dialog(self, returncode, error_lines):
+        window = getattr(self, "window", None)
+        if window is None:
+            return
+        detail = (
+            "\n".join(error_lines[-3:])
+            if error_lines
+            else translate(self.language, "sandbox_error_dialog_no_detail")
+        )
+        title = translate(self.language, "sandbox_error_dialog_title")
+        body = translate(
+            self.language,
+            "sandbox_error_dialog_body",
+            code=returncode,
+            detail=detail,
+        )
+        if hasattr(self.Adw, "MessageDialog"):
+            dialog = self.Adw.MessageDialog.new(window, title, body)
+            dialog.add_response("close", translate(self.language, "close"))
+            dialog.set_default_response("close")
+            dialog.set_close_response("close")
+            dialog.present()
+        elif hasattr(self.Gtk, "MessageDialog"):
+            dialog = self.Gtk.MessageDialog(
+                transient_for=window,
+                modal=True,
+                message_type=self.Gtk.MessageType.ERROR,
+                buttons=self.Gtk.ButtonsType.CLOSE,
+                text=title,
+                secondary_text=body,
+            )
+            dialog.connect("response", lambda d, *_args: d.destroy())
+            dialog.present()
 
     def _on_rootfs_dialog_response(self, dialog, response):
         if response != "setup":

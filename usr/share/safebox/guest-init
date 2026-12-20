@@ -84,16 +84,21 @@ if [ "$selected_desktop" = "openbox" ]; then
         fi
     done
 
+    file_manager_command=""
+    for candidate in pcmanfm thunar nemo nautilus; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            file_manager_command="$candidate"
+            break
+        fi
+    done
+
+    if [ -n "$terminal_command" ] && [ ! -e "$HOME/.config/libfm/libfm.conf" ]; then
+        mkdir -p "$HOME/.config/libfm"
+        printf '[config]\nterminal=%s\n' "$terminal_command" > "$HOME/.config/libfm/libfm.conf"
+    fi
+
     openbox_menu="$HOME/.config/openbox/menu.xml"
     if [ ! -e "$openbox_menu" ]; then
-        file_manager_command=""
-        for candidate in thunar nemo pcmanfm nautilus; do
-            if command -v "$candidate" >/dev/null 2>&1; then
-                file_manager_command="$candidate"
-                break
-            fi
-        done
-
         browser_command=""
         for candidate in firefox chromium chromium-browser google-chrome epiphany; do
             if command -v "$candidate" >/dev/null 2>&1; then
@@ -123,6 +128,87 @@ if [ "$selected_desktop" = "openbox" ]; then
         } > "$openbox_menu"
     fi
 
+    openbox_rc="$HOME/.config/openbox/rc.xml"
+    if [ ! -e "$openbox_rc" ] && [ -r /etc/xdg/openbox/rc.xml ]; then
+        mkdir -p "$HOME/.config/openbox"
+        grep -v 'debian-menu\.xml' /etc/xdg/openbox/rc.xml > "$openbox_rc" || true
+    fi
+
+    if [ "$panel_command" = "tint2" ] && [ ! -e "$HOME/.config/tint2/tint2rc" ]; then
+        mkdir -p "$HOME/.config/tint2"
+        tint2_items="TSC"
+        if [ -n "$terminal_command" ] && [ -n "$file_manager_command" ]; then
+            tint2_items="PPTSC"
+        elif [ -n "$terminal_command" ] || [ -n "$file_manager_command" ]; then
+            tint2_items="PTSC"
+        fi
+        {
+            cat << TINT2HEAD
+# SafeBox default tint2 configuration
+rounded = 0
+border_width = 0
+background_color = #2a2b3d 100
+border_color = #45475a 100
+
+rounded = 3
+border_width = 1
+background_color = #313244 100
+border_color = #585b70 100
+
+panel_items = ${tint2_items}
+panel_size = 100% 34
+panel_margin = 0 0
+panel_padding = 4 2 4
+panel_background_id = 1
+panel_position = bottom center horizontal
+panel_layer = top
+panel_monitor = all
+strut_policy = follow_size
+
+taskbar_mode = single_desktop
+taskbar_padding = 4 2 4
+taskbar_name = 0
+task_maximum_size = 200 28
+task_padding = 6 2 6
+task_font = Sans 9
+task_font_color = #cdd6f4 100
+task_active_background_id = 2
+
+systray_padding = 4 2 4
+systray_icon_size = 20
+
+time1_format = %H:%M
+time1_font = Sans Bold 9
+clock_font_color = #cdd6f4 100
+clock_padding = 8 2
+TINT2HEAD
+            if [ -n "$terminal_command" ]; then
+                cat << TINT2BTN1
+
+button = new
+button_text = Terminal
+button_font = Sans Bold 9
+button_font_color = #cdd6f4 100
+button_background_id = 2
+button_padding = 8 2
+button_lclick_command = ${terminal_command}
+TINT2BTN1
+            fi
+            if [ -n "$file_manager_command" ]; then
+                cat << TINT2BTN2
+
+button = new
+button_text = Files
+button_font = Sans Bold 9
+button_font_color = #cdd6f4 100
+button_background_id = 2
+button_padding = 8 2
+button_lclick_command = ${file_manager_command}
+TINT2BTN2
+            fi
+        } > "$HOME/.config/tint2/tint2rc"
+    fi
+
     openbox_startup="/tmp/.guest-openbox-startup.sh"
     {
         printf '%s\n' '#!/usr/bin/env bash'
@@ -150,58 +236,18 @@ if dpy:
 PY
 PYEOF
         fi
-        if [ "$panel_command" = "tint2" ] && [ ! -e "$HOME/.config/tint2/tint2rc" ]; then
-            mkdir -p "$HOME/.config/tint2"
-            cat > "$HOME/.config/tint2/tint2rc" << 'TINT2EOF'
-# SafeBox default tint2 configuration
-rounded = 0
-border_width = 0
-background_color = #2a2b3d 100
-border_color = #45475a 100
-
-rounded = 2
-border_width = 1
-background_color = #313244 100
-border_color = #585b70 100
-
-panel_items = TSC
-panel_size = 100% 34
-panel_margin = 0 0
-panel_padding = 4 2 4
-panel_background_id = 1
-panel_position = bottom center horizontal
-panel_layer = top
-panel_monitor = all
-strut_policy = follow_size
-
-taskbar_mode = single_desktop
-taskbar_padding = 4 2 4
-taskbar_name = 0
-task_maximum_size = 200 28
-task_padding = 6 2 6
-task_font = Sans 9
-task_font_color = #cdd6f4 100
-task_active_background_id = 2
-
-systray_padding = 4 2 4
-systray_icon_size = 20
-
-time1_format = %H:%M
-time1_font = Sans Bold 9
-clock_font_color = #cdd6f4 100
-clock_padding = 8 2
-TINT2EOF
-        fi
         if [ -n "$panel_command" ]; then
             cat << 'PANELEOF'
 rm -f /tmp/.guest-panel-failed
 sleep 0.3
 PANELEOF
             printf 'PANEL_CMD=%q\n' "$panel_command"
+            printf 'AUTO_TERM_CMD=%q\n' "$terminal_command"
             cat << 'PANELEOF'
 "$PANEL_CMD" </dev/null >&2 &
 panel_pid=$!
 (
+    term_launched=0
     for _ in 1 2 3 4 5 6; do
         sleep 0.5
         if ! kill -0 "$panel_pid" 2>/dev/null; then
@@ -209,6 +255,10 @@ panel_pid=$!
             : > /tmp/.guest-panel-failed
             openbox --exit >/dev/null 2>&1 || true
             exit 1
+        fi
+        if [ "$term_launched" -eq 0 ] && [ -n "$AUTO_TERM_CMD" ]; then
+            term_launched=1
+            "$AUTO_TERM_CMD" </dev/null >&2 &
         fi
     done
 ) </dev/null >&2 &

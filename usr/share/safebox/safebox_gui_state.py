@@ -231,6 +231,10 @@ TRANSLATIONS = {
         "sandbox_cgroup_failed_log": "[ERROR] Sandbox could not start because cgroup v2 / systemd-run resource limits could not be enforced (exit code: 107). Verify systemd --user and cgroup v2 availability.",
         "sandbox_unexpected_exit_log": "[ERROR] Unexpected sandbox exit (exit code: {code})",
         "sandbox_error_details_header": "--- Error Details ---",
+        "sandbox_error_dialog_title": "SafeBox could not start",
+        "sandbox_error_dialog_body": "The sandbox exited unexpectedly (exit code: {code}).\n\n{detail}",
+        "sandbox_error_dialog_no_detail": "Check the session log for more details.",
+        "close": "Close",
     },
     "tr": {
         "app_title": "SafeBox",
@@ -425,6 +429,10 @@ TRANSLATIONS = {
         "sandbox_cgroup_failed_log": "[HATA] cgroup v2 / systemd-run kaynak sınırları uygulanamadığı için sanal alan başlatılamadı (Hata kodu: 107). systemd --user ve cgroup v2 desteğini kontrol edin.",
         "sandbox_unexpected_exit_log": "[HATA] Beklenmeyen kapanış (Hata kodu: {code})",
         "sandbox_error_details_header": "--- Hata Detayı ---",
+        "sandbox_error_dialog_title": "SafeBox başlatılamadı",
+        "sandbox_error_dialog_body": "Sanal alan beklenmedik şekilde sonlandı (Hata kodu: {code}).\n\n{detail}",
+        "sandbox_error_dialog_no_detail": "Ayrıntılar için oturum günlüğünü kontrol edin.",
+        "close": "Kapat",
     },
 }
 
