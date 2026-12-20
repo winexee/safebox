@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
-[![Release](https://img.shields.io/badge/Release-v2.1.1-brightgreen.svg)](https://github.com/winexee/safebox/releases)
+[![Release](https://img.shields.io/badge/Release-v2.1.2-brightgreen.svg)](https://github.com/winexee/safebox/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.82+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
@@ -12,7 +12,7 @@
 
 SafeBox, Linux üzerinde şüpheli dosyaları incelemek, güvenli ortamda gezinmek ve ana sistem dosya yapısını korumak için geliştirilmiş, **Rust** çekirdekli ve **Bubblewrap** tabanlı bir **konteyner (namespace)** sanal alanıdır.
 
-**v2.1.1:** Sertleştirilmiş günlük/çalışma zamanı izinleri (`0700`/`0600` + `O_NOFOLLOW`), `--import-file` TOCTOU ve `0600 -> 0400` kademeli koruması, `safebox-setup` atomik `.old` geri alma ve kilit sertleştirmesi, Acil Durdurma / watchdog / Seccomp denetimi, açık cgroup v2 telemetry hata bildirimleri ve çoklu dağıtım CI doğrulaması.
+**v2.1.2:** `tint2`, `pcmanfm`, `xterm` ve `x11-xserver-utils` paketleri `Depends` listesine taşındı; `guest-init` içinde `ptyxis` izolasyon hatasından kaçınmak için `xterm` önceliklendirildi ve `openbox-session` fallback yoluna `autostart` desteği eklendi.
 
 > ⚠️ **UYARI - İzolasyon Sınırları:** SafeBox bir "Sanal Makine (VM)" DEĞİLDİR. Tam donanım izolasyonu sağlamaz ve çekirdeği ana sistemle paylaşır. GPU düğümleri (`/dev/dri`, `/dev/nvidia*`) ve ana sistem `:0` X11 soketi aktarılmaz. Salt Okunur Ana Sistem modu seçili sistem yollarını salt okunur bağlar; ev dizini (`/home/safebox`), `/tmp`, `/var` ve `/run` Xephyr (`-nolisten tcp`) içinde geçicidir.
 
@@ -64,14 +64,14 @@ SafeBox, Linux üzerinde şüpheli dosyaları incelemek, güvenli ortamda gezinm
 
 Ubuntu 24.04+ / Debian 13 (Trixie)+ (`amd64`) için hazır `.deb` paketini doğrudan indirebilirsiniz:
 
-- **İndir:** [`safebox_2.1.1-1_amd64.deb`](https://github.com/winexee/safebox/releases/download/v2.1.1/safebox_2.1.1-1_amd64.deb) · [`SHA256SUMS`](https://github.com/winexee/safebox/releases/download/v2.1.1/SHA256SUMS) · [Tüm sürümler (`v2.1.1`)](https://github.com/winexee/safebox/releases/tag/v2.1.1)
+- **İndir:** [`safebox_2.1.2-1_amd64.deb`](https://github.com/winexee/safebox/releases/download/v2.1.2/safebox_2.1.2-1_amd64.deb) · [`SHA256SUMS`](https://github.com/winexee/safebox/releases/download/v2.1.2/SHA256SUMS) · [Tüm sürümler (`v2.1.2`)](https://github.com/winexee/safebox/releases/tag/v2.1.2)
 
 ```bash
 # (İsteğe bağlı) İndirilen paketin SHA-256 bütünlük doğrulaması:
 sha256sum -c SHA256SUMS
 
 # Kurulum (gerekli sistem bağımlılıklarını otomatik kurar):
-sudo apt install ./safebox_2.1.1-1_amd64.deb
+sudo apt install ./safebox_2.1.2-1_amd64.deb
 ```
 
 ### 1. Sistem Bağımlılıkları ve Rust Araç Zinciri (MSRV: Rust 1.82+)
@@ -159,7 +159,7 @@ cargo build --release --offline --locked --workspace
 shellcheck --severity=style usr/bin/safebox usr/share/safebox/guest-init usr/share/safebox/safebox-guest-blocker packaging/arch/update-checksum.sh
 shellcheck -s bash -e SC2034,SC2154,SC2164 packaging/arch/PKGBUILD
 python3 -m py_compile usr/share/safebox/safebox_gui.py usr/share/safebox/safebox_gui_state.py usr/share/safebox/safebox_diagnostics.py tests/test_safebox.py tests/test_sandbox_integration.py tests/check_version_consistency.py tests/gui_smoke.py
-python3 tests/check_version_consistency.py --tag v2.1.1
+python3 tests/check_version_consistency.py --tag v2.1.2
 env -u DISPLAY -u WAYLAND_DISPLAY python3 -m unittest discover -s tests -v
 NO_AT_BRIDGE=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- python3 tests/gui_smoke.py
 ```

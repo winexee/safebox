@@ -57,6 +57,18 @@
 - **RootFS Disk, Runtime & Benchmarks (Package 3):** Replaced `cinnamon-core` with direct minimal Cinnamon 2D packages (`ROOTFS_DESKTOP_PACKAGES`), switched `fonts-noto` to `fonts-dejavu-core` alongside `fonts-liberation`, removed XFCE `tumbler`, added `/etc/dpkg/dpkg.cfg.d/01-safebox-nodoc` (preserving `tr*`/`en*`/`C*` and `/usr/share/i18n`), narrowed Stage 1 `debootstrap` to `--components=main`, and added `-o Acquire::Languages=none` (Ubuntu 24.04 `noble` apt simulation: `696 -> 656` pkgs, `-81.52 MiB` `Installed-Size`, `-25.07 MiB` download). Optimized `mock.rs` (`/proc/sys/kernel/random/uuid` first), `telemetry.rs` (single-read zero-`Vec` `/proc/<pid>/stat`), `lifecycle.rs` (adaptive `50ms`/`150ms` monitor sleep), `guest-init` (`NO_AT_BRIDGE=1`, pure-Bash `.desktop` parsing, single `dconf load`), and added `scripts/benchmark/`.
 - **Packaging & Docs (Package 4):** Moved `debootstrap` from `Depends` to `Suggests` in `debian/control` (`safebox-setup` auto-installs missing deps with `--no-install-recommends`), ensured `dbus-daemon`/`dbus` coverage across packaging targets, kept `debootstrap` in Snap while excluding `-scripts` from `prime`, and updated `README.md`, `README.en.md`, and `docs/ARCHITECTURE.md`. *(Note: live RootFS build and live Cinnamon 2D runtime benchmarks remain unmeasured in this sandboxed environment without `debootstrap` or writable `/tmp/.X11-unix`.)*
 
+# SafeBox v2.1.2
+
+## Türkçe
+
+- **Paket Bağımlılıkları (`debian/control`):** `tint2`, `pcmanfm`, `xterm` ve `x11-xserver-utils` (`xsetroot`, `xrandr`) `Depends` listesine taşındı/eklendi; `sudo apt install ./safebox_2.1.2-1_amd64.deb` ile Openbox görev çubuğu, arka plan ve çalışan terminal otomatik kurulur.
+- **Terminal Önceliği ve Openbox Başlangıcı (`guest-init`):** Ubuntu'da `x-terminal-emulator` → `ptyxis` izolasyon hatasından kaçınmak için terminal öncelik sırası `xterm → xfce4-terminal → lxterminal → mate-terminal → x-terminal-emulator` olarak güncellendi. `openbox-session` fallback yolunda da `/tmp/.guest-openbox-startup.sh` çalışması için `autostart` dosyası oluşturuldu.
+
+## English
+
+- **Debian Package Dependencies (`debian/control`):** Moved/added `tint2`, `pcmanfm`, `xterm`, and `x11-xserver-utils` (`xsetroot`, `xrandr`) to `Depends` so the Openbox taskbar, background, file manager menu item, and a working terminal install automatically with `sudo apt install ./safebox_2.1.2-1_amd64.deb`.
+- **Terminal Priority & Openbox Startup (`guest-init`):** Prioritized `xterm → xfce4-terminal → lxterminal → mate-terminal → x-terminal-emulator` to avoid `ptyxis` bus/AppArmor failures inside isolated `bwrap` namespaces, and added an `autostart` fallback so `openbox-session` also invokes `/tmp/.guest-openbox-startup.sh`.
+
 # SafeBox v2.1.1
 
 ## Türkçe
