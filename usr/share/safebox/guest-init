@@ -150,10 +150,71 @@ if dpy:
 PY
 PYEOF
         fi
+        if [ "$panel_command" = "tint2" ] && [ ! -e "$HOME/.config/tint2/tint2rc" ]; then
+            mkdir -p "$HOME/.config/tint2"
+            cat > "$HOME/.config/tint2/tint2rc" << 'TINT2EOF'
+# SafeBox default tint2 configuration
+rounded = 0
+border_width = 0
+background_color = #2a2b3d 100
+border_color = #45475a 100
+
+rounded = 2
+border_width = 1
+background_color = #313244 100
+border_color = #585b70 100
+
+panel_items = TSC
+panel_size = 100% 34
+panel_margin = 0 0
+panel_padding = 4 2 4
+panel_background_id = 1
+panel_position = bottom center horizontal
+panel_layer = top
+panel_monitor = all
+strut_policy = follow_size
+
+taskbar_mode = single_desktop
+taskbar_padding = 4 2 4
+taskbar_name = 0
+task_maximum_size = 200 28
+task_padding = 6 2 6
+task_font = Sans 9
+task_font_color = #cdd6f4 100
+task_active_background_id = 2
+
+systray_padding = 4 2 4
+systray_icon_size = 20
+
+time1_format = %H:%M
+time1_font = Sans Bold 9
+clock_font_color = #cdd6f4 100
+clock_padding = 8 2
+TINT2EOF
+        fi
         if [ -n "$panel_command" ]; then
-            printf '%q </dev/null >/dev/null 2>&1 &\n' "$panel_command"
+            cat << 'PANELEOF'
+rm -f /tmp/.guest-panel-failed
+sleep 0.3
+PANELEOF
+            printf 'PANEL_CMD=%q\n' "$panel_command"
+            cat << 'PANELEOF'
+"$PANEL_CMD" </dev/null >&2 &
+panel_pid=$!
+(
+    for _ in 1 2 3 4 5 6; do
+        sleep 0.5
+        if ! kill -0 "$panel_pid" 2>/dev/null; then
+            printf '[ERROR] Panel "%s" exited unexpectedly during startup; closing session. / [HATA] "%s" paneli başlatma sırasında beklenmedik şekilde sonlandı; oturum kapatılıyor.\n' "$PANEL_CMD" "$PANEL_CMD" >&2
+            : > /tmp/.guest-panel-failed
+            openbox --exit >/dev/null 2>&1 || true
+            exit 1
+        fi
+    done
+) </dev/null >&2 &
+PANELEOF
         elif [ -n "$terminal_command" ]; then
-            printf '%q </dev/null >/dev/null 2>&1 &\n' "$terminal_command"
+            printf '%q </dev/null >&2 &\n' "$terminal_command"
         fi
     } > "$openbox_startup"
     chmod +x "$openbox_startup"
@@ -413,5 +474,11 @@ EOF
     chmod +x /tmp/.guest-session.sh
     run_guest_session /tmp/.guest-session.sh
 else
-    run_guest_session "${session_command[@]}"
+    if ! run_guest_session "${session_command[@]}"; then
+        exit $?
+    fi
+    if [ -f /tmp/.guest-panel-failed ]; then
+        rm -f /tmp/.guest-panel-failed
+        exit 1
+    fi
 fi
