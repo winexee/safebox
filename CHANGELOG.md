@@ -57,6 +57,22 @@
 - **RootFS Disk, Runtime & Benchmarks (Package 3):** Replaced `cinnamon-core` with direct minimal Cinnamon 2D packages (`ROOTFS_DESKTOP_PACKAGES`), switched `fonts-noto` to `fonts-dejavu-core` alongside `fonts-liberation`, removed XFCE `tumbler`, added `/etc/dpkg/dpkg.cfg.d/01-safebox-nodoc` (preserving `tr*`/`en*`/`C*` and `/usr/share/i18n`), narrowed Stage 1 `debootstrap` to `--components=main`, and added `-o Acquire::Languages=none` (Ubuntu 24.04 `noble` apt simulation: `696 -> 656` pkgs, `-81.52 MiB` `Installed-Size`, `-25.07 MiB` download). Optimized `mock.rs` (`/proc/sys/kernel/random/uuid` first), `telemetry.rs` (single-read zero-`Vec` `/proc/<pid>/stat`), `lifecycle.rs` (adaptive `50ms`/`150ms` monitor sleep), `guest-init` (`NO_AT_BRIDGE=1`, pure-Bash `.desktop` parsing, single `dconf load`), and added `scripts/benchmark/`.
 - **Packaging & Docs (Package 4):** Moved `debootstrap` from `Depends` to `Suggests` in `debian/control` (`safebox-setup` auto-installs missing deps with `--no-install-recommends`), ensured `dbus-daemon`/`dbus` coverage across packaging targets, kept `debootstrap` in Snap while excluding `-scripts` from `prime`, and updated `README.md`, `README.en.md`, and `docs/ARCHITECTURE.md`. *(Note: live RootFS build and live Cinnamon 2D runtime benchmarks remain unmeasured in this sandboxed environment without `debootstrap` or writable `/tmp/.X11-unix`.)*
 
+# SafeBox v2.1.3
+
+## Türkçe
+
+- **Saat Dilimi Aktarımı (`mounts.rs`):** Hem `host` hem `rootfs` modlarında ana sistem `/etc/localtime` ve `/etc/timezone` dosyaları salt-okunur bağlanıyor, `TZ` ortam değişkeni aktarılıyor; `tint2` saati artık yerel saat dilimiyle eşleşiyor.
+- **Openbox & `tint2` Masaüstü Deneyimi (`guest-init`):** `tint2rc` paneline `PPTSC` ile tıklanabilir **Terminal** ve **Files** düğmeleri eklendi, açılışta `xterm` otomatik başlatılıyor, `debian-menu.xml` uyarısını kaldıran `$HOME/.config/openbox/rc.xml` ve `pcmanfm` için `$HOME/.config/libfm/libfm.conf` (`terminal=xterm`) üretiliyor.
+- **GUI Hata Diyaloğu & Log Sınıflandırması:** Sıfırdan farklı kapanışlarda log paneli kapalı olsa bile `Adw.MessageDialog` (`Gtk.MessageDialog` fallback'li) hata penceresi gösteriliyor; `lifecycle.rs` içinde `tint2:` bilgi/uyarı satırları doğru sınıflandırılıyor.
+- **Çoklu Dağıtım Bağımlılıkları:** `packaging/arch/PKGBUILD` ve `snap/snapcraft.yaml` içine `tint2`, `pcmanfm`, `xterm` ve X11 yardımcı paketleri eklendi.
+
+## English
+
+- **Timezone Forwarding (`mounts.rs`):** Read-only bind-mounted host `/etc/localtime` and `/etc/timezone` (with `TZ` forwarding) in both `host` and `rootfs` modes so guest clocks match local time.
+- **Openbox & `tint2` UX (`guest-init`):** Added clickable **Terminal** and **Files** buttons (`PPTSC`) to `tint2rc`, auto-launched `xterm` after panel startup, generated `$HOME/.config/openbox/rc.xml` without `debian-menu.xml`, and configured `$HOME/.config/libfm/libfm.conf` with `terminal=xterm`.
+- **GUI Error Dialog & Log Classification:** Added a user-facing error dialog (`Adw.MessageDialog` with `Gtk.MessageDialog` fallback) on non-zero sandbox exits and fixed `tint2:` stderr classification (including ANSI-prefixed lines) in `lifecycle.rs`.
+- **Cross-Distro Dependencies:** Added `tint2`, `pcmanfm`, `xterm`, and X11 helper packages to `packaging/arch/PKGBUILD` and `snap/snapcraft.yaml`.
+
 # SafeBox v2.1.2
 
 ## Türkçe

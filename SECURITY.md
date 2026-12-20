@@ -12,7 +12,7 @@ SafeBox is a Linux **namespace and seccomp-BPF container desktop** powered by Bu
 
 | Version / Target | Status | Notes |
 |------------------|--------|-------|
-| **SafeBox `2.1.x`** | Supported | Current release branch (`2.1.2`) |
+| **SafeBox `2.1.x`** | Supported | Current release branch (`2.1.3`) |
 | **SafeBox `< 2.1.0`** | Unsupported | Upgrade to `2.1.x` for hardened kill switch, watchdog, file/dir permission hardening, RootFS atomic rollback, and seccomp fixes |
 | **Ubuntu 24.04 LTS+** | Supported (Full Runtime & GUI) | Requires Linux user namespaces, Bubblewrap (`bwrap`), `Xephyr`, `systemd --user` with Cgroup v2 (`cpu` & `memory` controllers), and GTK4/Libadwaita (`>= 1.4`); source builds require Rust `1.82+` (`rustup` if apt `rustc <= 1.75`) |
 | **Ubuntu 22.04 LTS** | Supported (Core / CLI only) | `safebox-core`, `safebox-setup`, `bwrap`, and Seccomp work; native apt `gir1.2-adw-1` (`1.1.7`) lacks `>= 1.4` APIs used by `SafeBoxGUI` |

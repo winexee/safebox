@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
-[![Release](https://img.shields.io/badge/Release-v2.1.2-brightgreen.svg)](https://github.com/winexee/safebox/releases)
+[![Release](https://img.shields.io/badge/Release-v2.1.3-brightgreen.svg)](https://github.com/winexee/safebox/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.82+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
@@ -11,7 +11,7 @@
 
 SafeBox is a **Rust-powered**, **Bubblewrap**-based Linux **container (namespace)** desktop workspace designed to inspect untrusted files, browse in an ephemeral environment, and keep the host filesystem protected.
 
-**v2.1.2:** Moved/added `tint2`, `pcmanfm`, `xterm`, and `x11-xserver-utils` to `Depends`; prioritized `xterm` over `x-terminal-emulator` (`ptyxis`) in `guest-init`; and added an `autostart` fallback for `openbox-session`.
+**v2.1.3:** Forwarded host timezone (`/etc/localtime`, `/etc/timezone`, `TZ`), added `tint2` Terminal/Files buttons and auto-launched `xterm`, added GUI error dialog (`Adw.MessageDialog` + `Gtk.MessageDialog` fallback), fixed `tint2:` stderr log classification, and aligned Arch/Snap desktop helper dependencies.
 
 > ⚠️ **WARNING - Isolation Boundaries:** SafeBox is **NOT** a Virtual Machine (VM). It shares the host Linux kernel and does not provide hardware virtualization. GPU device nodes (`/dev/dri`, `/dev/nvidia*`) and the host `:0` X11 display are not passed through. Host Read-Only mode mounts selected system paths read-only and uses disposable `/home/safebox`, `/tmp`, `/var`, and `/run` directories inside Xephyr (`-nolisten tcp`).
 
@@ -52,14 +52,14 @@ SafeBox is a **Rust-powered**, **Bubblewrap**-based Linux **container (namespace
 
 Download the prebuilt `.deb` package directly for Ubuntu 24.04+ / Debian 13 (Trixie)+ (`amd64`):
 
-- **Download:** [`safebox_2.1.2-1_amd64.deb`](https://github.com/winexee/safebox/releases/download/v2.1.2/safebox_2.1.2-1_amd64.deb) · [`SHA256SUMS`](https://github.com/winexee/safebox/releases/download/v2.1.2/SHA256SUMS) · [All releases (`v2.1.2`)](https://github.com/winexee/safebox/releases/tag/v2.1.2)
+- **Download:** [`safebox_2.1.3-1_amd64.deb`](https://github.com/winexee/safebox/releases/download/v2.1.3/safebox_2.1.3-1_amd64.deb) · [`SHA256SUMS`](https://github.com/winexee/safebox/releases/download/v2.1.3/SHA256SUMS) · [All releases (`v2.1.3`)](https://github.com/winexee/safebox/releases/tag/v2.1.3)
 
 ```bash
 # (Optional) Verify SHA-256 integrity of the downloaded package:
 sha256sum -c SHA256SUMS
 
 # Install (automatically resolves required system dependencies):
-sudo apt install ./safebox_2.1.2-1_amd64.deb
+sudo apt install ./safebox_2.1.3-1_amd64.deb
 ```
 
 ### 1. Install Dependencies & Rust Toolchain (MSRV: Rust 1.82+)
@@ -134,7 +134,7 @@ cargo build --release --offline --locked --workspace
 shellcheck --severity=style usr/bin/safebox usr/share/safebox/guest-init usr/share/safebox/safebox-guest-blocker packaging/arch/update-checksum.sh
 shellcheck -s bash -e SC2034,SC2154,SC2164 packaging/arch/PKGBUILD
 python3 -m py_compile usr/share/safebox/safebox_gui.py usr/share/safebox/safebox_gui_state.py usr/share/safebox/safebox_diagnostics.py tests/test_safebox.py tests/test_sandbox_integration.py tests/check_version_consistency.py tests/gui_smoke.py
-python3 tests/check_version_consistency.py --tag v2.1.2
+python3 tests/check_version_consistency.py --tag v2.1.3
 env -u DISPLAY -u WAYLAND_DISPLAY python3 -m unittest discover -s tests -v
 NO_AT_BRIDGE=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- python3 tests/gui_smoke.py
 ```
