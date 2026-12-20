@@ -474,8 +474,10 @@ EOF
     chmod +x /tmp/.guest-session.sh
     run_guest_session /tmp/.guest-session.sh
 else
-    if ! run_guest_session "${session_command[@]}"; then
-        exit $?
+    guest_status=0
+    run_guest_session "${session_command[@]}" || guest_status=$?
+    if [ "$guest_status" -ne 0 ]; then
+        exit "$guest_status"
     fi
     if [ -f /tmp/.guest-panel-failed ]; then
         rm -f /tmp/.guest-panel-failed
