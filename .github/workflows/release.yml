@@ -86,8 +86,11 @@ jobs:
           rm -rf dist
           mkdir -p dist
           cp ../safebox_*.deb dist/
+          deb_file="$(find dist -maxdepth 1 -type f -name 'safebox_*.deb' ! -name 'safebox_latest_amd64.deb' -print -quit)"
+          test -n "$deb_file"
+          cp "$deb_file" dist/safebox_latest_amd64.deb
           cd dist
-          sha256sum *.deb > SHA256SUMS
+          sha256sum safebox_latest_amd64.deb > SHA256SUMS
           sha256sum -c SHA256SUMS
 
       - name: Publish GitHub Release
