@@ -17,7 +17,13 @@ override_dh_auto_test:
 override_dh_auto_install:
 	install -D -m 0755 target/release/safebox-core debian/safebox/usr/bin/safebox-core
 	install -D -m 0755 target/release/safebox-setup debian/safebox/usr/bin/safebox-setup
+	if [ -f usr/share/safebox/rootfs.squashfs ]; then \
+		install -D -m 0644 usr/share/safebox/rootfs.squashfs debian/safebox/usr/share/safebox/rootfs.squashfs; \
+	fi
 	dh_auto_install
+
+override_dh_builddeb:
+	dh_builddeb -- -Zzstd -z1
 
 override_dh_auto_clean:
 	cargo clean || true

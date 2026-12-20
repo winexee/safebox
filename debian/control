@@ -33,8 +33,9 @@ Depends: ${misc:Depends},
          xterm,
          x11-utils,
          x11-xserver-utils,
+         squashfuse | squashfs-tools,
          systemd
-Recommends: pulseaudio-utils | pipewire-pulse
+Recommends: squashfuse, squashfs-tools, pulseaudio-utils | pipewire-pulse
 Suggests: debootstrap
 Description: Namespace tabanlı izole konteyner masaüstü ortamı
  SafeBox; Bubblewrap, Xephyr ve Openbox/IceWM/XFCE/Cinnamon oturumlarını

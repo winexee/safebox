@@ -35,7 +35,15 @@ jobs:
             dpkg-dev \
             build-essential \
             cargo \
-            rustc
+            rustc \
+            mmdebstrap \
+            debootstrap \
+            debian-archive-keyring \
+            gpg \
+            gpgv \
+            python3 \
+            squashfs-tools \
+            ca-certificates
 
       - name: Set up stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -46,7 +54,10 @@ jobs:
       - name: Run Rust workspace tests
         run: cargo test --offline --locked --workspace
 
-      - name: Build Debian package
+      - name: Build embedded zero-Snap SquashFS RootFS
+        run: sudo ./scripts/build-rootfs.sh --comp zstd --output usr/share/safebox/rootfs.squashfs
+
+      - name: Build Debian package and verify 2 GiB GitHub Release limit
         run: |
           dpkg-buildpackage -us -uc -b
           deb_file="$(ls -1 ../safebox_*.deb | head -n 1)"
@@ -56,10 +67,19 @@ jobs:
             ./usr/bin/safebox-core \
             ./usr/bin/safebox-setup \
             ./usr/share/safebox/guest-init \
+            ./usr/share/safebox/safebox-wallpaper.png \
+            ./usr/share/safebox/rootfs.squashfs \
             ./usr/share/applications/safebox.desktop \
             ./usr/share/icons/hicolor/scalable/apps/safebox.svg; do
             grep -qF "$req" /tmp/safebox_release_contents.txt
           done
+          deb_bytes="$(stat -c '%s' "$deb_file")"
+          deb_mib="$((deb_bytes / (1024 * 1024)))"
+          echo "Built Debian package: $deb_file (${deb_mib} MiB / ${deb_bytes} bytes)"
+          if [ "$deb_bytes" -ge 2147483648 ]; then
+            echo "ERROR: $deb_file (${deb_mib} MiB) exceeds the 2 GiB GitHub Release asset limit!" >&2
+            exit 1
+          fi
 
       - name: Collect package and generate checksums
         run: |
