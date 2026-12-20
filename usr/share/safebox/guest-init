@@ -344,6 +344,8 @@ XRES
     openbox_startup="/tmp/.guest-openbox-startup.sh"
     {
         printf '%s\n' '#!/usr/bin/env bash'
+        # This is literal startup-script content; $HOME must expand in the guest session, not now.
+        # shellcheck disable=SC2016
         printf '%s\n' 'if [ -r "$HOME/.Xresources" ] && command -v xrdb >/dev/null 2>&1; then xrdb -merge "$HOME/.Xresources" >/dev/null 2>&1 || true; fi'
         if command -v xsetroot >/dev/null 2>&1; then
             wallpaper_path="$HOME/.local/share/safebox-wallpaper.xbm"
@@ -477,7 +479,7 @@ if mkdir -p /var/tmp 2>/dev/null; then
 fi
 mkdir -p /home/safebox/Desktop /home/safebox/Downloads /home/safebox/Documents /home/safebox/.config
 if [ -d /etc/skel ]; then
-    cp -rn /etc/skel/. /home/safebox/ 2>/dev/null || true
+    cp -Rn /etc/skel/. /home/safebox/ 2>/dev/null || true
     chmod -R u+rwX /home/safebox/.config 2>/dev/null || true
 fi
 if [ "$selected_desktop" = "xfce" ]; then
