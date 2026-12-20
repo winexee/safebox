@@ -479,7 +479,7 @@ if mkdir -p /var/tmp 2>/dev/null; then
 fi
 mkdir -p /home/safebox/Desktop /home/safebox/Downloads /home/safebox/Documents /home/safebox/.config
 if [ -d /etc/skel ]; then
-    cp -rn /etc/skel/. /home/safebox/ 2>/dev/null || true
+    cp -Rn /etc/skel/. /home/safebox/ 2>/dev/null || true
     chmod -R u+rwX /home/safebox/.config 2>/dev/null || true
 fi
 if [ "$selected_desktop" = "xfce" ]; then
