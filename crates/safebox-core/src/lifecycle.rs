@@ -238,13 +238,7 @@ fn classify_stderr_line(
             return StderrLevel::Info;
         }
         let is_error = [
-            "error",
-            "fatal",
-            "failed",
-            "cannot",
-            "couldn't",
-            "segfault",
-            "abort",
+            "error", "fatal", "failed", "cannot", "couldn't", "segfault", "abort",
         ]
         .iter()
         .any(|needle| lower.contains(needle));
@@ -2187,11 +2181,7 @@ mod tests {
             StderrLevel::Error
         );
         assert_eq!(
-            classify_stderr_line(
-                "systemd-run",
-                "tint2: panel items: PPTSC",
-                &mut in_xkb,
-            ),
+            classify_stderr_line("systemd-run", "tint2: panel items: PPTSC", &mut in_xkb,),
             StderrLevel::Info
         );
         assert_eq!(

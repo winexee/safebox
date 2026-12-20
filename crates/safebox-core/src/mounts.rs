@@ -256,7 +256,12 @@ pub(crate) fn build_bwrap_args(
                 let host_tz = Path::new("/etc").join(tz_entry);
                 if let Ok(resolved) = fs::canonicalize(&host_tz) {
                     if resolved.is_file() {
-                        push_bind(&mut args, "--ro-bind", &resolved, &format!("/etc/{tz_entry}"));
+                        push_bind(
+                            &mut args,
+                            "--ro-bind",
+                            &resolved,
+                            &format!("/etc/{tz_entry}"),
+                        );
                     }
                 }
             }
@@ -270,14 +275,6 @@ pub(crate) fn build_bwrap_args(
                     &cfg.share_dir.join("guest-etc").join(f),
                     &format!("/etc/{f}"),
                 );
-            }
-            for tz_entry in ["localtime", "timezone"] {
-                let host_tz = Path::new("/etc").join(tz_entry);
-                if let Ok(resolved) = fs::canonicalize(&host_tz) {
-                    if resolved.is_file() {
-                        push_bind(&mut args, "--ro-bind", &resolved, &format!("/etc/{tz_entry}"));
-                    }
-                }
             }
         }
     }
