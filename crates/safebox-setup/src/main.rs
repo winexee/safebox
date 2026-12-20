@@ -2277,6 +2277,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("safebox_setup_lock_{}", process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
         let rootfs = tmp.join("rootfs");
 
         let first = SetupLock::acquire(&rootfs).expect("first lock should be acquired");
@@ -2416,6 +2417,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("safebox_setup_rollback_{}", process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
 
         let rootfs = tmp.join("rootfs");
         let rootfs_tmp = companion_path(&rootfs, ".tmp");
@@ -2423,10 +2425,22 @@ mod tests {
 
         // Simulate a failed upgrade after .old backup was taken and .tmp was partially populated
         fs::create_dir_all(&rootfs_old).unwrap();
+        fs::set_permissions(&rootfs_old, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(rootfs_old.join(".safebox-rootfs-complete"), b"old-backup").unwrap();
+        fs::set_permissions(
+            rootfs_old.join(".safebox-rootfs-complete"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
         fs::create_dir_all(&rootfs_tmp).unwrap();
+        fs::set_permissions(&rootfs_tmp, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(rootfs_tmp.join("partial"), b"incomplete").unwrap();
         fs::write(rootfs_tmp.join(IN_PROGRESS_MARKER), b"").unwrap();
+        fs::set_permissions(
+            rootfs_tmp.join(IN_PROGRESS_MARKER),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
 
         {
             let mut guard = SetupGuard::new(rootfs.clone());
@@ -2517,9 +2531,11 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("safebox_setup_unmarked_{}", process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
 
         let target = tmp.join("user_data");
         fs::create_dir_all(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
         let keep_file = target.join("important.txt");
         fs::write(&keep_file, b"do not delete").unwrap();
 
@@ -2533,13 +2549,20 @@ mod tests {
         // Empty directory is safe to remove
         let empty_dir = tmp.join("empty_dir");
         fs::create_dir_all(&empty_dir).unwrap();
+        fs::set_permissions(&empty_dir, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(remove_incomplete_target_dir(&empty_dir).is_ok());
         assert!(!empty_dir.exists());
 
         // Directory with SafeBox in-progress marker is safe to remove
         let marked_dir = tmp.join("marked_dir");
         fs::create_dir_all(&marked_dir).unwrap();
+        fs::set_permissions(&marked_dir, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(marked_dir.join(IN_PROGRESS_MARKER), b"").unwrap();
+        fs::set_permissions(
+            marked_dir.join(IN_PROGRESS_MARKER),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
         fs::write(marked_dir.join("partial"), b"1").unwrap();
         assert!(remove_incomplete_target_dir(&marked_dir).is_ok());
         assert!(!marked_dir.exists());

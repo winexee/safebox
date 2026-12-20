@@ -12,7 +12,16 @@ from dataclasses import dataclass
 
 
 RAM_LIMITS = (1, 2, 3, 4, 6, 8)
-RESOLUTIONS = ("1024x768", "1280x720", "1366x768", "1600x900", "1920x1080")
+RESOLUTIONS = (
+    "800x600",
+    "1024x600",
+    "1024x768",
+    "1280x600",
+    "1280x720",
+    "1366x768",
+    "1600x900",
+    "1920x1080",
+)
 SANDBOX_MODES = ("host", "rootfs")
 DESKTOP_ENVIRONMENTS = ("auto", "openbox", "icewm", "xfce", "cinnamon")
 SECURITY_PROFILES = ("strict", "balanced", "dev")
@@ -224,6 +233,7 @@ TRANSLATIONS = {
         "console_invalid_command": "Invalid command. Type 'help' to see available commands.",
         "start_select_resources": "[ERROR] Please select RAM, CPU, and resolution.",
         "start_launching_log": "[STARTING] Mode={mode}, Desktop={desktop}, RAM={ram}GB, CPU={cpu}, Display={res}, Seccomp={seccomp}...",
+        "resolution_adjusted": "Screen workarea limited the sandbox display from {requested} to {actual}.",
         "engine_launch_failed": "[ERROR] Could not start safebox-core: {error}",
         "sandbox_closed_log": "[CLOSED] Sandbox session terminated.",
         "sandbox_already_running_log": "[WARN] SafeBox is already running. Concurrent sessions are not allowed.",
@@ -234,6 +244,7 @@ TRANSLATIONS = {
         "sandbox_error_dialog_title": "SafeBox could not start",
         "sandbox_error_dialog_body": "The sandbox exited unexpectedly (exit code: {code}).\n\n{detail}",
         "sandbox_error_dialog_no_detail": "Check the session log for more details.",
+        "sandbox_error_dialog_log_read_failed": "Could not read the engine log: {error}",
         "close": "Close",
     },
     "tr": {
@@ -422,6 +433,7 @@ TRANSLATIONS = {
         "console_invalid_command": "Geçersiz komut. Komutları görmek için 'help' yazın.",
         "start_select_resources": "[HATA] Lütfen RAM, CPU ve çözünürlük seçin.",
         "start_launching_log": "[BAŞLATILIYOR] Mod={mode}, Masaüstü={desktop}, RAM={ram}GB, CPU={cpu}, Ekran={res}, Seccomp={seccomp}...",
+        "resolution_adjusted": "Ekran çalışma alanı, sanal masaüstünü {requested} boyutundan {actual} boyutuna sınırladı.",
         "engine_launch_failed": "[HATA] Engine başlatılamadı: {error}",
         "sandbox_closed_log": "[KAPANDI] Sanal alan sonlandırıldı.",
         "sandbox_already_running_log": "[UYARI] SafeBox zaten çalışıyor. Aynı anda birden fazla oturum açılamaz.",
@@ -432,6 +444,7 @@ TRANSLATIONS = {
         "sandbox_error_dialog_title": "SafeBox başlatılamadı",
         "sandbox_error_dialog_body": "Sanal alan beklenmedik şekilde sonlandı (Hata kodu: {code}).\n\n{detail}",
         "sandbox_error_dialog_no_detail": "Ayrıntılar için oturum günlüğünü kontrol edin.",
+        "sandbox_error_dialog_log_read_failed": "Engine günlüğü okunamadı: {error}",
         "close": "Kapat",
     },
 }
@@ -443,12 +456,79 @@ def default_user_settings():
         "language": "tr",
         "theme": "system",
         "cpu_limit": max(1, allowed_cpu_count() // 2),
-        "ram_limit": 4,
-        "resolution": "1366x768",
+        "ram_limit": min(4, max(available_ram_limits())),
+        "resolution": "1280x600",
         "sandbox_mode": "host",
         "desktop_environment": "auto",
         "watchdog_enabled": True,
     }
+
+
+def available_resolutions(workarea_width, workarea_height):
+    """Return launcher modes that fit the host workarea and Xephyr frame."""
+    try:
+        max_width = max(800, int(workarea_width) - 16)
+        max_height = max(600, int(workarea_height) - 36)
+    except (TypeError, ValueError):
+        return RESOLUTIONS
+    return tuple(
+        resolution
+        for resolution in RESOLUTIONS
+        if (
+            int(resolution.split("x", 1)[0]) <= max_width
+            and int(resolution.split("x", 1)[1]) <= max_height
+        )
+    )
+
+
+def fit_resolution_to_workarea(resolution, workarea_width, workarea_height):
+    """Keep the requested Xephyr size within the host workarea and window frame."""
+    try:
+        requested_width, requested_height = (
+            int(part) for part in resolution.lower().split("x", 1)
+        )
+    except (AttributeError, TypeError, ValueError):
+        requested_width, requested_height = float("inf"), float("inf")
+    candidates = [
+        tuple(int(part) for part in candidate.split("x", 1))
+        for candidate in available_resolutions(workarea_width, workarea_height)
+        if (
+            int(candidate.split("x", 1)[0]) <= requested_width
+            and int(candidate.split("x", 1)[1]) <= requested_height
+        )
+    ]
+    if not candidates:
+        candidates = [
+            tuple(int(part) for part in candidate.split("x", 1))
+            for candidate in available_resolutions(workarea_width, workarea_height)
+        ]
+    if not candidates:
+        return "800x600"
+    width, height = max(candidates, key=lambda size: size[0] * size[1])
+    return f"{width}x{height}"
+
+
+def total_memory_bytes(meminfo_path="/proc/meminfo"):
+    """Read host RAM from MemTotal, returning None when it cannot be determined."""
+    try:
+        with open(meminfo_path, "r", encoding="ascii") as meminfo:
+            for line in meminfo:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def available_ram_limits(memory_bytes=None):
+    """Keep RAM choices below host total memory with a 1 GiB host reserve."""
+    if memory_bytes is None:
+        memory_bytes = total_memory_bytes()
+    if not isinstance(memory_bytes, int) or memory_bytes <= 0:
+        return RAM_LIMITS
+    total_gib = memory_bytes // (1024**3)
+    max_sandbox_gib = max(1, total_gib - 1)
+    return tuple(limit for limit in RAM_LIMITS if limit <= max_sandbox_gib)
 
 
 def _settings_path(config_home=None):
@@ -482,7 +562,7 @@ def _validated_settings(settings):
         cpu_limit = defaults["cpu_limit"]
     if isinstance(ram_limit, bool) or not isinstance(ram_limit, int):
         ram_limit = defaults["ram_limit"]
-    if ram_limit not in RAM_LIMITS:
+    if ram_limit not in available_ram_limits():
         ram_limit = defaults["ram_limit"]
     if resolution not in RESOLUTIONS:
         resolution = defaults["resolution"]
@@ -759,11 +839,12 @@ def cpu_list_count(spec):
 
 
 def allowed_cpu_count():
+    host_count = os.cpu_count() or multiprocessing.cpu_count() or 1
     if hasattr(os, "sched_getaffinity"):
         try:
             allowed = os.sched_getaffinity(0)
             if allowed:
-                return len(allowed)
+                return min(host_count, len(allowed))
         except (AttributeError, OSError):
             pass
     try:
@@ -778,7 +859,7 @@ def allowed_cpu_count():
             )
     except OSError:
         spec = ""
-    return cpu_list_count(spec) or multiprocessing.cpu_count() or 1
+    return min(host_count, cpu_list_count(spec) or host_count)
 
 
 def get_app_version(metadata_paths=None):

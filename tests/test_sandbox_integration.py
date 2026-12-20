@@ -45,6 +45,15 @@ def bwrap_userns_available():
             "/dev",
             "--proc",
             "/proc",
+            bwrap,
+            "--unshare-user",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
             "/bin/true",
         ],
         capture_output=True,
@@ -52,7 +61,8 @@ def bwrap_userns_available():
     )
     if res.returncode == 0:
         return True, None
-    return False, (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+    reason = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+    return False, f"nested user namespaces unavailable: {reason}"
 
 
 def require_bwrap_or_skip(testcase):
@@ -225,7 +235,22 @@ def build_minimal_dbus_rootfs(rootfs):
         os.unlink(sh_link)
     os.symlink("/bin/bash", sh_link)
 
-    for tool in ("env", "mkdir", "cp", "chmod", "cat", "sed", "head", "sleep", "dbus-daemon", "dbus-run-session"):
+    for tool in (
+        "env",
+        "mkdir",
+        "cp",
+        "chmod",
+        "cat",
+        "sed",
+        "head",
+        "sleep",
+        "mktemp",
+        "ln",
+        "rm",
+        "grep",
+        "dbus-daemon",
+        "dbus-run-session",
+    ):
         src = shutil.which(tool)
         if src:
             target = f"/usr/bin/{tool}" if tool in ("env", "dbus-daemon", "dbus-run-session") else f"/bin/{tool}"
@@ -431,6 +456,29 @@ class TestSafeBoxSandboxIntegration(unittest.TestCase):
             compile_mock_xephyr(os.path.join(mock_bin, "Xephyr"))
             setup_mock_systemd_wrappers(mock_bin)
 
+            alternate_rc = os.path.join(rootfs, "usr/share/openbox/rc.xml")
+            os.makedirs(os.path.dirname(alternate_rc), exist_ok=True)
+            with open(alternate_rc, "w", encoding="utf-8") as rc_file:
+                rc_file.write("<openbox_config>\n  debian-menu.xml\n</openbox_config>\n")
+            for command in ("xterm", "pcmanfm"):
+                write_executable(
+                    os.path.join(rootfs, "usr/bin", command),
+                    "#!/bin/sh\nprintf '%s:%s\\n' \"${0##*/}\" \"$*\" >> \"$HOME/.apps-menu-actions\"\n",
+                )
+            write_executable(
+                os.path.join(rootfs, "usr/bin/tint2"),
+                "#!/bin/sh\nexit 0\n",
+            )
+            write_executable(
+                os.path.join(rootfs, "usr/bin/cinnamon-session"),
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$HOME/.cinnamon-session-args\"\n",
+            )
+            write_executable(
+                os.path.join(rootfs, "usr/bin/xmessage"),
+                "#!/bin/sh\nprintf '%s\\n' \"$SAFEBOX_TEST_CHOICE\"\n"
+                "exit \"$SAFEBOX_TEST_EXIT\"\n",
+            )
+
             ob_stub = os.path.join(rootfs, "usr/bin/openbox-session")
             write_executable(
                 ob_stub,
@@ -438,6 +486,29 @@ class TestSafeBoxSandboxIntegration(unittest.TestCase):
                 "[ -n \"$DBUS_SESSION_BUS_ADDRESS\" ] || exit 11\n"
                 "[ \"$XDG_CURRENT_DESKTOP\" = \"Openbox\" ] || exit 12\n"
                 "[ -f \"$HOME/.config/openbox/menu.xml\" ] || exit 13\n"
+                "[ -f \"$HOME/.config/openbox/rc.xml\" ] || exit 15\n"
+                "! grep -q debian-menu.xml \"$HOME/.config/openbox/rc.xml\" || exit 16\n"
+                "[ -f \"$HOME/.config/libfm/libfm.conf\" ] || exit 17\n"
+                "[ -f \"$HOME/.config/tint2/tint2rc\" ] || exit 18\n"
+                "[ -x \"$HOME/.local/bin/safebox-apps-menu\" ] || exit 23\n"
+                "grep -q '^panel_items = PPPTSC$' \"$HOME/.config/tint2/tint2rc\" || exit 24\n"
+                "grep -q '^panel_position = top center horizontal$' \"$HOME/.config/tint2/tint2rc\" || exit 25\n"
+                "grep -q '^time1_format = %H:%M %z$' \"$HOME/.config/tint2/tint2rc\" || exit 26\n"
+                "grep -q '^button_text = Apps$' \"$HOME/.config/tint2/tint2rc\" || exit 27\n"
+                "grep -q 'safebox-apps-menu' \"$HOME/.config/tint2/tint2rc\" || exit 28\n"
+                "grep -q 'button_lclick_command = .*\\/xterm' \"$HOME/.config/tint2/tint2rc\" || exit 19\n"
+                "grep -q 'button_lclick_command = .*\\/pcmanfm' \"$HOME/.config/tint2/tint2rc\" || exit 20\n"
+                "grep -q '^panel_size = 100% 34$' \"$HOME/.config/tint2/tint2rc\" || exit 21\n"
+                "grep -q '^task_maximum_size = 100 28$' \"$HOME/.config/tint2/tint2rc\" || exit 22\n"
+                "grep -q 'safebox-wallpaper.xbm' /tmp/.guest-openbox-startup.sh || exit 29\n"
+                "grep -q 'xsetroot -solid \"#1e1e2e\"' /tmp/.guest-openbox-startup.sh || exit 30\n"
+                "SAFEBOX_TEST_CHOICE=Applications SAFEBOX_TEST_EXIT=1 \"$HOME/.local/bin/safebox-apps-menu\" || exit 31\n"
+                "SAFEBOX_TEST_CHOICE=Terminal SAFEBOX_TEST_EXIT=2 \"$HOME/.local/bin/safebox-apps-menu\" || exit 32\n"
+                "SAFEBOX_TEST_CHOICE=Files SAFEBOX_TEST_EXIT=3 \"$HOME/.local/bin/safebox-apps-menu\" || exit 33\n"
+                "SAFEBOX_TEST_CHOICE=Close SAFEBOX_TEST_EXIT=0 \"$HOME/.local/bin/safebox-apps-menu\" || exit 34\n"
+                "grep -qx 'pcmanfm:/usr/share/applications' \"$HOME/.apps-menu-actions\" || exit 35\n"
+                "grep -qx 'xterm:' \"$HOME/.apps-menu-actions\" || exit 36\n"
+                "grep -qx 'pcmanfm:' \"$HOME/.apps-menu-actions\" || exit 37\n"
                 "[ ! -e \"$HOME/Desktop/share.desktop\" ] || exit 14\n"
                 "echo \"PY_GUEST_OPENBOX_OK\"\n"
                 "exit 0\n",
@@ -454,6 +525,21 @@ class TestSafeBoxSandboxIntegration(unittest.TestCase):
             self.assertEqual(res.returncode, 0, f"stderr={res.stderr}\nlog={log_text}")
             self.assertIn("PY_GUEST_OPENBOX_OK", log_text)
 
+            auto_cmd = (
+                f"\"{self.core}\" --mode rootfs --desktop auto "
+                f"--rootfs \"{rootfs}\" --share-dir \"{share_dir}\" 2 1 1280x720 0 0 0 1"
+            )
+            auto_res = run_in_bwrap_tmpfs(
+                td, os.path.dirname(self.core), home, xdg, f"{mock_bin}:/usr/bin:/bin", auto_cmd
+            )
+            self.assertEqual(
+                auto_res.returncode,
+                0,
+                f"RootFS auto desktop should prefer Cinnamon: stderr={auto_res.stderr}",
+            )
+            with open(os.path.join(home, ".cinnamon-session-args"), encoding="utf-8") as args_file:
+                self.assertEqual(args_file.read().strip(), "--session cinnamon2d")
+
             write_executable(ob_stub, "#!/bin/sh\necho FORCED_FAIL\nexit 37\n")
             res_fail = run_in_bwrap_tmpfs(
                 td, os.path.dirname(self.core), home, xdg, f"{mock_bin}:/usr/bin:/bin", cmd
@@ -462,6 +548,28 @@ class TestSafeBoxSandboxIntegration(unittest.TestCase):
             with open(os.path.join(home, ".local/share/safebox/safebox-engine.log"), encoding="utf-8") as lf:
                 fail_log = lf.read()
             self.assertTrue("exit code 37" in fail_log or "Hata Kodu: 37" in fail_log, fail_log)
+
+            write_executable(
+                os.path.join(rootfs, "usr/bin/openbox"),
+                "#!/bin/sh\n"
+                "if [ \"$1\" = \"--exit\" ]; then\n"
+                "  kill -TERM \"$(cat /tmp/.guest-openbox-pid)\" 2>/dev/null || true\n"
+                "  exit 0\n"
+                "fi\n"
+                "printf '%s\\n' \"$$\" > /tmp/.guest-openbox-pid\n"
+                "\"$3\"\n"
+                "exec sleep 5\n",
+            )
+            write_executable(
+                os.path.join(rootfs, "usr/bin/tint2"), "#!/bin/sh\nexit 0\n"
+            )
+            panel_fail = run_in_bwrap_tmpfs(
+                td, os.path.dirname(self.core), home, xdg, f"{mock_bin}:/usr/bin:/bin", cmd
+            )
+            self.assertEqual(panel_fail.returncode, 107, panel_fail.stderr)
+            panel_log = os.path.join(home, ".local/share/safebox/safebox-engine.log")
+            with open(panel_log, encoding="utf-8") as engine_log:
+                self.assertIn("Panel", engine_log.read())
 
     def test_real_bwrap_seccomp_isolation_import_and_xephyr_crash(self):
         require_bwrap_or_skip(self)

@@ -14,11 +14,13 @@ import time
 
 from safebox_diagnostics import run_diagnostics
 from safebox_gui_state import (
+    fit_resolution_to_workarea,
     ACTIVE_POLL_INTERVAL_SECONDS,
+    available_ram_limits,
+    available_resolutions,
     DEFAULT_PERMISSIONS,
     DESKTOP_ENVIRONMENTS,
     IDLE_POLL_INTERVAL_SECONDS,
-    RAM_LIMITS,
     RESOLUTIONS,
     SECURITY_PROFILES,
     SANDBOX_MODES,
@@ -47,7 +49,10 @@ _cpu_list_count = cpu_list_count
 _allowed_cpu_count = allowed_cpu_count
 get_runtime_dir = runtime_dir
 _GTK = None
-_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_MAX_ERROR_LINE_CHARS = 512
+_MAX_ENGINE_LOG_BYTES = 64 * 1024
 
 APP_CSS = """
 window.safebox-main, window.safebox-main.background { background-color: @window_bg_color; color: @window_fg_color; }
@@ -88,6 +93,35 @@ def is_error_log_line(message, is_error=False):
     return bool(is_error) or stripped.startswith(
         ("[HATA]", "[ERROR]", "[STDERR]", "✗")
     )
+
+
+def safe_display_text(value, max_chars=_MAX_ERROR_LINE_CHARS):
+    """Strip terminal controls and bound untrusted process output for display."""
+    text = _CONTROL_RE.sub("", _ANSI_RE.sub("", str(value))).strip()
+    if len(text) > max_chars:
+        return text[: max_chars - 1] + "…"
+    return text
+
+
+def read_recent_engine_log(path, max_bytes=_MAX_ENGINE_LOG_BYTES):
+    """Read only the tail of the current engine log, returning lines and any read error."""
+    try:
+        with open(path, "rb") as engine_log:
+            engine_log.seek(0, os.SEEK_END)
+            end = engine_log.tell()
+            start = max(0, end - max_bytes)
+            engine_log.seek(start)
+            content = engine_log.read(max_bytes)
+        if start:
+            content = content.split(b"\n", 1)[-1]
+        lines = content.decode("utf-8", errors="replace").splitlines()
+        last_session_idx = 0
+        for idx, line in enumerate(lines):
+            if line.startswith("=== ["):
+                last_session_idx = idx
+        return lines[last_session_idx:], None
+    except OSError as error:
+        return [], safe_display_text(error)
 
 
 class SafeBoxGUI:
@@ -136,6 +170,7 @@ class SafeBoxGUI:
         self.window.set_default_size(1040, 720)
         self.window.set_title(f"SafeBox {self.version}")
         self.window.connect("close-request", self._on_window_close_request)
+        self.screen_workarea = self._host_screen_workarea()
 
         Adw.StyleManager.get_default().set_color_scheme(
             (
@@ -359,18 +394,26 @@ class SafeBoxGUI:
         self.cpu_combo.set_digits(0)
         self.cpu_combo.connect("notify::value", self._on_resource_setting_changed)
         resources.add(self.cpu_combo)
+        self.ram_limits = available_ram_limits()
+        if self.user_settings["ram_limit"] not in self.ram_limits:
+            self.user_settings["ram_limit"] = max(self.ram_limits)
         self.ram_combo = self._combo_row(
             resources,
             "memory",
-            [f"{limit} GB" for limit in RAM_LIMITS],
-            RAM_LIMITS.index(self.user_settings["ram_limit"]),
+            [f"{limit} GB" for limit in self.ram_limits],
+            self.ram_limits.index(self.user_settings["ram_limit"]),
         )
         self.ram_combo.connect("notify::selected", self._on_resource_setting_changed)
+        self.resolutions = available_resolutions(*self.screen_workarea)
+        if not self.resolutions:
+            self.resolutions = ("800x600",)
+        if self.user_settings["resolution"] not in self.resolutions:
+            self.user_settings["resolution"] = self.resolutions[-1]
         self.res_combo = self._combo_row(
             resources,
             "resolution",
-            list(RESOLUTIONS),
-            RESOLUTIONS.index(self.user_settings["resolution"]),
+            list(self.resolutions),
+            self.resolutions.index(self.user_settings["resolution"]),
         )
         self.res_combo.connect("notify::selected", self._on_resource_setting_changed)
 
@@ -630,7 +673,7 @@ class SafeBoxGUI:
             ("version", self.version),
             ("about_architecture", "Rust + Bubblewrap + GTK4/Libadwaita"),
             ("about_license", "MIT"),
-            ("about_developer", "Mehmet Akif Şahin / winexee"),
+            ("about_developer", "Mehmet Akif / winexee"),
         ):
             row = self.Adw.ActionRow()
             self._bind(row, "set_title", title_key)
@@ -1459,6 +1502,48 @@ class SafeBoxGUI:
                 time.sleep(0.1)
         return None
 
+    def _fit_sandbox_resolution(self, requested):
+        return fit_resolution_to_workarea(requested, *self.screen_workarea)
+
+    def _host_screen_workarea(self):
+        monitor_size = None
+        try:
+            display = self.Gdk.Display.get_default()
+            monitors = display.get_monitors() if display is not None else None
+            if monitors is not None and monitors.get_n_items():
+                geometry = monitors.get_item(0).get_geometry()
+                monitor_size = (geometry.width, geometry.height)
+        except (AttributeError, RuntimeError):
+            pass
+
+        workarea = None
+        try:
+            result = subprocess.run(
+                ["xprop", "-root", "_NET_WORKAREA"],
+                capture_output=True,
+                text=True,
+                timeout=1,
+            )
+            match = re.search(
+                r"=\s*-?\d+,\s*-?\d+,\s*(\d+),\s*(\d+)",
+                result.stdout,
+            )
+            if result.returncode == 0 and match:
+                workarea = (int(match.group(1)), int(match.group(2)))
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+        if monitor_size and workarea:
+            return (min(monitor_size[0], workarea[0]), min(monitor_size[1], workarea[1]))
+        if workarea:
+            return workarea
+        if monitor_size:
+            return (max(800, monitor_size[0] - 32), max(600, monitor_size[1] - 132))
+        return (
+            max(int(resolution.split("x", 1)[0]) for resolution in RESOLUTIONS),
+            max(int(resolution.split("x", 1)[1]) for resolution in RESOLUTIONS),
+        )
+
     def on_run_command(self, widget):
         raw_cmd = self.cmd_entry.get_text().strip()
         self.cmd_entry.set_text("")
@@ -1711,10 +1796,20 @@ class SafeBoxGUI:
             return
         ram_text = self._combo_value(self.ram_combo)
         cpu_text = str(int(self.cpu_combo.get_value()))
-        res = self._combo_value(self.res_combo)
+        requested_res = self._combo_value(self.res_combo)
+        res = self._fit_sandbox_resolution(requested_res)
         if not ram_text or not cpu_text or not res:
             self.append_log(translate(self.language, "start_select_resources"), is_error=True)
             return
+        if res != requested_res:
+            self.append_log(
+                translate(
+                    self.language,
+                    "resolution_adjusted",
+                    requested=requested_res,
+                    actual=res,
+                )
+            )
 
         ram = ram_text.split()[0]
         cpu = cpu_text.split()[0]
@@ -1839,18 +1934,7 @@ class SafeBoxGUI:
             self._busy_importing = False
             self._update_status_labels()
             self.append_log(translate(self.language, "sandbox_rootfs_missing_log"), is_error=True)
-            dialog = self.Adw.MessageDialog.new(
-                self.window,
-                translate(self.language, "rootfs_dialog_title"),
-                translate(self.language, "rootfs_dialog_body"),
-            )
-            dialog.add_response("cancel", translate(self.language, "cancel"))
-            dialog.add_response("setup", translate(self.language, "install"))
-            dialog.set_response_appearance("setup", self.Adw.ResponseAppearance.SUGGESTED)
-            dialog.set_default_response("setup")
-            dialog.set_close_response("cancel")
-            dialog.connect("response", self._on_rootfs_dialog_response)
-            dialog.present()
+            self._show_rootfs_dialog()
             return
 
         self.btn_start.set_sensitive(True)
@@ -1860,18 +1944,16 @@ class SafeBoxGUI:
         self.refresh_status()
         # Son oturum logunu önce oku; 107 çıkış kodu cgroup dışı bwrap/AppArmor/D-Bus/oturum hatalarını da kapsar.
         log_path = os.path.expanduser("~/.local/share/safebox/safebox-engine.log")
-        recent_lines = []
-        if os.path.exists(log_path):
-            try:
-                with open(log_path, "r", encoding="utf-8") as f:
-                    lines = f.readlines()
-                last_session_idx = 0
-                for idx, line in enumerate(lines):
-                    if line.startswith("=== ["):
-                        last_session_idx = idx
-                recent_lines = lines[last_session_idx:]
-            except Exception:
-                recent_lines = []
+        recent_lines, log_read_error = read_recent_engine_log(log_path)
+        if log_read_error:
+            self.append_log(
+                translate(
+                    self.language,
+                    "sandbox_error_dialog_log_read_failed",
+                    error=log_read_error,
+                ),
+                is_error=True,
+            )
 
         if returncode == 107:
             recent_lower = "\n".join(recent_lines).lower()
@@ -1907,30 +1989,80 @@ class SafeBoxGUI:
         error_lines = []
         if recent_lines:
             error_lines = [
-                line.strip()
+                safe_display_text(line)
                 for line in recent_lines
-                if "bwrap:" in line
-                or "failed to exec" in line
-                or "[HATA]" in line
-                or "[ERROR]" in line
+                if any(
+                    marker in line.lower()
+                    for marker in (
+                        "bwrap:",
+                        "failed to exec",
+                        "[hata]",
+                        "[error]",
+                        "segfault",
+                        "cannot",
+                    )
+                )
             ]
             if error_lines:
                 self.append_log(translate(self.language, "sandbox_error_details_header"))
                 for el in error_lines[-3:]:
                     self.append_log(el, is_error=True)
                 self.append_log("-------------------")
+        elif log_read_error:
+            error_lines = [log_read_error]
 
         self._show_sandbox_error_dialog(returncode, error_lines)
+
+    def _show_rootfs_dialog(self):
+        title = translate(self.language, "rootfs_dialog_title")
+        body = translate(self.language, "rootfs_dialog_body")
+        if hasattr(self.Adw, "MessageDialog"):
+            dialog = self.Adw.MessageDialog.new(self.window, title, body)
+            dialog.add_response("cancel", translate(self.language, "cancel"))
+            dialog.add_response("setup", translate(self.language, "install"))
+            dialog.set_response_appearance(
+                "setup", self.Adw.ResponseAppearance.SUGGESTED
+            )
+            dialog.set_default_response("setup")
+            dialog.set_close_response("cancel")
+            dialog.connect("response", self._on_rootfs_dialog_response)
+        elif hasattr(self.Gtk, "MessageDialog"):
+            dialog = self.Gtk.MessageDialog(
+                transient_for=self.window,
+                modal=True,
+                message_type=self.Gtk.MessageType.ERROR,
+                buttons=self.Gtk.ButtonsType.NONE,
+                text=title,
+                secondary_text=body,
+            )
+            dialog.add_button(
+                translate(self.language, "cancel"), self.Gtk.ResponseType.CANCEL
+            )
+            dialog.add_button(
+                translate(self.language, "install"), self.Gtk.ResponseType.ACCEPT
+            )
+
+            def on_response(message_dialog, response):
+                message_dialog.destroy()
+                choice = "setup" if response == self.Gtk.ResponseType.ACCEPT else "cancel"
+                self._on_rootfs_dialog_response(message_dialog, choice)
+
+            dialog.connect("response", on_response)
+        else:
+            self.append_log(safe_display_text(body), is_error=True)
+            return
+        dialog.present()
 
     def _show_sandbox_error_dialog(self, returncode, error_lines):
         window = getattr(self, "window", None)
         if window is None:
             return
         detail = (
-            "\n".join(error_lines[-3:])
+            "\n".join(safe_display_text(line) for line in error_lines[-3:])
             if error_lines
             else translate(self.language, "sandbox_error_dialog_no_detail")
         )
+        detail = safe_display_text(detail, max_chars=1600)
         title = translate(self.language, "sandbox_error_dialog_title")
         body = translate(
             self.language,
@@ -1955,6 +2087,8 @@ class SafeBoxGUI:
             )
             dialog.connect("response", lambda d, *_args: d.destroy())
             dialog.present()
+        else:
+            self.append_log(safe_display_text(body, max_chars=1600), is_error=True)
 
     def _on_rootfs_dialog_response(self, dialog, response):
         if response != "setup":

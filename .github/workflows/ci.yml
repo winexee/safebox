@@ -62,11 +62,14 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Fetch locked Cargo dependencies
+        run: cargo fetch --locked
+
       - name: Run Rust formatting check
-        run: cargo fmt --check
+        run: cargo fmt --all -- --check
 
       - name: Run Rust clippy lints
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --offline --locked -- -D warnings
 
       - name: Enable unprivileged user namespaces where AppArmor restricts them
         run: |
@@ -102,6 +105,13 @@ jobs:
 
       - name: Run shellcheck
         run: |
+          for script in \
+            usr/bin/safebox \
+            usr/share/safebox/guest-init \
+            usr/share/safebox/safebox-guest-blocker \
+            packaging/arch/update-checksum.sh; do
+            bash -n "$script"
+          done
           shellcheck --severity=style \
             usr/bin/safebox \
             usr/share/safebox/guest-init \
@@ -242,11 +252,14 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Fetch locked Cargo dependencies
+        run: cargo fetch --locked
+
       - name: Run Rust formatting check
-        run: cargo fmt --check
+        run: cargo fmt --all -- --check
 
       - name: Run Rust clippy lints
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --offline --locked -- -D warnings
 
       - name: Probe container capabilities and run Rust workspace tests
         run: |
@@ -280,6 +293,13 @@ jobs:
 
       - name: Run shellcheck
         run: |
+          for script in \
+            usr/bin/safebox \
+            usr/share/safebox/guest-init \
+            usr/share/safebox/safebox-guest-blocker \
+            packaging/arch/update-checksum.sh; do
+            bash -n "$script"
+          done
           shellcheck --severity=style \
             usr/bin/safebox \
             usr/share/safebox/guest-init \
@@ -377,11 +397,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
+      - name: Fetch locked Cargo dependencies
+        run: cargo fetch --locked
+
       - name: Run Rust formatting check
-        run: cargo fmt --check
+        run: cargo fmt --all -- --check
 
       - name: Run Rust clippy lints
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --offline --locked -- -D warnings
 
       - name: Probe container capabilities and run Rust workspace tests
         run: |
@@ -416,6 +439,13 @@ jobs:
       - name: Run shellcheck and PKGBUILD syntax check
         run: |
           bash -n packaging/arch/PKGBUILD
+          for script in \
+            usr/bin/safebox \
+            usr/share/safebox/guest-init \
+            usr/share/safebox/safebox-guest-blocker \
+            packaging/arch/update-checksum.sh; do
+            bash -n "$script"
+          done
           shellcheck --severity=style \
             usr/bin/safebox \
             usr/share/safebox/guest-init \

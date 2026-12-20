@@ -102,6 +102,13 @@ def main():
 
                 assert gui.version == safebox_gui_state.get_app_version()
                 assert f"SafeBox {gui.version}" == gui.window.get_title()
+                assert gui.resolutions
+                assert gui.res_combo.get_selected() < len(gui.resolutions)
+                assert "1920x1080" not in gui.resolutions or (
+                    gui.screen_workarea[0] >= 1936
+                    and gui.screen_workarea[1] >= 1116
+                )
+                assert gui.ram_limits == safebox_gui_state.available_ram_limits()
 
                 expected_pages = ("overview", "resources", "permissions", "console", "settings", "about")
                 for name in expected_pages:

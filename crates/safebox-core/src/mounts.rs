@@ -71,6 +71,19 @@ fn append_host_system_bind(
     Ok(())
 }
 
+fn resolve_guest_timezone(value: Option<&str>) -> Option<String> {
+    let value = value?;
+    if value.contains(['\0', '\n', '\r']) {
+        return None;
+    }
+    let value = value.trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
 pub(crate) fn build_host_mount_args(
     host_root: &Path,
     network: bool,
@@ -252,19 +265,6 @@ pub(crate) fn build_bwrap_args(
                     &format!("/etc/{f}"),
                 );
             }
-            for tz_entry in ["localtime", "timezone"] {
-                let host_tz = Path::new("/etc").join(tz_entry);
-                if let Ok(resolved) = fs::canonicalize(&host_tz) {
-                    if resolved.is_file() {
-                        push_bind(
-                            &mut args,
-                            "--ro-bind",
-                            &resolved,
-                            &format!("/etc/{tz_entry}"),
-                        );
-                    }
-                }
-            }
         }
         SandboxMode::Host => {
             args.extend(build_host_mount_args(Path::new("/"), cfg.net)?);
@@ -352,6 +352,7 @@ pub(crate) fn build_bwrap_args(
             "/home/safebox".into(),
         ]);
     }
+    args.extend(["--dir".into(), "/home/safebox/.local/share".into()]);
     if let Some(import_file) = cfg.import_file.as_ref() {
         let filename = validate_import_filename(import_file)?;
         args.extend([
@@ -418,6 +419,9 @@ pub(crate) fn build_bwrap_args(
         "SAFEBOX_DESKTOP".into(),
         cfg.desktop.as_str().into(),
         "--setenv".into(),
+        "SAFEBOX_MODE".into(),
+        cfg.mode.as_str().into(),
+        "--setenv".into(),
         "SAFEBOX_RESOLUTION".into(),
         cfg.resolution.clone(),
         "--chdir".into(),
@@ -437,11 +441,8 @@ pub(crate) fn build_bwrap_args(
     ) {
         args.extend(["--setenv".into(), "SAFEBOX_KB_LAYOUT".into(), layout]);
     }
-    if let Ok(tz) = env::var("TZ") {
-        let tz_trimmed = tz.trim();
-        if !tz_trimmed.is_empty() && !tz_trimmed.contains(['\0', '\n', '\r']) {
-            args.extend(["--setenv".into(), "TZ".into(), tz_trimmed.into()]);
-        }
+    if let Some(timezone) = resolve_guest_timezone(env::var("TZ").ok().as_deref()) {
+        args.extend(["--setenv".into(), "TZ".into(), timezone]);
     }
 
     push_bind(
@@ -548,6 +549,16 @@ pub(crate) fn build_bwrap_args(
 
     if cfg.seccomp {
         args.extend(["--seccomp".into(), "7".into()]);
+    }
+
+    let wallpaper = cfg.share_dir.join("safebox-wallpaper.xbm");
+    if wallpaper.is_file() {
+        push_bind(
+            &mut args,
+            "--ro-bind",
+            &wallpaper,
+            "/home/safebox/.local/share/safebox-wallpaper.xbm",
+        );
     }
 
     push_bind(
@@ -744,6 +755,14 @@ mod tests {
         assert!(args
             .windows(3)
             .any(|w| w == ["--setenv", "SAFEBOX_RESOLUTION", "1280x720"]));
+        assert!(args
+            .windows(3)
+            .any(|w| w == ["--setenv", "SAFEBOX_MODE", "rootfs"]));
+        assert!(args.windows(3).any(|w| {
+            w[0] == "--ro-bind"
+                && w[1].ends_with("/safebox-wallpaper.xbm")
+                && w[2] == "/home/safebox/.local/share/safebox-wallpaper.xbm"
+        }));
         assert_eq!(
             resolve_guest_lang(None, Some("tr_TR.UTF-8")),
             Some("tr_TR.UTF-8".into())
@@ -870,6 +889,8 @@ mod tests {
             .any(|args| args == ["--ro-bind", tmp.join("usr").to_str().unwrap(), "/usr"]));
         assert!(!args.iter().any(|arg| arg == "/etc/hosts"));
         for missing in [
+            "/etc/localtime",
+            "/etc/timezone",
             "/etc/gtk-4.0",
             "/etc/gtk-3.0",
             "/etc/alternatives",
@@ -882,6 +903,84 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn host_timezone_mounts_are_unique_and_skip_invalid_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp =
+            std::env::temp_dir().join(format!("safebox_host_timezone_mounts_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        for path in ["usr/share/zoneinfo", "bin", "sbin", "lib", "etc"] {
+            fs::create_dir_all(tmp.join(path)).unwrap();
+        }
+        fs::write(tmp.join("usr/share/zoneinfo/UTC"), "timezone data").unwrap();
+        symlink(
+            tmp.join("usr/share/zoneinfo/UTC"),
+            tmp.join("etc/localtime"),
+        )
+        .unwrap();
+        fs::write(tmp.join("etc/timezone"), "Etc/UTC\n").unwrap();
+
+        let args = build_host_mount_args(&tmp, false).unwrap();
+        for target in ["/etc/localtime", "/etc/timezone"] {
+            assert_eq!(
+                args.windows(3).filter(|mount| mount[2] == target).count(),
+                1,
+                "expected exactly one mount for {target}: {args:?}"
+            );
+        }
+
+        fs::remove_file(tmp.join("etc/timezone")).unwrap();
+        symlink("missing-timezone", tmp.join("etc/timezone")).unwrap();
+        let args = build_host_mount_args(&tmp, false).unwrap();
+        assert!(args.windows(3).any(|mount| mount[2] == "/etc/localtime"));
+        assert!(!args.iter().any(|arg| arg == "/etc/timezone"));
+
+        fs::remove_file(tmp.join("etc/timezone")).unwrap();
+        fs::remove_file(tmp.join("etc/localtime")).unwrap();
+        symlink("missing-zoneinfo", tmp.join("etc/localtime")).unwrap();
+        symlink("missing-timezone", tmp.join("etc/timezone")).unwrap();
+        let args = build_host_mount_args(&tmp, false).unwrap();
+        assert!(
+            !args
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "/etc/localtime" | "/etc/timezone")),
+            "broken timezone symlinks must not be mounted: {args:?}"
+        );
+
+        fs::remove_file(tmp.join("etc/localtime")).unwrap();
+        fs::remove_file(tmp.join("etc/timezone")).unwrap();
+        symlink("timezone-loop", tmp.join("etc/localtime")).unwrap();
+        symlink("localtime", tmp.join("etc/timezone-loop")).unwrap();
+        symlink("timezone", tmp.join("etc/localtime-loop")).unwrap();
+        fs::remove_file(tmp.join("etc/localtime")).unwrap();
+        symlink("localtime-loop", tmp.join("etc/localtime")).unwrap();
+        symlink("localtime-loop", tmp.join("etc/timezone")).unwrap();
+
+        let args = build_host_mount_args(&tmp, false).unwrap();
+        assert!(
+            !args
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "/etc/localtime" | "/etc/timezone")),
+            "broken and looping timezone links must not be mounted: {args:?}"
+        );
+
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn guest_timezone_environment_is_trimmed_and_rejects_empty_or_multiline_values() {
+        assert_eq!(
+            resolve_guest_timezone(Some("  Europe/Istanbul  ")),
+            Some("Europe/Istanbul".into())
+        );
+        assert_eq!(resolve_guest_timezone(None), None);
+        assert_eq!(resolve_guest_timezone(Some(" \t ")), None);
+        assert_eq!(resolve_guest_timezone(Some("UTC\nTZ=bad")), None);
+        assert_eq!(resolve_guest_timezone(Some("UTC\r")), None);
+        assert_eq!(resolve_guest_timezone(Some("UTC\0")), None);
     }
 
     #[test]
@@ -1040,6 +1139,8 @@ mod tests {
         let rootfs = tmp.join("rootfs");
         fs::create_dir_all(rootfs.join("etc")).unwrap();
         fs::write(rootfs.join("etc/resolv.conf"), "nameserver 8.8.8.8\n").unwrap();
+        fs::write(rootfs.join("etc/localtime"), "rootfs timezone data").unwrap();
+        fs::write(rootfs.join("etc/timezone"), "Etc/UTC\n").unwrap();
         let share_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../usr/share/safebox")
             .canonicalize()
@@ -1064,6 +1165,12 @@ mod tests {
         assert!(args
             .windows(3)
             .any(|w| w == ["--ro-bind", "/dev/null", "/etc/resolv.conf"]));
+        assert!(
+            !args.windows(3).any(|w| {
+                w[0] == "--ro-bind" && matches!(w[2].as_str(), "/etc/localtime" | "/etc/timezone")
+            }),
+            "rootfs already provides its own timezone files; do not bind over read-only rootfs"
+        );
         assert!(args
             .windows(3)
             .any(|w| w == ["--symlink", "/run", "/var/run"]));

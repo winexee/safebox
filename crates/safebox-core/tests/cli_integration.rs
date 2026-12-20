@@ -34,7 +34,19 @@ fn create_fake_rootfs(rootfs: &Path) {
 
 fn ensure_bwrap_available() -> bool {
     let require_bwrap = std::env::var_os("SAFEBOX_REQUIRE_SECCOMP_BWRAP").is_some();
-    let probe = Command::new("bwrap")
+    let bwrap = find_in_host_path("bwrap").unwrap_or_else(|| PathBuf::from("/usr/bin/bwrap"));
+    let probe = Command::new(&bwrap)
+        .args([
+            "--unshare-user",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+        ])
+        .arg(&bwrap)
         .args([
             "--unshare-user",
             "--ro-bind",
@@ -51,12 +63,12 @@ fn ensure_bwrap_available() -> bool {
         Ok(out) if out.status.success() => true,
         Ok(out) => {
             eprintln!(
-                "SKIPPED: Bubblewrap/namespace probe unavailable: {}",
+                "SKIPPED: nested Bubblewrap/user-namespace probe unavailable: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
             assert!(
                 !require_bwrap,
-                "CI requires working user namespaces and Bubblewrap"
+                "CI requires nested Bubblewrap user namespaces and seccomp"
             );
             false
         }

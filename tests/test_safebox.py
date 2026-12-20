@@ -26,6 +26,43 @@ import safebox_gui
 
 
 class TestSafeBoxUserSettings(unittest.TestCase):
+    def test_available_resolutions_drop_unsupported_modes_and_clamp_old_settings(self):
+        available = safebox_gui_state.available_resolutions(1366, 669)
+        self.assertEqual(available, ("800x600", "1024x600", "1280x600"))
+        self.assertNotIn("1920x1080", available)
+        self.assertEqual(
+            safebox_gui_state.fit_resolution_to_workarea(
+                "1920x1080", 1366, 669
+            ),
+            "1280x600",
+        )
+
+    def test_sandbox_resolution_fits_workarea_without_breaking_standard_modes(self):
+        fit = safebox_gui_state.fit_resolution_to_workarea
+        self.assertEqual(fit("1366x768", 1366, 669), "1280x600")
+        self.assertEqual(fit("1280x720", 1366, 768), "1280x720")
+        self.assertEqual(fit("800x600", 1366, 669), "800x600")
+
+    def test_host_memory_and_cpu_limits_are_detected_from_system(self):
+        with tempfile.NamedTemporaryFile(mode="w", encoding="ascii") as meminfo:
+            meminfo.write("MemTotal:        7478356 kB\n")
+            meminfo.flush()
+            memory_bytes = safebox_gui_state.total_memory_bytes(meminfo.name)
+        self.assertEqual(memory_bytes, 7478356 * 1024)
+        self.assertEqual(
+            safebox_gui_state.available_ram_limits(memory_bytes),
+            (1, 2, 3, 4, 6),
+        )
+        self.assertEqual(
+            safebox_gui_state.available_ram_limits(4 * 1024**3),
+            (1, 2, 3),
+        )
+        with mock.patch.object(safebox_gui_state.os, "cpu_count", return_value=8):
+            with mock.patch.object(
+                safebox_gui_state.os, "sched_getaffinity", return_value={0, 1}
+            ):
+                self.assertEqual(safebox_gui_state.allowed_cpu_count(), 2)
+
     def test_save_and_load_user_settings_from_xdg_config(self):
         with tempfile.TemporaryDirectory() as config_home:
             previous = os.environ.get("XDG_CONFIG_HOME")
@@ -35,7 +72,7 @@ class TestSafeBoxUserSettings(unittest.TestCase):
                     "language": "en",
                     "theme": "dark",
                     "cpu_limit": 1,
-                    "ram_limit": 6,
+                    "ram_limit": max(safebox_gui_state.available_ram_limits()),
                     "resolution": "1920x1080",
                     "sandbox_mode": "rootfs",
                     "desktop_environment": "xfce",
@@ -55,6 +92,7 @@ class TestSafeBoxUserSettings(unittest.TestCase):
             os.makedirs(settings_dir)
             settings_path = os.path.join(settings_dir, "settings.json")
             defaults = safebox_gui_state.default_user_settings()
+            self.assertEqual(defaults["resolution"], "1280x600")
             with open(settings_path, "w", encoding="utf-8") as settings_file:
                 settings_file.write("{invalid json")
             self.assertEqual(safebox_gui_state.load_user_settings(config_home), defaults)
@@ -83,7 +121,7 @@ class TestSafeBoxUserSettings(unittest.TestCase):
                 "language": "en",
                 "theme": "light",
                 "cpu_limit": 1,
-                "ram_limit": 2,
+                "ram_limit": min(safebox_gui_state.available_ram_limits()),
                 "resolution": "1024x768",
                 "sandbox_mode": "host",
                 "desktop_environment": "auto",
@@ -102,7 +140,7 @@ class TestSafeBoxUserSettings(unittest.TestCase):
                     "language": "en",
                     "theme": "light",
                     "cpu_limit": 1,
-                    "ram_limit": 2,
+                    "ram_limit": min(safebox_gui_state.available_ram_limits()),
                     "resolution": "1024x768",
                     "sandbox_mode": "host",
                     "desktop_environment": "auto",
@@ -705,6 +743,134 @@ class TestSafeBoxConsoleErrorFormatting(unittest.TestCase):
                 self.assertFalse(safebox_gui.is_error_log_line(non_error, is_error=True))
 
 
+class TestSafeBoxErrorDialogs(unittest.TestCase):
+    class FakeMessageDialog:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.handlers = {}
+            self.buttons = []
+            self.presented = False
+            self.destroyed = False
+
+        def add_button(self, label, response):
+            self.buttons.append((label, response))
+
+        def connect(self, signal, callback):
+            self.handlers[signal] = callback
+
+        def present(self):
+            self.presented = True
+
+        def destroy(self):
+            self.destroyed = True
+
+    def make_gui(self, dialogs):
+        from types import SimpleNamespace
+
+        gui = safebox_gui.SafeBoxGUI.__new__(safebox_gui.SafeBoxGUI)
+        gui.window = object()
+        gui.language = "en"
+        gui.Adw = SimpleNamespace()
+        gui.Gtk = SimpleNamespace(
+            MessageDialog=self.FakeMessageDialog,
+            MessageType=SimpleNamespace(ERROR="error"),
+            ButtonsType=SimpleNamespace(CLOSE="close", NONE="none"),
+            ResponseType=SimpleNamespace(CANCEL="cancel", ACCEPT="accept"),
+        )
+        gui.btn_start = mock.Mock()
+        gui._busy_starting = True
+        gui._busy_importing = True
+        gui.append_log = mock.Mock()
+        gui.refresh_status = mock.Mock()
+        gui._update_status_labels = mock.Mock()
+
+        def add_dialog(**kwargs):
+            dialog = self.FakeMessageDialog(**kwargs)
+            dialogs.append(dialog)
+            return dialog
+
+        gui.Gtk.MessageDialog = add_dialog
+        return gui
+
+    def test_nonzero_exit_shows_bounded_dialog_on_legacy_gtk_fallback(self):
+        dialogs = []
+        gui = self.make_gui(dialogs)
+        with tempfile.TemporaryDirectory() as home:
+            log_path = os.path.join(
+                home, ".local", "share", "safebox", "safebox-engine.log"
+            )
+            os.makedirs(os.path.dirname(log_path))
+            with open(log_path, "w", encoding="utf-8") as engine_log:
+                engine_log.write("=== [new session] ===\n")
+                engine_log.write("[ERROR] bwrap: " + ("x" * 5000) + "\n")
+
+            with mock.patch.dict(os.environ, {"HOME": home}):
+                gui.on_sandbox_finished(107)
+
+        self.assertEqual(len(dialogs), 1)
+        dialog = dialogs[0]
+        self.assertTrue(dialog.presented)
+        self.assertIn("107", dialog.kwargs["secondary_text"])
+        self.assertLessEqual(len(dialog.kwargs["secondary_text"]), 1800)
+        self.assertNotIn("\x1b", dialog.kwargs["secondary_text"])
+        self.assertTrue(gui.btn_start.set_sensitive.called)
+
+    def test_empty_engine_log_uses_safe_fallback_and_other_exit_code_still_pops_up(self):
+        dialogs = []
+        gui = self.make_gui(dialogs)
+        with tempfile.TemporaryDirectory() as home:
+            log_path = os.path.join(
+                home, ".local", "share", "safebox", "safebox-engine.log"
+            )
+            os.makedirs(os.path.dirname(log_path))
+            with open(log_path, "w", encoding="utf-8"):
+                pass
+
+            with mock.patch.dict(os.environ, {"HOME": home}):
+                gui.on_sandbox_finished(37)
+
+        self.assertEqual(len(dialogs), 1)
+        self.assertTrue(dialogs[0].presented)
+        self.assertIn("37", dialogs[0].kwargs["secondary_text"])
+        self.assertIn("Check the session log", dialogs[0].kwargs["secondary_text"])
+
+    def test_error_display_strips_terminal_controls_and_reads_a_bounded_log_tail(self):
+        unsafe = "\x1b[31m" + ("x" * 1000) + "\x1b[0m\n\x00"
+        safe = safebox_gui.safe_display_text(unsafe)
+        self.assertLessEqual(len(safe), safebox_gui._MAX_ERROR_LINE_CHARS)
+        self.assertNotIn("\x1b", safe)
+        self.assertNotIn("\x00", safe)
+        self.assertNotIn("\n", safe)
+
+        with tempfile.NamedTemporaryFile() as engine_log:
+            engine_log.write(b"old-session\n" + (b"x" * 70000))
+            engine_log.write(b"\n=== [latest session] ===\n[ERROR] bwrap: failed\n")
+            engine_log.flush()
+            lines, error = safebox_gui.read_recent_engine_log(engine_log.name)
+
+        self.assertIsNone(error)
+        self.assertIn("=== [latest session] ===", lines)
+        self.assertIn("[ERROR] bwrap: failed", lines)
+        self.assertNotIn("old-session", lines)
+
+    def test_rootfs_prompt_uses_gtk_fallback_with_setup_action(self):
+        dialogs = []
+        gui = self.make_gui(dialogs)
+        gui._on_rootfs_dialog_response = mock.Mock()
+
+        gui._show_rootfs_dialog()
+
+        dialog = dialogs[0]
+        self.assertTrue(dialog.presented)
+        self.assertEqual(
+            dialog.buttons,
+            [("Cancel", "cancel"), ("Set up", "accept")],
+        )
+        dialog.handlers["response"](dialog, "accept")
+        self.assertTrue(dialog.destroyed)
+        gui._on_rootfs_dialog_response.assert_called_once_with(dialog, "setup")
+
+
 def find_rust_binary(name):
     for rel in (f"target/release/{name}", f"target/debug/{name}"):
         p = os.path.join(REPO_ROOT, rel)
@@ -714,6 +880,28 @@ def find_rust_binary(name):
 
 
 class TestSafeBoxStaticAndPackaging(unittest.TestCase):
+    def test_debian_install_includes_openbox_wallpaper(self):
+        manifest_path = os.path.join(REPO_ROOT, "debian", "install")
+        with open(manifest_path, encoding="utf-8") as manifest:
+            self.assertIn(
+                "usr/share/safebox/safebox-wallpaper.xbm /usr/share/safebox/",
+                manifest.read(),
+            )
+
+    def test_openbox_wallpaper_bitmap_has_complete_xbm_data(self):
+        bitmap_path = os.path.join(
+            REPO_ROOT, "usr", "share", "safebox", "safebox-wallpaper.xbm"
+        )
+        with open(bitmap_path, encoding="ascii") as bitmap_file:
+            bitmap = bitmap_file.read()
+        width = int(re.search(r"_width\s+(\d+)", bitmap).group(1))
+        height = int(re.search(r"_height\s+(\d+)", bitmap).group(1))
+        data = bitmap.split("{", 1)[1].split("}", 1)[0]
+        self.assertEqual(
+            len(re.findall(r"0x[0-9a-fA-F]+", data)),
+            ((width + 15) // 16 * 2) * height,
+        )
+
     def test_bash_syntax(self):
         scripts = [
             "usr/bin/safebox",

@@ -148,12 +148,55 @@ fn strip_known_log_tag(line: &str) -> &str {
     trimmed
 }
 
+fn strip_ansi_sequences(line: &str) -> String {
+    let mut cleaned = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' {
+            cleaned.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                for code in chars.by_ref() {
+                    if ('@'..='~').contains(&code) {
+                        break;
+                    }
+                }
+            }
+            Some(_) => {}
+            None => break,
+        }
+    }
+    cleaned
+}
+
+fn contains_error_marker(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    [
+        "error",
+        "fatal",
+        "failed",
+        "failure",
+        "segfault",
+        "abort",
+        "cannot",
+        "couldn't",
+        "unable to",
+        "permission denied",
+        "no such file or directory",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
 fn classify_stderr_line(
     component: &str,
     raw_line: &str,
     in_xkbcomp_block: &mut bool,
 ) -> StderrLevel {
-    let trimmed = raw_line.trim();
+    let cleaned = strip_ansi_sequences(raw_line);
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return StderrLevel::Info;
     }
@@ -173,14 +216,61 @@ fn classify_stderr_line(
         *in_xkbcomp_block = false;
     }
 
-    if trimmed.starts_with("[INFO]") || trimmed.starts_with("[BİLGİ]") {
+    let tagged_line = strip_known_log_tag(trimmed);
+    let tint2_line = tagged_line.strip_prefix("tint2:").map(str::trim_start);
+    if let Some(tint2_body) = tint2_line {
+        let lower = tint2_body.to_ascii_lowercase();
+        let noise_phrase = "pixmap background detection failed";
+        let without_noise = lower.replacen(noise_phrase, "", 1);
+        if contains_error_marker(&without_noise) {
+            return StderrLevel::Error;
+        }
+        if lower.contains("warning") {
+            return StderrLevel::Warn;
+        }
+        if lower == noise_phrase || lower.starts_with(&format!("{noise_phrase}:")) {
+            return StderrLevel::Info;
+        }
+        if contains_error_marker(&lower) {
+            return StderrLevel::Error;
+        }
         return StderrLevel::Info;
     }
-    if trimmed.starts_with("[WARN]") || trimmed.starts_with("[UYARI]") {
+
+    for prefix in ["Openbox-Message:", "Openbox-Warning:"] {
+        if let Some(message) = tagged_line.strip_prefix(prefix) {
+            return if contains_error_marker(message) {
+                StderrLevel::Error
+            } else {
+                StderrLevel::Warn
+            };
+        }
+    }
+
+    if trimmed.starts_with("X connection to ") && trimmed.contains(" broken") {
+        return StderrLevel::Info;
+    }
+    if component == "systemd-run"
+        && (trimmed.starts_with("XIO:")
+            || (trimmed.starts_with("after ")
+                && trimmed.contains("requests")
+                && trimmed.contains("known processed")))
+    {
+        return StderrLevel::Info;
+    }
+
+    if contains_error_marker(tagged_line) {
+        return StderrLevel::Error;
+    }
+
+    if tagged_line.starts_with("[ERROR]") || tagged_line.starts_with("[HATA]") {
+        return StderrLevel::Error;
+    }
+    if tagged_line.starts_with("[WARN]") || tagged_line.starts_with("[UYARI]") {
         return StderrLevel::Warn;
     }
-    if trimmed.starts_with("[ERROR]") || trimmed.starts_with("[HATA]") {
-        return StderrLevel::Error;
+    if tagged_line.starts_with("[INFO]") || tagged_line.starts_with("[BİLGİ]") {
+        return StderrLevel::Info;
     }
 
     if component == "systemd-run"
@@ -194,18 +284,6 @@ fn classify_stderr_line(
         ]
         .iter()
         .any(|prefix| trimmed.starts_with(prefix))
-    {
-        return StderrLevel::Info;
-    }
-
-    if trimmed.starts_with("X connection to ") && trimmed.contains(" broken") {
-        return StderrLevel::Info;
-    }
-    if component == "systemd-run"
-        && (trimmed.starts_with("XIO:")
-            || (trimmed.starts_with("after ")
-                && trimmed.contains("requests")
-                && trimmed.contains("known processed")))
     {
         return StderrLevel::Info;
     }
@@ -228,37 +306,12 @@ fn classify_stderr_line(
         }
     }
 
-    let tint2_line = trimmed
-        .strip_prefix("\x1b[")
-        .and_then(|rest| rest.find('m').map(|idx| &rest[idx + 1..]))
-        .unwrap_or(trimmed);
-    if tint2_line.starts_with("tint2:") {
-        let lower = tint2_line.to_ascii_lowercase();
-        if lower.contains("pixmap background detection failed") {
-            return StderrLevel::Info;
-        }
-        let is_error = [
-            "error", "fatal", "failed", "cannot", "couldn't", "segfault", "abort",
-        ]
-        .iter()
-        .any(|needle| lower.contains(needle));
-        if is_error {
-            return StderrLevel::Error;
-        }
-        if lower.contains("warning") {
-            return StderrLevel::Warn;
-        }
-        return StderrLevel::Info;
-    }
-
     if [
         "_XSERVTransmkdir:",
         "Warning:",
         "WARNING:",
         "(WW)",
         "> Warning:",
-        "Openbox-Message:",
-        "Openbox-Warning:",
     ]
     .iter()
     .any(|prefix| trimmed.starts_with(prefix))
@@ -327,7 +380,7 @@ fn is_fatal_xephyr_stderr(raw_line: &str, level: StderrLevel) -> bool {
     if level != StderrLevel::Error {
         return false;
     }
-    let lower = raw_line.to_ascii_lowercase();
+    let lower = strip_ansi_sequences(raw_line).to_ascii_lowercase();
     [
         "fatal server error",
         "(ee)",
@@ -2208,5 +2261,60 @@ mod tests {
             ),
             StderrLevel::Warn
         );
+    }
+
+    #[test]
+    fn classify_ansi_tint2_and_openbox_errors_without_promoting_known_noise() {
+        let mut in_xkb = false;
+        for line in [
+            "\u{1b}[31mtint2: failed to load config\u{1b}[0m",
+            "\u{1b}[0m tint2: error: cannot open display",
+            "tint2: fatal error during startup",
+            "tint2: segfault while loading an icon",
+            "[INFO] tint2: failed to load config",
+        ] {
+            assert_eq!(
+                classify_stderr_line("systemd-run", line, &mut in_xkb),
+                StderrLevel::Error,
+                "line should remain an error: {line:?}"
+            );
+        }
+
+        assert_eq!(
+            classify_stderr_line(
+                "systemd-run",
+                "tint2: pixmap background detection failed",
+                &mut in_xkb,
+            ),
+            StderrLevel::Info
+        );
+        assert_eq!(
+            classify_stderr_line(
+                "systemd-run",
+                "tint2: pixmap background detection failed: fatal error",
+                &mut in_xkb,
+            ),
+            StderrLevel::Error
+        );
+        assert_eq!(
+            classify_stderr_line(
+                "systemd-run",
+                "\u{1b}[33mOpenbox-Message: invalid menu file\u{1b}[0m",
+                &mut in_xkb,
+            ),
+            StderrLevel::Warn
+        );
+        for line in [
+            "Openbox-Message: Error: could not load menu",
+            "Openbox-Message: failed to parse rc.xml",
+            "Openbox-Message: cannot open menu.xml",
+            "[WARN] Openbox-Message: segfault while loading theme",
+        ] {
+            assert_eq!(
+                classify_stderr_line("systemd-run", line, &mut in_xkb),
+                StderrLevel::Error,
+                "Openbox error marker was downgraded: {line:?}"
+            );
+        }
     }
 }
