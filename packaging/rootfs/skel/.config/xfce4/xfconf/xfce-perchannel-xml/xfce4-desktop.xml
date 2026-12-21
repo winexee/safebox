@@ -5,12 +5,11 @@
       <property name="monitor0" type="empty">
         <property name="workspace0" type="empty">
           <property name="color-style" type="int" value="0"/>
-          <property name="image-style" type="int" value="5"/>
-          <property name="last-image" type="string" value="/usr/share/backgrounds/safebox/safebox-wallpaper.png"/>
+          <property name="image-style" type="int" value="0"/>
           <property name="rgba1" type="array">
             <value type="double" value="0.117647"/>
-            <value type="double" value="0.117647"/>
-            <value type="double" value="0.180392"/>
+            <value type="double" value="0.133333"/>
+            <value type="double" value="0.164706"/>
             <value type="double" value="1.000000"/>
           </property>
         </property>
@@ -18,8 +17,37 @@
       <property name="monitordefault" type="empty">
         <property name="workspace0" type="empty">
           <property name="color-style" type="int" value="0"/>
-          <property name="image-style" type="int" value="5"/>
-          <property name="last-image" type="string" value="/usr/share/backgrounds/safebox/safebox-wallpaper.png"/>
+          <property name="image-style" type="int" value="0"/>
+          <property name="rgba1" type="array">
+            <value type="double" value="0.117647"/>
+            <value type="double" value="0.133333"/>
+            <value type="double" value="0.164706"/>
+            <value type="double" value="1.000000"/>
+          </property>
+        </property>
+      </property>
+      <property name="monitorscreen" type="empty">
+        <property name="workspace0" type="empty">
+          <property name="color-style" type="int" value="0"/>
+          <property name="image-style" type="int" value="0"/>
+          <property name="rgba1" type="array">
+            <value type="double" value="0.117647"/>
+            <value type="double" value="0.133333"/>
+            <value type="double" value="0.164706"/>
+            <value type="double" value="1.000000"/>
+          </property>
+        </property>
+      </property>
+      <property name="monitorXephyr0" type="empty">
+        <property name="workspace0" type="empty">
+          <property name="color-style" type="int" value="0"/>
+          <property name="image-style" type="int" value="0"/>
+          <property name="rgba1" type="array">
+            <value type="double" value="0.117647"/>
+            <value type="double" value="0.133333"/>
+            <value type="double" value="0.164706"/>
+            <value type="double" value="1.000000"/>
+          </property>
         </property>
       </property>
     </property>
@@ -29,6 +57,7 @@
       <property name="show-filesystem" type="bool" value="false"/>
       <property name="show-removable" type="bool" value="false"/>
       <property name="show-trash" type="bool" value="false"/>
+      <property name="show-home" type="bool" value="false"/>
     </property>
   </property>
 </channel>

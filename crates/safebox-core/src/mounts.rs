@@ -71,6 +71,63 @@ fn append_host_system_bind(
     Ok(())
 }
 
+const ALLOWED_OS_RELEASE_SYMLINKS: &[&str] = &["../usr/lib/os-release", "/usr/lib/os-release"];
+const ALLOWED_RESOLV_CONF_SYMLINKS: &[&str] = &[
+    "../run/systemd/resolve/stub-resolv.conf",
+    "/run/systemd/resolve/stub-resolv.conf",
+    "../run/systemd/resolve/resolv.conf",
+    "/run/systemd/resolve/resolv.conf",
+];
+
+fn reject_if_rootfs_symlink(path: &Path, label: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "RootFS hedefi güvensiz bir sembolik bağlantı ({label}): {}",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "RootFS hedefi doğrulanamadı ({label}, {}): {err}",
+            path.display()
+        )),
+    }
+}
+
+fn reject_if_rootfs_symlink_except(
+    path: &Path,
+    label: &str,
+    allowed_targets: &[&str],
+) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let target = fs::read_link(path).map_err(|err| {
+                format!(
+                    "RootFS sembolik bağlantı hedefi okunamadı ({label}, {}): {err}",
+                    path.display()
+                )
+            })?;
+            if target
+                .to_str()
+                .is_some_and(|t| allowed_targets.contains(&t))
+            {
+                Ok(())
+            } else {
+                Err(format!(
+                    "RootFS hedefi güvensiz bir sembolik bağlantı ({label}): {}",
+                    path.display()
+                ))
+            }
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "RootFS hedefi doğrulanamadı ({label}, {}): {err}",
+            path.display()
+        )),
+    }
+}
+
 fn resolve_guest_timezone(value: Option<&str>) -> Option<String> {
     let value = value?;
     if value.contains(['\0', '\n', '\r']) {
@@ -249,6 +306,28 @@ pub(crate) fn build_bwrap_args(
 
     match cfg.mode {
         SandboxMode::Rootfs => {
+            reject_if_rootfs_symlink(&cfg.rootfs.join("etc"), "/etc")?;
+            reject_if_rootfs_symlink(&cfg.rootfs.join("etc/machine-id"), "/etc/machine-id")?;
+            reject_if_rootfs_symlink_except(
+                &cfg.rootfs.join("etc/os-release"),
+                "/etc/os-release",
+                ALLOWED_OS_RELEASE_SYMLINKS,
+            )?;
+            if fs::symlink_metadata(cfg.rootfs.join("etc/os-release"))
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                reject_if_rootfs_symlink(&cfg.rootfs.join("usr"), "/usr")?;
+                reject_if_rootfs_symlink(&cfg.rootfs.join("usr/lib"), "/usr/lib")?;
+                reject_if_rootfs_symlink(
+                    &cfg.rootfs.join("usr/lib/os-release"),
+                    "/usr/lib/os-release",
+                )?;
+            }
+            reject_if_rootfs_symlink(&cfg.rootfs.join("var/lib/dbus"), "/var/lib/dbus")?;
+            reject_if_rootfs_symlink(
+                &cfg.rootfs.join("var/lib/dbus/machine-id"),
+                "/var/lib/dbus/machine-id",
+            )?;
             push_bind(&mut args, "--ro-bind", &cfg.rootfs, "/");
             for f in [
                 "passwd",
@@ -258,6 +337,7 @@ pub(crate) fn build_bwrap_args(
                 "hostname",
                 "hosts",
             ] {
+                reject_if_rootfs_symlink(&cfg.rootfs.join("etc").join(f), f)?;
                 push_bind(
                     &mut args,
                     "--ro-bind",
@@ -462,6 +542,11 @@ pub(crate) fn build_bwrap_args(
     if cfg.net {
         emit("[BİLGİ] Ağ namespace'i paylaşılıyor (Ana makine internet erişimi).");
         if cfg.mode == SandboxMode::Rootfs {
+            reject_if_rootfs_symlink_except(
+                &cfg.rootfs.join("etc/resolv.conf"),
+                "/etc/resolv.conf",
+                ALLOWED_RESOLV_CONF_SYMLINKS,
+            )?;
             let resolved_dir = Path::new("/run/systemd/resolve");
             if resolved_dir.is_dir() {
                 push_bind(&mut args, "--ro-bind", resolved_dir, "/run/systemd/resolve");
@@ -473,16 +558,29 @@ pub(crate) fn build_bwrap_args(
         }
     } else {
         emit("[BİLGİ] Ağ namespace'i tamamen izole ediliyor (İnternet yok).");
-        if cfg.mode == SandboxMode::Rootfs
-            && fs::symlink_metadata(cfg.rootfs.join("etc/resolv.conf"))
-                .is_ok_and(|metadata| metadata.is_file())
-        {
-            push_bind(
-                &mut args,
-                "--ro-bind",
-                Path::new("/dev/null"),
+        if cfg.mode == SandboxMode::Rootfs {
+            reject_if_rootfs_symlink_except(
+                &cfg.rootfs.join("etc/resolv.conf"),
                 "/etc/resolv.conf",
-            );
+                ALLOWED_RESOLV_CONF_SYMLINKS,
+            )?;
+            if let Ok(metadata) = fs::symlink_metadata(cfg.rootfs.join("etc/resolv.conf")) {
+                if metadata.file_type().is_symlink() {
+                    push_bind(
+                        &mut args,
+                        "--ro-bind-try",
+                        Path::new("/dev/null"),
+                        "/etc/resolv.conf",
+                    );
+                } else if metadata.is_file() {
+                    push_bind(
+                        &mut args,
+                        "--ro-bind",
+                        Path::new("/dev/null"),
+                        "/etc/resolv.conf",
+                    );
+                }
+            }
         }
         args.push("--unshare-net".into());
     }
@@ -526,11 +624,60 @@ pub(crate) fn build_bwrap_args(
     }
 
     if share_enabled {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
         let home = env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
         let share_host = home.join("SafeBox-Paylasim");
-        let _ = fs::create_dir_all(&share_host);
+        let euid = sys::current_euid();
+        match fs::symlink_metadata(&share_host) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != euid {
+                    return Err(format!(
+                        "Paylaşım klasörü güvenli değil (symlink, dizin dışı veya farklı sahip reddedildi): {}",
+                        share_host.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(&share_host).map_err(|e| {
+                    format!(
+                        "Paylaşım klasörü oluşturulamadı ({}): {e}",
+                        share_host.display()
+                    )
+                })?;
+            }
+            Err(err) => {
+                return Err(format!(
+                    "Paylaşım klasörü doğrulanamadı ({}): {err}",
+                    share_host.display()
+                ));
+            }
+        }
+        let share_fd = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(sys::O_DIRECTORY | sys::O_NOFOLLOW)
+            .open(&share_host)
+            .map_err(|e| {
+                format!(
+                    "Paylaşım klasörü güvenli biçimde açılamadı ({}): {e}",
+                    share_host.display()
+                )
+            })?;
+        let share_meta = share_fd.metadata().map_err(|e| {
+            format!(
+                "Paylaşım klasörü bilgisi okunamadı ({}): {e}",
+                share_host.display()
+            )
+        })?;
+        if !share_meta.is_dir() || share_meta.uid() != euid {
+            return Err(format!(
+                "Paylaşım klasörü sahibi veya türü doğrulanamadı: {}",
+                share_host.display()
+            ));
+        }
+        drop(share_fd);
         push_bind(&mut args, "--bind", &share_host, "/home/safebox/Paylasim");
         emit(&format!(
             "[BİLGİ] Paylaşım klasörü bağlandı: {} -> /home/safebox/Paylasim",
@@ -545,6 +692,17 @@ pub(crate) fn build_bwrap_args(
     let disp_num = disp.strip_prefix(':').unwrap_or(disp);
     let x11_sock = format!("/tmp/.X11-unix/X{disp_num}");
     args.extend(["--bind".into(), x11_sock.clone(), x11_sock]);
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        &paths.xauthority,
+        "/run/user/1000/Xauthority",
+    );
+    args.extend([
+        "--setenv".into(),
+        "XAUTHORITY".into(),
+        "/run/user/1000/Xauthority".into(),
+    ]);
     args.extend(["--info-fd".into(), "8".into()]);
 
     if cfg.seccomp {
@@ -740,7 +898,7 @@ mod tests {
         let paths = RuntimePaths::for_test_base(&tmp);
         let cfg = SandboxConfig {
             mode: SandboxMode::Rootfs,
-            desktop: DesktopEnvironment::Cinnamon,
+            desktop: DesktopEnvironment::Xfce,
             ram_gb: 2,
             cpu_cores: 2,
             resolution: "1280x720".into(),
@@ -993,7 +1151,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_rootfs_requires_marker_bash_and_cinnamon() {
+    fn validate_rootfs_requires_marker_bash_and_xfce() {
         let tmp = std::env::temp_dir().join(format!("safebox_unit_rootfs_{}", process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("bin")).unwrap();
@@ -1003,7 +1161,7 @@ mod tests {
         fs::write(tmp.join(".safebox-rootfs-complete"), b"").unwrap();
         assert!(!validate_rootfs(&tmp));
 
-        for p in [tmp.join("bin/bash"), tmp.join("usr/bin/cinnamon")] {
+        for p in [tmp.join("bin/bash"), tmp.join("usr/bin/xfce4-session")] {
             fs::write(&p, b"#!/bin/sh\n").unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }
@@ -1157,7 +1315,7 @@ mod tests {
         let paths = RuntimePaths::for_test_base(&tmp);
         let cfg = SandboxConfig {
             mode: SandboxMode::Rootfs,
-            desktop: DesktopEnvironment::Cinnamon,
+            desktop: DesktopEnvironment::Xfce,
             ram_gb: 2,
             cpu_cores: 1,
             resolution: "1280x720".into(),
@@ -1214,6 +1372,153 @@ mod tests {
             "autostart mask must follow /etc/xdg bind: {args:?}"
         );
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rootfs_rejects_etc_symlinks_and_masks_symlink_resolv_conf() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = std::env::temp_dir().join(format!("safebox_rootfs_sym_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(rootfs.join("etc")).unwrap();
+        let share_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../usr/share/safebox")
+            .canonicalize()
+            .unwrap();
+        let paths = RuntimePaths::for_test_base(&tmp);
+
+        let passwd_target = tmp.join("outside_passwd");
+        fs::write(&passwd_target, "x").unwrap();
+        symlink(&passwd_target, rootfs.join("etc/passwd")).unwrap();
+
+        let cfg = SandboxConfig {
+            mode: SandboxMode::Rootfs,
+            desktop: DesktopEnvironment::Xfce,
+            ram_gb: 2,
+            cpu_cores: 1,
+            resolution: "1280x720".into(),
+            share_folder: false,
+            audio: false,
+            net: false,
+            seccomp: true,
+            rootfs: rootfs.clone(),
+            share_dir,
+            import_file: None,
+        };
+        let mut log = None;
+        let err = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap_err();
+        assert!(err.contains("sembolik bağlantı"), "err={err}");
+
+        fs::remove_file(rootfs.join("etc/passwd")).unwrap();
+        fs::write(rootfs.join("etc/passwd"), "").unwrap();
+        symlink(
+            "../run/systemd/resolve/stub-resolv.conf",
+            rootfs.join("etc/resolv.conf"),
+        )
+        .unwrap();
+        let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ro-bind-try", "/dev/null", "/etc/resolv.conf"]),
+            "symlinked resolv.conf must be masked with --ro-bind-try: {args:?}"
+        );
+
+        // Allowed internal os-release symlinks succeed; arbitrary/escaping targets fail.
+        fs::create_dir_all(rootfs.join("usr/lib")).unwrap();
+        fs::write(rootfs.join("usr/lib/os-release"), "ID=ubuntu\n").unwrap();
+        for allowed in ["../usr/lib/os-release", "/usr/lib/os-release"] {
+            let _ = fs::remove_file(rootfs.join("etc/os-release"));
+            symlink(allowed, rootfs.join("etc/os-release")).unwrap();
+            assert!(
+                build_bwrap_args(&cfg, &paths, ":10", &mut log).is_ok(),
+                "expected allowed os-release symlink {allowed} to succeed"
+            );
+        }
+        for denied in ["../../outside", "/etc/shadow"] {
+            let _ = fs::remove_file(rootfs.join("etc/os-release"));
+            symlink(denied, rootfs.join("etc/os-release")).unwrap();
+            let err = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap_err();
+            assert!(
+                err.contains("sembolik bağlantı"),
+                "expected rejection for os-release -> {denied}, got {err}"
+            );
+        }
+        let _ = fs::remove_file(rootfs.join("etc/os-release"));
+
+        // Allowed systemd-resolved symlinks succeed in both net=true and net=false; arbitrary fail.
+        let mut net_cfg = cfg.clone();
+        net_cfg.net = true;
+        for allowed in [
+            "../run/systemd/resolve/stub-resolv.conf",
+            "/run/systemd/resolve/resolv.conf",
+        ] {
+            let _ = fs::remove_file(rootfs.join("etc/resolv.conf"));
+            symlink(allowed, rootfs.join("etc/resolv.conf")).unwrap();
+            assert!(
+                build_bwrap_args(&cfg, &paths, ":10", &mut log).is_ok(),
+                "expected allowed resolv.conf symlink {allowed} with net=false"
+            );
+            assert!(
+                build_bwrap_args(&net_cfg, &paths, ":10", &mut log).is_ok(),
+                "expected allowed resolv.conf symlink {allowed} with net=true"
+            );
+        }
+        let _ = fs::remove_file(rootfs.join("etc/resolv.conf"));
+        symlink("../../etc/shadow", rootfs.join("etc/resolv.conf")).unwrap();
+        assert!(build_bwrap_args(&cfg, &paths, ":10", &mut log)
+            .unwrap_err()
+            .contains("sembolik bağlantı"));
+        assert!(build_bwrap_args(&net_cfg, &paths, ":10", &mut log)
+            .unwrap_err()
+            .contains("sembolik bağlantı"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn share_folder_rejects_symlink_target() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = std::env::temp_dir().join(format!("safebox_share_sym_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let fake_home = tmp.join("home");
+        let victim_dir = tmp.join("victim_ssh");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(&victim_dir).unwrap();
+        symlink(&victim_dir, fake_home.join("SafeBox-Paylasim")).unwrap();
+
+        let share_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../usr/share/safebox")
+            .canonicalize()
+            .unwrap();
+        let paths = RuntimePaths::for_test_base(&tmp);
+        let cfg = SandboxConfig {
+            mode: SandboxMode::Rootfs,
+            desktop: DesktopEnvironment::Xfce,
+            ram_gb: 2,
+            cpu_cores: 1,
+            resolution: "1280x720".into(),
+            share_folder: true,
+            audio: false,
+            net: false,
+            seccomp: true,
+            rootfs: tmp.join("rootfs"),
+            share_dir,
+            import_file: None,
+        };
+
+        let prev_home = env::var_os("HOME");
+        env::set_var("HOME", &fake_home);
+        let mut log = None;
+        let res = build_bwrap_args(&cfg, &paths, ":10", &mut log);
+        match prev_home {
+            Some(v) => env::set_var("HOME", v),
+            None => env::remove_var("HOME"),
+        }
+        let err = res.unwrap_err();
+        assert!(err.contains("Paylaşım klasörü güvenli değil"), "err={err}");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::sys;
 
 const SCMP_ACT_ALLOW: u32 = 0x7FFF_0000;
-const SCMP_ACT_KILL: u32 = 0x0000_0000;
+const SCMP_ACT_KILL: u32 = 0x8000_0000; // SECCOMP_RET_KILL_PROCESS
 const SCMP_ACT_ERRNO_EPERM: u32 = 0x0005_0001; // EPERM = 1
 const SCMP_ACT_ERRNO_ENOSYS: u32 = 0x0005_0026; // ENOSYS = 38
 

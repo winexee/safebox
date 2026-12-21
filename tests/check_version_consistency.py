@@ -199,7 +199,21 @@ def _collect_auxiliary_checks(repo_root, expected_version):
     errors = []
 
     changelog_md = _read_text(repo_root, "CHANGELOG.md")
+    first_heading_match = re.search(r"^(#{1,2}\s+.+)$", changelog_md, flags=re.MULTILINE)
     changelog_headers = CHANGELOG_HEADER_RE.findall(changelog_md)
+    if not first_heading_match:
+        errors.append("Missing release header (e.g. '# SafeBox vX.Y.Z') in CHANGELOG.md")
+    else:
+        first_heading = first_heading_match.group(1)
+        first_ver_match = CHANGELOG_HEADER_RE.match(first_heading)
+        if not first_ver_match:
+            errors.append(
+                f"CHANGELOG.md top heading must be a versioned release header, got {first_heading!r}"
+            )
+        elif expected_version and first_ver_match.group(1) != expected_version:
+            errors.append(
+                f"CHANGELOG.md top release header v{first_ver_match.group(1)} does not match manifest version {expected_version!r}"
+            )
     if not changelog_headers:
         errors.append("Missing release header (e.g. '# SafeBox vX.Y.Z') in CHANGELOG.md")
     else:

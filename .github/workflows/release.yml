@@ -81,6 +81,30 @@ jobs:
             exit 1
           fi
 
+      - name: Verify embedded .deb metadata and installed status smoke test
+        run: |
+          deb_file="$(ls -1 ../safebox_*.deb | head -n 1)"
+          test -f "$deb_file"
+          deps="$(dpkg-deb -f "$deb_file" Depends)"
+          echo "Package Depends: $deps"
+          printf '%s\n' "$deps" | grep -Eq '(^|, )fuse3([ ,(|]|$)'
+          case "$deb_file" in
+            /*|./*|../*) ;;
+            *) deb_file="./$deb_file" ;;
+          esac
+          sudo apt-get install -y --no-install-recommends "$deb_file"
+          status_json="$(safebox-core status --json)"
+          echo "$status_json"
+          python3 - "$status_json" <<'PY'
+          import json, sys
+          payload = json.loads(sys.argv[1])
+          assert payload.get("rootfs_ok") is True, f"Expected rootfs_ok=True, got {payload!r}"
+          assert payload.get("running") is False, f"Expected running=False, got {payload!r}"
+          print("Embedded .deb smoke test OK")
+          PY
+          sudo dpkg -r safebox
+          test ! -e /usr/bin/safebox-core
+
       - name: Collect package and generate checksums
         run: |
           rm -rf dist

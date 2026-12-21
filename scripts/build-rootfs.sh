@@ -2,6 +2,7 @@
 # Build SafeBox pre-baked, zero-Snap Debian stable SquashFS RootFS image.
 # Usage: sudo ./scripts/build-rootfs.sh [--comp zstd|xz] [--suite bookworm] [--output usr/share/safebox/rootfs.squashfs]
 set -euo pipefail
+umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -117,7 +118,7 @@ if [ -n "$REPACK_FROM" ]; then
         if [ "$(id -u)" -eq 0 ]; then
             DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 LANG=C.UTF-8 chroot "$ROOTFS_DIR" "$@"
         elif command -v bwrap >/dev/null 2>&1; then
-            bwrap --bind "$ROOTFS_DIR" / --proc /proc --dev /dev --setenv LC_ALL C.UTF-8 --setenv LANG C.UTF-8 --setenv PATH /usr/sbin:/usr/bin:/sbin:/bin "$@"
+            bwrap --unshare-user --uid 0 --gid 0 --bind "$ROOTFS_DIR" / --proc /proc --dev /dev --setenv LC_ALL C.UTF-8 --setenv LANG C.UTF-8 --setenv PATH /usr/sbin:/usr/bin:/sbin:/bin "$@"
         else
             return 1
         fi
@@ -185,9 +186,9 @@ grep -qxF 'en_US.UTF-8 UTF-8' "${ROOTFS_DIR}/etc/locale.gen" || printf 'en_US.UT
 grep -qxF 'tr_TR.UTF-8 UTF-8' "${ROOTFS_DIR}/etc/locale.gen" || printf 'tr_TR.UTF-8 UTF-8\n' >> "${ROOTFS_DIR}/etc/locale.gen"
 run_in_chroot locale-gen
 
-printf '[3/6] Installing Cinnamon, XFCE, pure .deb Firefox ESR, lightweight apps, and dark themes...\n'
+printf '[3/6] Installing XFCE, pure .deb Firefox ESR, lightweight apps, and dark themes...\n'
 run_in_chroot apt-get update
-# Install policykit-1-gnome first so cinnamon-core never pulls gnome-shell / mutter.
+# Install policykit-1-gnome first so apt never pulls gnome-shell / mutter.
 run_in_chroot apt-get install -y --no-install-recommends policykit-1-gnome
 
 PACKAGES=(
@@ -202,10 +203,13 @@ PACKAGES=(
     gsettings-desktop-schemas
     xdg-utils
     procps
-    # Cinnamon & XFCE desktops
-    cinnamon-core
-    cinnamon-l10n
-    xfce4
+    gvfs
+    # XFCE desktop (minimal, lightweight, no Cinnamon)
+    xfce4-session
+    xfce4-panel
+    xfwm4
+    xfdesktop4
+    xfce4-settings
     xfce4-whiskermenu-plugin
     xfce4-terminal
     thunar
@@ -236,11 +240,10 @@ fi
 if [ ! -e "${ROOTFS_DIR}/usr/share/applications/firefox.desktop" ] && [ -f "${ROOTFS_DIR}/usr/share/applications/firefox-esr.desktop" ]; then
     ln -sf firefox-esr.desktop "${ROOTFS_DIR}/usr/share/applications/firefox.desktop"
 fi
-if [ -f "${ROOTFS_DIR}/etc/xdg/autostart/cinnamon-screensaver.desktop" ] && ! grep -q '^OnlyShowIn=' "${ROOTFS_DIR}/etc/xdg/autostart/cinnamon-screensaver.desktop"; then
-    printf 'OnlyShowIn=X-Cinnamon;\n' >> "${ROOTFS_DIR}/etc/xdg/autostart/cinnamon-screensaver.desktop"
-fi
 
 printf '[4/6] Verifying zero-Snap guarantee and native .deb Firefox binary...\n'
+# Intentional single-quoted dpkg-query format string.
+# shellcheck disable=SC2016
 if run_in_chroot dpkg-query -W -f='${Status}\n' snapd 2>/dev/null | grep -q 'install ok installed'; then
     printf '[FATAL] snapd was detected inside RootFS! Aborting build.\n' >&2
     exit 1
@@ -264,14 +267,16 @@ for ff_wrapper in "${ROOTFS_DIR}/usr/bin/firefox" "${ROOTFS_DIR}/usr/bin/firefox
         exit 1
     fi
 done
-for required_bin in bash cinnamon cinnamon-session nemo xfce4-session startxfce4 xfce4-terminal thunar firefox-esr mousepad ristretto xarchiver qpdfview galculator xfce4-taskmanager; do
-    if ! run_in_chroot sh -c "command -v $required_bin >/dev/null 2>&1"; then
+for required_bin in bash xfce4-session startxfce4 xfce4-panel xfwm4 xfdesktop xfce4-terminal thunar firefox-esr mousepad ristretto xarchiver qpdfview galculator xfce4-taskmanager; do
+    # Intentional single-quoted subshell; $1 is expanded inside chroot sh -c.
+    # shellcheck disable=SC2016
+    if ! run_in_chroot sh -c 'command -v "$1" >/dev/null 2>&1' _ "$required_bin"; then
         printf '[FATAL] Required binary missing in RootFS: %s\n' "$required_bin" >&2
         exit 1
     fi
 done
 
-printf '[5/6] Applying pre-baked dark theme, wallpaper, XFCE skel, and Cinnamon dconf...\n'
+printf '[5/6] Applying pre-baked dark theme, wallpaper, XFCE skel, and dconf defaults...\n'
 mkdir -p "${ROOTFS_DIR}/usr/share/backgrounds/safebox"
 python3 "${REPO_ROOT}/packaging/rootfs/generate-wallpaper.py" \
     "${ROOTFS_DIR}/usr/share/backgrounds/safebox/safebox-wallpaper.png"
@@ -297,8 +302,15 @@ cat > "${ROOTFS_DIR}/etc/dconf/profile/user" << 'EOF'
 user-db:user
 system-db:local
 EOF
-install -m 0644 "${REPO_ROOT}/packaging/rootfs/dconf/00-safebox-cinnamon" \
-    "${ROOTFS_DIR}/etc/dconf/db/local.d/00-safebox"
+cat > "${ROOTFS_DIR}/etc/dconf/db/local.d/00-safebox" << 'EOF'
+[org/gnome/desktop/interface]
+color-scheme='prefer-dark'
+gtk-theme='Arc-Dark'
+icon-theme='Papirus-Dark'
+cursor-theme='DMZ-White'
+font-name='Noto Sans 10'
+EOF
+chmod 0644 "${ROOTFS_DIR}/etc/dconf/db/local.d/00-safebox"
 run_in_chroot dconf update
 
 mkdir -p "${ROOTFS_DIR}/etc/firefox-esr/policies"
@@ -332,6 +344,9 @@ rm -rf "${ROOTFS_DIR:?}/var/lib/apt/lists/"* \
        "${ROOTFS_DIR:?}/tmp/"* \
        "${ROOTFS_DIR:?}/var/tmp/"* \
        "${ROOTFS_DIR:?}/var/log/"*.log
+if [ -d "${ROOTFS_DIR:?}/var/log" ]; then
+    find "${ROOTFS_DIR:?}/var/log" -type f -delete
+fi
 
 for mp in dev/pts dev proc sys run; do
     if mountpoint -q "${ROOTFS_DIR}/${mp}" 2>/dev/null; then
@@ -356,7 +371,7 @@ if [ -L "${ROOTFS:?}/etc/os-release" ] && [ -f "${ROOTFS:?}/usr/lib/os-release" 
     cp --remove-destination "${ROOTFS:?}/usr/lib/os-release" "${ROOTFS:?}/etc/os-release"
     chmod 0644 "${ROOTFS:?}/etc/os-release"
 fi
-for etc_target in passwd group shadow nsswitch.conf hostname hosts resolv.conf os-release; do
+for etc_target in passwd group shadow nsswitch.conf os-release; do
     if [ -L "${ROOTFS:?}/etc/${etc_target}" ]; then
         rm -f "${ROOTFS:?}/etc/${etc_target}"
     fi
@@ -365,6 +380,15 @@ for etc_target in passwd group shadow nsswitch.conf hostname hosts resolv.conf o
         chmod 0644 "${ROOTFS:?}/etc/${etc_target}"
     fi
 done
+# Always overwrite host-derived identity/resolver files deterministically so build-host data never leaks.
+rm -f "${ROOTFS:?}/etc/hostname" "${ROOTFS:?}/etc/hosts" "${ROOTFS:?}/etc/resolv.conf"
+printf 'safebox-sandbox\n' > "${ROOTFS:?}/etc/hostname"
+printf '127.0.0.1\tlocalhost\n127.0.1.1\tsafebox-sandbox\n::1\t\tlocalhost ip6-localhost ip6-loopback\n' > "${ROOTFS:?}/etc/hosts"
+: > "${ROOTFS:?}/etc/resolv.conf"
+if [ "$(id -u)" -eq 0 ]; then
+    chown root:root "${ROOTFS:?}/etc/hostname" "${ROOTFS:?}/etc/hosts" "${ROOTFS:?}/etc/resolv.conf"
+fi
+chmod 0644 "${ROOTFS:?}/etc/hostname" "${ROOTFS:?}/etc/hosts" "${ROOTFS:?}/etc/resolv.conf"
 # Unlink first so an absolute symlink (/var/lib/dbus/machine-id -> /etc/machine-id) can NEVER truncate the host file,
 # and keep both as real 0-byte regular files for mounts.rs bind-mount targets.
 rm -f "${ROOTFS:?}/etc/machine-id" "${ROOTFS:?}/var/lib/dbus/machine-id"
@@ -387,6 +411,34 @@ if [ -n "$REPACK_FROM" ] && [ "$(id -u)" -ne 0 ]; then
 import os, stat, sys
 
 rootfs, orig_pf, repack_pf = sys.argv[1], sys.argv[2], sys.argv[3]
+host_uid = os.getuid()
+host_gid = os.getgid()
+
+
+def unescape_pf_path(raw_path):
+    out = []
+    i = 0
+    length = len(raw_path)
+    while i < length:
+        if raw_path[i] == "\\" and i + 1 < length:
+            out.append(raw_path[i + 1])
+            i += 2
+        else:
+            out.append(raw_path[i])
+            i += 1
+    return "".join(out)
+
+
+def escape_pf_path(path):
+    return path.replace("\\", "\\\\").replace(" ", "\\ ")
+
+
+def sanitize_id(value, host_value):
+    if value == host_value or 1000 <= value < 65534:
+        return 0
+    return value
+
+
 orig_meta = {}
 with open(orig_pf, "r", encoding="utf-8", errors="surrogateescape") as fh:
     for raw in fh:
@@ -394,14 +446,19 @@ with open(orig_pf, "r", encoding="utf-8", errors="surrogateescape") as fh:
         if not line or line.startswith("#") or line.startswith("/ "):
             continue
         # Format from unsquashfs -pf: "<relpath> <TYPE> <time> <octal_mode> <uid> <gid> [rest...]"
-        # Note: relpath itself never contains spaces in Debian system paths, or we parse from right for D/R.
         parts = line.split(" ")
         for idx, tok in enumerate(parts):
             if tok in ("D", "R", "S") and idx >= 1 and idx + 4 < len(parts):
-                rel = " ".join(parts[:idx])
+                raw_rel = " ".join(parts[:idx])
                 mode_s, uid_s, gid_s = parts[idx + 2], parts[idx + 3], parts[idx + 4]
                 if mode_s.isdigit() and uid_s.isdigit() and gid_s.isdigit():
-                    orig_meta[rel] = (tok, mode_s, int(uid_s), int(gid_s))
+                    rel = unescape_pf_path(raw_rel)
+                    orig_meta[rel] = (
+                        tok,
+                        mode_s,
+                        sanitize_id(int(uid_s), host_uid),
+                        sanitize_id(int(gid_s), host_gid),
+                    )
                     break
 
 out_lines = []
@@ -413,13 +470,14 @@ for dirpath, dirnames, filenames in os.walk(rootfs, followlinks=False):
         full = os.path.join(dirpath, name)
         rel = os.path.relpath(full, rootfs)
         st = os.lstat(full)
+        pf_rel = escape_pf_path(rel)
         if stat.S_ISLNK(st.st_mode):
             target = os.readlink(full)
             _, _, uid, gid = orig_meta.get(rel, ("S", "777", 0, 0))
             if rel == "etc/skel" or rel.startswith("etc/skel/"):
                 uid, gid = 0, 0
             os.unlink(full)
-            out_lines.append(f"{rel} s 777 {uid} {gid} {target}")
+            out_lines.append(f"{pf_rel} s 777 {uid} {gid} {target}")
         elif stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode):
             cur_mode = f"{stat.S_IMODE(st.st_mode):o}"
             if rel in orig_meta and orig_meta[rel][0] in ("D", "R"):
@@ -432,15 +490,21 @@ for dirpath, dirnames, filenames in os.walk(rootfs, followlinks=False):
                 mode, uid, gid = cur_mode, 0, 0
             elif rel == "etc/machine-id":
                 mode, uid, gid = "444", 0, 0
-            elif rel in ("var/lib/dbus/machine-id", "etc/os-release", "etc/hosts", ".safebox-rootfs-complete"):
+            elif rel in (
+                "var/lib/dbus/machine-id",
+                "etc/os-release",
+                "etc/hostname",
+                "etc/hosts",
+                "etc/resolv.conf",
+                ".safebox-rootfs-complete",
+            ):
                 mode, uid, gid = "644", 0, 0
-            pf_rel = rel.replace("\\", "\\\\")
             out_lines.append(f"{pf_rel} m {mode} {uid} {gid}")
 
 with open(repack_pf, "w", encoding="utf-8", errors="surrogateescape") as out:
     out.write("\n".join(out_lines) + "\n")
 PY
-    PF_ARGS=(-pf "$REPACK_PF")
+    PF_ARGS=(-all-root -pseudo-override -pf "$REPACK_PF")
 fi
 
 printf '[6/6] Packing SquashFS image (%s) -> %s ...\n' "$COMP" "$OUTPUT"
@@ -453,6 +517,14 @@ else
     mksquashfs "$ROOTFS_DIR" "$TEMP_OUTPUT" -root-mode 0755 -root-uid 0 -root-gid 0 "${PF_ARGS[@]}" -comp xz -b 1M -no-xattrs -noappend
 fi
 chmod 0644 "$TEMP_OUTPUT"
+if command -v unsquashfs >/dev/null 2>&1; then
+    leaked_ids="$(unsquashfs -lln "$TEMP_OUTPUT" | awk '$2 ~ /^1000\// || $2 ~ /\/1000$/ {print; exit}' || true)"
+    if [ -n "$leaked_ids" ]; then
+        printf '[FATAL] Host UID/GID 1000 leaked into SquashFS image: %s\n' "$leaked_ids" >&2
+        rm -f "$TEMP_OUTPUT"
+        exit 1
+    fi
+fi
 mv -f "$TEMP_OUTPUT" "$OUTPUT"
 
 IMG_BYTES="$(stat -c '%s' "$OUTPUT")"

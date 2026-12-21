@@ -12,8 +12,8 @@ SafeBox is a Linux **namespace and seccomp-BPF container desktop** powered by Bu
 
 | Version / Target | Status | Notes |
 |------------------|--------|-------|
-| **SafeBox `2.1.x`** | Supported | Current release branch (`2.1.3`) |
-| **SafeBox `< 2.1.0`** | Unsupported | Upgrade to `2.1.x` for hardened kill switch, watchdog, file/dir permission hardening, RootFS atomic rollback, and seccomp fixes |
+| **SafeBox `2.2.x`** | Supported | Current release branch (`2.2.0`) |
+| **SafeBox `< 2.2.0`** | Unsupported | Upgrade to `2.2.x` for embedded SquashFS/`fuse3` support, `TasksMax`/`MemorySwapMax` limits, per-session `Xauthority`, `SECCOMP_RET_KILL_PROCESS`, and symlink hardening |
 | **Ubuntu 24.04 LTS+** | Supported (Full Runtime & GUI) | Requires Linux user namespaces, Bubblewrap (`bwrap`), `Xephyr`, `systemd --user` with Cgroup v2 (`cpu` & `memory` controllers), and GTK4/Libadwaita (`>= 1.4`); source builds require Rust `1.82+` (`rustup` if apt `rustc <= 1.75`) |
 | **Ubuntu 22.04 LTS** | Supported (Core / CLI only) | `safebox-core`, `safebox-setup`, `bwrap`, and Seccomp work; native apt `gir1.2-adw-1` (`1.1.7`) lacks `>= 1.4` APIs used by `SafeBoxGUI` |
 | **Debian 13 (Trixie)+** | Supported (Full Runtime & GUI) | Native `rustc 1.85.1` (`>= 1.82` MSRV) and `gir1.2-adw-1 1.7.6` (`>= 1.4`); Debian 12 (Bookworm) lacks both natively |
@@ -44,14 +44,16 @@ SafeBox follows **fail-closed, least-privilege defaults** in both CLI and GUI:
 
 | Control | Default | Behavior |
 |---------|---------|----------|
-| **Seccomp BPF (`seccomp`)** | **Enabled (`true`)** | Denies high-risk syscalls (`unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl`, `ptrace`, etc.) with `-EPERM`; rejects namespace-creation flags on `clone` and returns `-ENOSYS` on `clone3` (`x86_64` and `aarch64`). |
+| **Seccomp BPF (`seccomp`)** | **Enabled (`true`)** | Denies high-risk syscalls (`unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl`, `ptrace`, etc.) with `-EPERM`; rejects namespace-creation flags on `clone`, returns `-ENOSYS` on `clone3`, and kills architecture mismatches with `SECCOMP_RET_KILL_PROCESS` (`x86_64` and `aarch64`). |
+| **Cgroup v2 Limits** | **Fail-closed (`exit 107`)** | Enforces `MemoryMax`, `MemorySwapMax=0`, `TasksMax=1536`, and `CPUQuota` via `systemd-run --user --scope` alongside `taskset` CPU affinity. |
+| **Xephyr Authentication (`Xauthority`)** | **Per-session (`0600`)** | Generates a fresh 16-byte `MIT-MAGIC-COOKIE-1` cookie in `0700` `runtime_dir/Xauthority` (`0600`), launches `Xephyr -auth`, probes via `xlsclients` with that file, binds it `--ro-bind` at `/run/user/1000/Xauthority`, and removes it on exit. |
 | **Network (`net`)** | **Disabled (`false`)** | Unshares the network namespace (`--unshare-net`) and omits/masks `/etc/resolv.conf` (`/dev/null` bind in RootFS mode) unless explicitly enabled. |
 | **Audio (`audio`)** | **Disabled (`false`)** | PulseAudio and PipeWire sockets are not mounted into the guest unless enabled. |
-| **Writable Share (`shared_folder`)** | **Disabled (`false`)** | Even when requested via CLI or GUI, disabled automatically (`SAFEBOX_SHARE=0`) in Instant Host Read-Only mode. |
+| **Writable Share (`shared_folder`)** | **Disabled (`false`)** | Even when requested via CLI or GUI, disabled automatically (`SAFEBOX_SHARE=0`) in Instant Host Read-Only mode. In RootFS mode, `~/SafeBox-Paylasim` rejects symlinks, non-directories, and foreign ownership (`O_DIRECTORY \| O_NOFOLLOW` + UID check). |
 | **GPU / Host X11 (`DRI`, `:0`)** | **Disabled (not configurable)** | Host GPU nodes (`/dev/dri`, `/dev/nvidia*`) and host `:0` X11 sockets are never bound into the container. |
 | **Permission Persistence** | **Never saved** | Security-expanding permissions are session-only (`default_user_settings()` and `load_user_settings()` discard permission fields). |
 | **File Import (`--import-file`)** | **Private & Read-Only** | Rejects symlinks, FIFOs, and non-regular files via `symlink_metadata` + `O_NOFOLLOW \| O_NONBLOCK`; enforces `<= 256 MiB` limit, `16 MiB` free disk headroom, `(dev, ino)` & bounded byte-count/post-copy size TOCTOU checks; stages via `0600` temp file (`.safebox-imported-file.tmp`) -> `0400` (`fchmod`) finalized copy (`safebox-imported-file`) inside `0700` `runtime_dir` and binds `--ro-bind` at `/home/safebox/Imported/<filename>`. |
-| **Host Log & Runtime Files** | **Strict `0700` / `0600` + `O_NOFOLLOW`** | `log_dir` (`~/.local/share/safebox`) and `runtime_dir` (`$XDG_RUNTIME_DIR/safebox`) enforce `!symlink`, `uid == euid`, and `0700` while leaving parent `$XDG_RUNTIME_DIR` permissions untouched. `safebox-engine.log` and all runtime artifacts (`safebox.lock`, `safebox-stop.lock`, `safebox-state.json`, `safebox-bwrap.json`, `safebox-seccomp.bpf`, `safebox-core.pid`, `safebox-heartbeat`, `safebox-desktop-heartbeat`, `xephyr-closed`) enforce `O_NOFOLLOW \| O_NONBLOCK`, regular-file/`uid`/`(dev, ino)` checks, and `0600` mode, failing closed on tampering. |
+| **Host Log & Runtime Files** | **Strict `0700` / `0600` + `O_NOFOLLOW`** | `log_dir` (`~/.local/share/safebox`) and `runtime_dir` (`$XDG_RUNTIME_DIR/safebox`) enforce `!symlink`, `uid == euid`, and `0700` while leaving parent `$XDG_RUNTIME_DIR` permissions untouched. `safebox-engine.log` and all runtime artifacts (`safebox.lock`, `safebox-stop.lock`, `safebox-state.json`, `safebox-bwrap.json`, `safebox-seccomp.bpf`, `Xauthority`, `safebox-core.pid`, `safebox-heartbeat`, `safebox-desktop-heartbeat`, `xephyr-closed`) enforce `O_NOFOLLOW \| O_NONBLOCK`, regular-file/`uid`/`(dev, ino)` checks, and `0600` mode, failing closed on tampering. |
 
 ---
 
@@ -62,8 +64,9 @@ SafeBox follows **fail-closed, least-privilege defaults** in both CLI and GUI:
   - Excludes `/home`, `/root`, `/mnt`, `/media`, and host removable/block devices.
   - Because host binaries and global configuration under `/usr` and allowlisted `/etc` entries are readable inside the sandbox, **any sensitive data placed in world-readable host system directories or `/usr` could be readable by guest processes** (though not writable).
 - **Isolated RootFS Mode (`--mode rootfs`):**
-  - Boots an isolated Debian/Ubuntu filesystem tree installed under `/var/lib/safebox/rootfs` (mounted `--ro-bind`).
-  - Does not expose host `/usr` packages or host `/etc` configuration files (except resolver `/etc/resolv.conf` and, when present, `/run/systemd/resolve` when `NET=1`; masks `etc/resolv.conf` with `/dev/null` when `NET=0`), and optionally supports a writable `~/SafeBox-Paylasim` bind when explicitly enabled.
+  - Uses the embedded zero-Snap Debian Bookworm `rootfs.squashfs` image (mounted read-only via `fuse3`/`squashfuse` at `runtime_dir/rootfs-mnt`, or extracted to `~/.local/share/safebox/rootfs-extracted` via `unsquashfs` after symlink and `~2.2 GiB` free-space checks) or an optional `safebox-setup` Ubuntu RootFS under `/var/lib/safebox/rootfs` (mounted `--ro-bind`).
+  - Validates RootFS `/etc` bind targets against arbitrary/escaping symlinks (allowing only standard internal `etc/os-release -> {../,/}usr/lib/os-release` and `etc/resolv.conf -> {../,/}run/systemd/resolve/{stub-resolv,resolv}.conf` links).
+  - Does not expose host `/usr` packages or host `/etc` configuration files (except resolver `/etc/resolv.conf` and, when present, `/run/systemd/resolve` when `NET=1`; masks `etc/resolv.conf` with `/dev/null` when `NET=0`), and optionally supports a symlink-hardened writable `~/SafeBox-Paylasim` bind when explicitly enabled.
 
 ---
 

@@ -29,7 +29,7 @@ fn create_fake_rootfs(rootfs: &Path) {
     fs::create_dir_all(rootfs.join("usr/bin")).unwrap();
     fs::write(rootfs.join(".safebox-rootfs-complete"), b"").unwrap();
     make_executable(&rootfs.join("bin/bash"), "#!/bin/sh\nexit 0\n");
-    make_executable(&rootfs.join("usr/bin/cinnamon"), "#!/bin/sh\nexit 0\n");
+    make_executable(&rootfs.join("usr/bin/xfce4-session"), "#!/bin/sh\nexit 0\n");
 }
 
 fn ensure_bwrap_available() -> bool {
@@ -282,6 +282,7 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
         &mock_bin.join("Xephyr"),
         &format!(
             "#!/usr/bin/env bash\n\
+             if [ \"${{1:-}}\" = \"--version\" ]; then echo 'bubblewrap 0.12.0'; exit 0; fi\n\
              echo \"$*\" > \"{}\"\n\
              disp=\"${{1#:}}\"\n\
              touch \"/tmp/.X${{disp}}-lock\" \"/tmp/.X11-unix/X${{disp}}\"\n\
@@ -303,6 +304,7 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
         &mock_bin.join("systemd-run"),
         &format!(
             "#!/usr/bin/env bash\n\
+             if [ \"${{1:-}}\" = \"--version\" ]; then echo 'bubblewrap 0.12.0'; exit 0; fi\n\
              echo \"$*\" > \"{}\"\n\
              while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--exec-bwrap\" ] && [[ \"$1\" != *\"safebox-core\" ]]; do shift; done\n\
              exec \"$@\"\n",
@@ -313,6 +315,7 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
         &mock_bin.join("bwrap"),
         &format!(
             "#!/usr/bin/env bash\n\
+             if [ \"${{1:-}}\" = \"--version\" ]; then echo 'bubblewrap 0.12.0'; exit 0; fi\n\
              echo \"$*\" > \"{}\"\n\
              echo \"FD7_BYTES=$(wc -c <&7 2>/dev/null || echo ERR)\" > \"{}\"\n\
              echo '{{\"child-pid\": 99999}}' >&8 2>/dev/null || echo 'FD8=ERR' >> \"{}\"\n\
@@ -364,6 +367,9 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
             "XDG_RUNTIME_DIR",
             xdg.to_str().unwrap(),
             "--setenv",
+            "SAFEBOX_ALLOW_PATH_OVERRIDE",
+            "1",
+            "--setenv",
             "PATH",
             &format!("{}:/usr/bin:/bin", mock_bin.display()),
         ]);
@@ -404,13 +410,32 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
     let xephyr_args = fs::read_to_string(trace_dir.join("xephyr_args")).unwrap();
     assert!(xephyr_args.contains("-nolisten tcp"));
     assert!(xephyr_args.contains("-noreset"));
+    assert!(xephyr_args.contains("-resizeable"));
+    assert!(
+        xephyr_args.contains("-auth "),
+        "Xephyr must receive per-session -auth file: {xephyr_args}"
+    );
+    let systemd_args = fs::read_to_string(trace_dir.join("systemd_args")).unwrap();
+    assert!(
+        systemd_args.contains("MemorySwapMax=0"),
+        "systemd_args={systemd_args}"
+    );
+    assert!(
+        systemd_args.contains("TasksMax=1536"),
+        "systemd_args={systemd_args}"
+    );
     let bwrap_args = fs::read_to_string(trace_dir.join("bwrap_args")).unwrap();
     assert!(bwrap_args.contains("--unshare-cgroup-try"));
     assert!(bwrap_args.contains("--unshare-net"));
     assert!(bwrap_args.contains("--seccomp 7"));
     assert!(bwrap_args.contains("--info-fd 8"));
+    assert!(
+        bwrap_args.contains("--setenv XAUTHORITY /run/user/1000/Xauthority"),
+        "bwrap must receive XAUTHORITY: {bwrap_args}"
+    );
     assert!(!xdg.join("safebox/safebox-core.pid").exists());
     assert!(!xdg.join("safebox/safebox-seccomp.bpf").exists());
+    assert!(!xdg.join("safebox/Xauthority").exists());
 
     // 2. Child bwrap stderr is forwarded live to safebox-core stderr.
     let out_bwrap_error = run_in_bwrap(&[("MOCK_BWRAP_FAIL", "1")], &base_cmd);
@@ -640,6 +665,9 @@ print("REAL_HOST_RO_SECCOMP_IMPORT_OK", flush=True)
             "IMP2",
             second_import.to_str().unwrap(),
             "--setenv",
+            "SAFEBOX_ALLOW_PATH_OVERRIDE",
+            "1",
+            "--setenv",
             "PATH",
             &format!("{}:/usr/bin:/bin", mock_bin.display()),
             "/bin/bash",
@@ -847,6 +875,9 @@ echo "KILL_SWITCH_MATRIX_OK"
             "XDG_RUNTIME_DIR",
             xdg.to_str().unwrap(),
             "--setenv",
+            "SAFEBOX_ALLOW_PATH_OVERRIDE",
+            "1",
+            "--setenv",
             "PATH",
             &format!("{}:/usr/bin:/bin", mock_bin.display()),
             "/bin/bash",
@@ -1042,7 +1073,7 @@ fn create_executable_minimal_rootfs(rootfs: &Path) {
         )
         .unwrap();
     }
-    make_executable(&rootfs.join("usr/bin/cinnamon"), "#!/bin/sh\nexit 0\n");
+    make_executable(&rootfs.join("usr/bin/xfce4-session"), "#!/bin/sh\nexit 0\n");
 
     let bash_src = find_in_host_path("bash").expect("bash present");
     copy_elf_with_ldd_deps(rootfs, &bash_src, "/bin/bash");
@@ -1348,6 +1379,9 @@ fn real_desktop_session_openbox_dbus_and_exit_propagation() {
                     "XDG_RUNTIME_DIR",
                     xdg.to_str().unwrap(),
                     "--setenv",
+                    "SAFEBOX_ALLOW_PATH_OVERRIDE",
+                    "1",
+                    "--setenv",
                     "PATH",
                     &format!("{}:/usr/bin:/bin", mock_bin.display()),
                     "/bin/bash",
@@ -1519,6 +1553,9 @@ echo "REAL_XEPHYR_OPENBOX_LIFECYCLE_OK"
                 "XDG_RUNTIME_DIR",
                 xdg.to_str().unwrap(),
                 "--setenv",
+                "SAFEBOX_ALLOW_PATH_OVERRIDE",
+                "1",
+                "--setenv",
                 "PATH",
                 &format!("{}:/usr/bin:/bin", real_mock_bin.display()),
                 "/bin/bash",
@@ -1628,6 +1665,9 @@ fn real_isolation_seccomp_rootfs_net_audio_share_matrix() {
             "--setenv",
             "XDG_RUNTIME_DIR",
             xdg.to_str().unwrap(),
+            "--setenv",
+            "SAFEBOX_ALLOW_PATH_OVERRIDE",
+            "1",
             "--setenv",
             "PATH",
             &format!("{}:/usr/bin:/bin", mock_bin.display()),
@@ -2359,6 +2399,9 @@ echo "WATCHDOG_NO_AUTOKILL_RECOVERY_OK"
             "--setenv",
             "XDG_RUNTIME_DIR",
             xdg.to_str().unwrap(),
+            "--setenv",
+            "SAFEBOX_ALLOW_PATH_OVERRIDE",
+            "1",
             "--setenv",
             "PATH",
             &format!("{}:/usr/bin:/bin", mock_bin.display()),

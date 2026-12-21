@@ -11,7 +11,7 @@
   <url type="homepage">https://github.com/winexee/safebox</url>
   <description>
     <p>
-      SafeBox, Bubblewrap, Xephyr ve seçilebilir masaüstü ortamlarını (Openbox, IceWM, XFCE, Cinnamon)
+      SafeBox, Bubblewrap, Xephyr ve seçilebilir masaüstü ortamlarını (Openbox, IceWM, XFCE)
       kullanarak sistem dosyalarını ve kişisel verileri ayrıştıran tek kullanımlık bir konteyner (namespace) sandbox ortamı sunar.
     </p>
   </description>

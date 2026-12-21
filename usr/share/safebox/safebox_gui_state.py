@@ -14,19 +14,19 @@ from dataclasses import dataclass
 RAM_LIMITS = (1, 2, 3, 4, 6, 8)
 RESOLUTIONS = (
     "800x600",
-    "1024x600",
+    "1024x576",
     "1024x768",
-    "1280x600",
     "1280x720",
     "1366x768",
     "1600x900",
     "1920x1080",
 )
+XEPHYR_FRAME_WIDTH_MARGIN = 86
+XEPHYR_FRAME_HEIGHT_MARGIN = 69
 SANDBOX_MODES = ("host", "rootfs")
-DESKTOP_ENVIRONMENTS = ("cinnamon", "xfce")
+DESKTOP_ENVIRONMENTS = ("xfce",)
 HOST_DESKTOP_BINARIES = {
-    "cinnamon": ("cinnamon-session",),
-    "xfce": ("xfce4-session",),
+    "xfce": ("startxfce4", "xfce4-session"),
 }
 SECURITY_PROFILES = ("strict", "balanced", "dev")
 WATCHDOG_STALE_SECONDS = 15
@@ -93,8 +93,8 @@ TRANSLATIONS = {
         "watchdog": "Unresponsive session watchdog",
         "watchdog_description": "Detects a stalled SafeBox engine heartbeat and offers recovery.",
         "security_profile": "Security profile",
-        "security_profile_choose": "Choose a profile…",
         "security_profile_description": "Apply a session-only preset. Network, audio, and sharing are never saved.",
+        "security_profile_custom_hint": "Custom permission overrides are active for this session; select a profile to reset.",
         "profile_strict": "Strict (Isolated RootFS)",
         "profile_balanced": "Balanced (Instant Host)",
         "profile_dev": "Dev (Network + Writable Share)",
@@ -107,7 +107,7 @@ TRANSLATIONS = {
         "profile_applied": "Applied the {profile} profile. Permission choices are session-only.",
         "sandbox_mode": "Sandbox mode",
         "sandbox_mode_description": "Choose read-only host mode or a separate RootFS.",
-        "sandbox_mode_host_detail": "0 MB setup, read-only system, /home isolated.",
+        "sandbox_mode_host_detail": "0 MB setup, read-only host apps (/usr/share/applications), /home isolated. Falls back to Openbox + tint2 if the selected desktop is not installed on the host.",
         "sandbox_mode_rootfs_detail": "Separate Debian/Ubuntu RootFS, optional sharing.",
         "sandbox_mode_host": "Instant Host (0 MB)",
         "sandbox_mode_rootfs": "Isolated RootFS",
@@ -117,9 +117,10 @@ TRANSLATIONS = {
         "desktop_openbox": "Openbox",
         "desktop_icewm": "IceWM",
         "desktop_xfce": "XFCE",
-        "desktop_cinnamon": "Cinnamon",
-        "desktop_host_missing_hint": "{desktop} is not installed on this host — SafeBox will open the themed Openbox fallback session (or use Isolated RootFS).",
-        "desktop_host_installed_hint": "{desktop} is installed on this host and ready for Instant Host mode.",
+        "desktop_host_missing_hint": "{desktop} is not installed on this host — Instant Host will fall back to Openbox + tint2 and show host apps read-only.",
+        "desktop_host_installed_hint": "{desktop} is installed on this host and ready for Instant Host mode (host apps remain visible read-only).",
+        "host_mode_overview_fallback_notice": "Instant Host mode: {desktop} is not installed on this host, so Openbox + tint2 will open as a fallback and host applications (/usr/share/applications) will be visible read-only.",
+        "host_mode_overview_notice": "Instant Host mode: {desktop} will open using host applications (/usr/share/applications) mounted read-only; personal /home files stay isolated.",
         "host_mode_ready": "Instant Host ready",
         "host_mode_unavailable": "Instant Host unavailable",
         "core_binary_missing": "safebox-core binary not found in PATH, the source build, or /usr/bin.",
@@ -156,6 +157,7 @@ TRANSLATIONS = {
         "resource_cgroup_unavailable": "Cgroup v2 unavailable",
         "cgroup_telemetry_error": "Live resource telemetry unavailable (cgroup v2): {reason}",
         "resolution": "Screen resolution",
+        "resolution_workarea_hint": "{requested} is larger than the usable screen area and will start as {actual}. Hide the dock/panel or enlarge the window area for full size.",
         "display_settings": "Display",
         "hardware_acceleration": "Hardware acceleration",
         "hardware_acceleration_description": "GPU device passthrough is unavailable by design.",
@@ -244,6 +246,7 @@ TRANSLATIONS = {
         "sandbox_closed_log": "[CLOSED] Sandbox session terminated.",
         "sandbox_already_running_log": "[WARN] SafeBox is already running. Concurrent sessions are not allowed.",
         "sandbox_rootfs_missing_log": "[ERROR] RootFS is missing. Setup is required.",
+        "sandbox_squashfs_mount_failed_log": "[ERROR] Bundled RootFS image could not be mounted or extracted (SquashFS/FUSE error).",
         "sandbox_cgroup_failed_log": "[ERROR] Sandbox could not start because cgroup v2 / systemd-run resource limits could not be enforced (exit code: 107). Verify systemd --user and cgroup v2 availability.",
         "sandbox_unexpected_exit_log": "[ERROR] Unexpected sandbox exit (exit code: {code})",
         "sandbox_error_details_header": "--- Error Details ---",
@@ -295,11 +298,11 @@ TRANSLATIONS = {
         "watchdog": "Yanıtsız oturum izleyicisi",
         "watchdog_description": "SafeBox motorunun takılı kalan kalp atışını algılar ve kurtarma seçeneği sunar.",
         "security_profile": "Güvenlik profili",
-        "security_profile_choose": "Profil seçin…",
         "security_profile_description": "Yalnızca bu oturum için hazır ayar uygular. Ağ, ses ve paylaşım kaydedilmez.",
+        "security_profile_custom_hint": "Bu oturumda özel izin değişiklikleri etkin; sıfırlamak için bir profil seçin.",
         "profile_strict": "Sıkı (Tam İzole RootFS)",
         "profile_balanced": "Dengeli (Anında Ana Sistem)",
-        "profile_dev": "Geliştirici (Ağ + Yazılabilir Paylaşım)",
+        "profile_dev": "Geliştirici (Ağ + Yazılabilir)",
         "profile_custom": "Özel",
         "active_profile_badge": "Profil: {profile}",
         "active_profile_strict": "Sıkı",
@@ -309,7 +312,7 @@ TRANSLATIONS = {
         "profile_applied": "{profile} profili uygulandı. İzin tercihleri yalnızca bu oturum içindir.",
         "sandbox_mode": "Sanal alan modu",
         "sandbox_mode_description": "Salt okunur ana sistem veya ayrı RootFS seçin.",
-        "sandbox_mode_host_detail": "0 MB kurulum, salt okunur sistem, /home izole.",
+        "sandbox_mode_host_detail": "0 MB kurulum, ana sistem uygulamaları (/usr/share/applications) salt-okunur görünür, /home izole. Seçili masaüstü kurulu değilse Openbox + tint2 açılır.",
         "sandbox_mode_rootfs_detail": "Ayrı Debian/Ubuntu RootFS, isteğe bağlı paylaşım.",
         "sandbox_mode_host": "Anında Başlat (0 MB)",
         "sandbox_mode_rootfs": "Tam İzole RootFS",
@@ -319,9 +322,10 @@ TRANSLATIONS = {
         "desktop_openbox": "Openbox",
         "desktop_icewm": "IceWM",
         "desktop_xfce": "XFCE",
-        "desktop_cinnamon": "Cinnamon",
-        "desktop_host_missing_hint": "{desktop} bu bilgisayarda kurulu değil — temalı Openbox yedek oturumu açılır (veya Tam İzole RootFS kullanabilirsiniz).",
-        "desktop_host_installed_hint": "{desktop} bu bilgisayarda kurulu ve Anında Başlat modu için hazır.",
+        "desktop_host_missing_hint": "{desktop} bu bilgisayarda kurulu değil — Openbox + tint2 yedek oturumu açılır ve ana sistem uygulamaları salt-okunur görünür.",
+        "desktop_host_installed_hint": "{desktop} bu bilgisayarda kurulu ve Anında Başlat modu için hazır (ana sistem uygulamaları salt-okunur görünür).",
+        "host_mode_overview_fallback_notice": "Anında Ana Sistem modu: {desktop} bu bilgisayarda kurulu değil; Openbox + tint2 yedek oturumu açılacak ve ana sistem uygulamaları (/usr/share/applications) salt-okunur görünecek.",
+        "host_mode_overview_notice": "Anında Ana Sistem modu: {desktop} oturumunda ana sistem uygulamaları (/usr/share/applications) salt-okunur görünür; kişisel /home dosyalarınız izole kalır.",
         "host_mode_ready": "Anında Ana Sistem hazır",
         "host_mode_unavailable": "Anında Ana Sistem kullanılamıyor",
         "core_binary_missing": "safebox-core ikilisi PATH, kaynak derlemesi veya /usr/bin içinde bulunamadı.",
@@ -358,6 +362,7 @@ TRANSLATIONS = {
         "resource_cgroup_unavailable": "Cgroup v2 kullanılamıyor",
         "cgroup_telemetry_error": "Canlı kaynak izleme kullanılamıyor (cgroup v2): {reason}",
         "resolution": "Ekran çözünürlüğü",
+        "resolution_workarea_hint": "{requested} kullanılabilir ekran alanından büyük; {actual} olarak başlatılacak. Tam boyut için dock/paneli gizleyin veya pencere alanını büyütün.",
         "display_settings": "Ekran",
         "hardware_acceleration": "Donanım hızlandırması",
         "hardware_acceleration_description": "GPU aygıtı aktarımı tasarım gereği kullanılamaz.",
@@ -446,6 +451,7 @@ TRANSLATIONS = {
         "sandbox_closed_log": "[KAPANDI] Sanal alan sonlandırıldı.",
         "sandbox_already_running_log": "[UYARI] SafeBox zaten çalışıyor. Aynı anda birden fazla oturum açılamaz.",
         "sandbox_rootfs_missing_log": "[HATA] RootFS eksik. Kurulum gerekiyor.",
+        "sandbox_squashfs_mount_failed_log": "[HATA] Gömülü RootFS imajı bağlanamadı veya açılamadı (SquashFS/FUSE hatası).",
         "sandbox_cgroup_failed_log": "[HATA] cgroup v2 / systemd-run kaynak sınırları uygulanamadığı için sanal alan başlatılamadı (Hata kodu: 107). systemd --user ve cgroup v2 desteğini kontrol edin.",
         "sandbox_unexpected_exit_log": "[HATA] Beklenmeyen kapanış (Hata kodu: {code})",
         "sandbox_error_details_header": "--- Hata Detayı ---",
@@ -494,9 +500,9 @@ def default_user_settings(share_dir=None):
         "theme": "system",
         "cpu_limit": max(1, allowed_cpu_count() // 2),
         "ram_limit": min(4, max(available_ram_limits())),
-        "resolution": "1280x600",
+        "resolution": "1024x576",
         "sandbox_mode": "rootfs" if has_bundled_rootfs_squashfs(share_dir) else "host",
-        "desktop_environment": "cinnamon",
+        "desktop_environment": "xfce",
         "watchdog_enabled": True,
     }
 
@@ -507,12 +513,19 @@ def is_host_desktop_installed(desktop, which=shutil.which):
     return any(bool(which(binary)) for binary in binaries)
 
 
-def available_resolutions(workarea_width, workarea_height):
-    """Return launcher modes that fit the host workarea and Xephyr frame."""
+def available_resolutions(workarea_width, workarea_height, monitor_size=None):
+    """Return standard launcher modes.
+
+    With ``monitor_size`` every standard mode that fits the physical monitor is
+    listed; otherwise only modes fitting the workarea and Xephyr frame are.
+    """
     try:
-        max_width = max(800, int(workarea_width) - 16)
-        max_height = max(600, int(workarea_height) - 36)
-    except (TypeError, ValueError):
+        if monitor_size:
+            max_width, max_height = int(monitor_size[0]), int(monitor_size[1])
+        else:
+            max_width = max(800, int(workarea_width) - XEPHYR_FRAME_WIDTH_MARGIN)
+            max_height = max(600, int(workarea_height) - XEPHYR_FRAME_HEIGHT_MARGIN)
+    except (TypeError, ValueError, IndexError):
         return RESOLUTIONS
     return tuple(
         resolution
@@ -549,6 +562,35 @@ def fit_resolution_to_workarea(resolution, workarea_width, workarea_height):
         return "800x600"
     width, height = max(candidates, key=lambda size: size[0] * size[1])
     return f"{width}x{height}"
+
+
+def resolution_exceeds_workarea(resolution, workarea_width, workarea_height):
+    """Return True when a listed mode is taller/wider than the usable Xephyr area."""
+    return resolution not in available_resolutions(workarea_width, workarea_height)
+
+
+_TZ_NAME_RE = re.compile(r"^[A-Za-z0-9_+\-]+(?:/[A-Za-z0-9_+\-]+){0,2}$")
+
+
+def host_timezone_name(environ=None, timezone_path="/etc/timezone", localtime_path="/etc/localtime"):
+    """Return a safe IANA timezone name (e.g. Europe/Istanbul) or None."""
+    environ = os.environ if environ is None else environ
+    candidates = [environ.get("TZ", "").strip().lstrip(":")]
+    try:
+        with open(timezone_path, "r", encoding="utf-8") as handle:
+            candidates.append(handle.readline().strip())
+    except (OSError, UnicodeDecodeError):
+        pass
+    try:
+        target = os.readlink(localtime_path)
+        if "zoneinfo/" in target:
+            candidates.append(target.split("zoneinfo/", 1)[1])
+    except OSError:
+        pass
+    for name in candidates:
+        if name and ".." not in name and _TZ_NAME_RE.match(name):
+            return name
+    return None
 
 
 def total_memory_bytes(meminfo_path="/proc/meminfo"):
@@ -670,6 +712,24 @@ def detect_active_security_profile(*, sandbox_mode, seccomp, network, audio, sha
         if current == security_profile_settings(profile):
             return profile
     return "custom"
+
+
+def profile_index_for_state(*, sandbox_mode, seccomp, network, audio, shared_folder):
+    """Return the selected SECURITY_PROFILES index matching current mode and toggles."""
+    profile = detect_active_security_profile(
+        sandbox_mode=sandbox_mode,
+        seccomp=seccomp,
+        network=network,
+        audio=audio,
+        shared_folder=shared_folder,
+    )
+    if profile in SECURITY_PROFILES:
+        return SECURITY_PROFILES.index(profile)
+    if sandbox_mode == "host":
+        return SECURITY_PROFILES.index("balanced")
+    if network or shared_folder:
+        return SECURITY_PROFILES.index("dev")
+    return SECURITY_PROFILES.index("strict")
 
 
 def _watchdog_thresholds(status):
@@ -932,6 +992,31 @@ def get_app_version(metadata_paths=None):
     return FALLBACK_APP_VERSION
 
 
+def _is_trusted_root_executable(path):
+    """Return True only for root-owned, non-symlink executables in a trusted root-owned directory."""
+    try:
+        parent = os.path.dirname(os.path.abspath(path))
+        parent_st = os.lstat(parent)
+        if (
+            stat.S_ISLNK(parent_st.st_mode)
+            or not stat.S_ISDIR(parent_st.st_mode)
+            or parent_st.st_uid != 0
+            or (parent_st.st_mode & 0o022) != 0
+        ):
+            return False
+        file_st = os.lstat(path)
+        if (
+            stat.S_ISLNK(file_st.st_mode)
+            or not stat.S_ISREG(file_st.st_mode)
+            or file_st.st_uid != 0
+            or (file_st.st_mode & 0o022) != 0
+        ):
+            return False
+        return os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
 def resolve_bin(binary_name):
     """Resolve an executable across Snap, a source build, PATH, and /usr/bin."""
     snap_dir = os.environ.get("SNAP")
@@ -950,6 +1035,13 @@ def resolve_bin(binary_name):
         os.path.isfile(os.path.join(repo_root, "Cargo.toml"))
         and os.path.isdir(os.path.join(repo_root, "crates", "safebox-core"))
     )
+    if binary_name == "safebox-setup" and not is_source_checkout:
+        trusted_candidates = list(candidates)
+        trusted_candidates.append("/usr/bin/safebox-setup")
+        for path in trusted_candidates:
+            if _is_trusted_root_executable(path):
+                return path
+        return ""
     if is_source_checkout:
         candidates.extend(
             (

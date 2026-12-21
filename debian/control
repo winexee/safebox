@@ -33,11 +33,12 @@ Depends: ${misc:Depends},
          xterm,
          x11-utils,
          x11-xserver-utils,
+         fuse3,
          squashfuse | squashfs-tools,
          systemd
 Recommends: squashfuse, squashfs-tools, pulseaudio-utils | pipewire-pulse
 Suggests: debootstrap
 Description: Namespace tabanlı izole konteyner masaüstü ortamı
- SafeBox; Bubblewrap, Xephyr ve Openbox/IceWM/XFCE/Cinnamon oturumlarını
+ SafeBox; Bubblewrap, Xephyr ve Openbox/IceWM/XFCE oturumlarını
  birleştirerek Salt Okunur Ana Sistem veya İzole RootFS modunda çalışan
  konteyner (namespace) tabanlı bir sanal masaüstü ortamı sunar.

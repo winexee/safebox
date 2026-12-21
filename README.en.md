@@ -11,7 +11,7 @@
 
 SafeBox is a **Rust-powered**, **Bubblewrap**-based Linux **container (namespace)** desktop workspace designed to inspect untrusted files, browse in an ephemeral environment, and keep the host filesystem protected.
 
-**v2.2.0:** Added an embedded, zero-Snap Debian Bookworm `rootfs.squashfs` image (dark-themed Cinnamon and XFCE, native `.deb` Firefox ESR, and lightweight daily apps) with instant `squashfuse`/`unsquashfs` runtime mounting; simplified desktop choices to Cinnamon and XFCE and refined the dark Openbox + `tint2` fallback in Instant Host mode.
+**v2.2.0:** Added an embedded, zero-Snap Debian Bookworm `rootfs.squashfs` image (dark-themed, lightweight XFCE 4.18, native `.deb` Firefox ESR, and lightweight daily apps) with instant `squashfuse`/`unsquashfs` runtime mounting; streamlined the RootFS desktop to **XFCE** and refined the dark Openbox + `tint2` fallback in Instant Host mode.
 
 > ⚠️ **WARNING - Isolation Boundaries:** SafeBox is **NOT** a Virtual Machine (VM). It shares the host Linux kernel and does not provide hardware virtualization. GPU device nodes (`/dev/dri`, `/dev/nvidia*`) and the host `:0` X11 display are not passed through. Host Read-Only mode mounts selected system paths read-only and uses disposable `/home/safebox`, `/tmp`, `/var`, and `/run` directories inside Xephyr (`-nolisten tcp`).
 
@@ -20,17 +20,22 @@ SafeBox is a **Rust-powered**, **Bubblewrap**-based Linux **container (namespace
 ## ✨ Key Features & Polyglot Architecture
 
 - **Rust Core Engine (`crates/safebox-core`):** Compiled native binary with zero external crate dependencies (`cargo build --offline --locked`), modularized across `config`, `mounts`, `seccomp`, `import_file`, `lifecycle`, `telemetry`, `mock`, and `sys` to manage CLI validation, `flock`, `0700` log/runtime directories (leaving parent `$XDG_RUNTIME_DIR` untouched), `0600` `O_NOFOLLOW` runtime artifacts, signal/cleanup RAII guards, `Xephyr`, classic BPF seccomp generation (`x86_64` / `aarch64`), `--exec-bwrap` FD bridging, and `status --json`.
-- **Rust RootFS Installer (`crates/safebox-setup`):** Root-only `debootstrap` / `chroot` Cinnamon RootFS builder with per-component symlink checks, ownership/permission validation, exclusive `.safebox-setup.lock`, atomic `rootfs -> .old -> .tmp -> rootfs` upgrade keeping working RootFS intact on failure, validated `.old` rollback, reverse-order fail-closed submount unmount, and `SIGHUP`/`SIGINT`/`SIGTERM` cleanup.
-- **Sandbox modes and desktops:** Instant Host Read-Only mode starts without a RootFS download; Isolated RootFS remains available as an advanced mode. Desktop selection supports Auto (Openbox, IceWM, XFCE, Cinnamon) and explicit sessions.
+- **Rust RootFS Installer (`crates/safebox-setup`):** Root-only `debootstrap` / `chroot` XFCE RootFS builder with per-component symlink checks, ownership/permission validation, exclusive `.safebox-setup.lock`, atomic `rootfs -> .old -> .tmp -> rootfs` upgrade keeping working RootFS intact on failure, validated `.old` rollback, reverse-order fail-closed submount unmount, and `SIGHUP`/`SIGINT`/`SIGTERM` cleanup.
+- **Sandbox modes and desktops:** When the bundled `rootfs.squashfs` is present, the GUI defaults to **Isolated RootFS** (otherwise Instant Host Read-Only). The RootFS desktop is streamlined to dark-themed, lightweight **XFCE**, falling back to themed Openbox + `tint2` + `xterm` in Instant Host mode if XFCE is unavailable. The CLI (`--desktop`) continues to accept legacy `auto`/`openbox`/`icewm`/`cinnamon` values for compatibility (`cinnamon` -> `xfce`).
 - **Namespace Isolation:** Separates User, PID, UTS, IPC, Cgroup (`--unshare-cgroup-try`), and optional Network namespaces via Bubblewrap (`bwrap`).
-- **Seccomp BPF Filtering:** Denies high-risk syscalls (`unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl`, `ptrace`, etc.) with `-EPERM`; filters namespace flags on `clone`, and returns `ENOSYS` for `clone3` so libc can fall back to the filtered `clone` syscall (`x86_64` and `aarch64`).
-- **Fail-Closed Resource Limits:** Enforces Cgroup v2 `MemoryMax`, `CPUQuota`, and dynamic CPU affinity (`taskset`) through `systemd-run --user --scope` (`exit 107`).
+- **Seccomp BPF Filtering:** Denies high-risk syscalls (`unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl`, `ptrace`, etc.) with `-EPERM`; filters namespace flags on `clone`, returns `ENOSYS` for `clone3`, and uses `SECCOMP_RET_KILL_PROCESS` on architecture mismatch (`x86_64` and `aarch64`).
+- **Fail-Closed Resource Limits:** Enforces Cgroup v2 `MemoryMax`, `MemorySwapMax=0`, `TasksMax=1536`, `CPUQuota`, and dynamic CPU affinity (`taskset`) through `systemd-run --user --scope` (`exit 107`).
+- **Per-Session Xephyr Authentication:** Generates a fresh `0600` `Xauthority` (`MIT-MAGIC-COOKIE-1`) inside `0700` `runtime_dir`, starts `Xephyr -auth`, probes via `xlsclients` using that file, mounts it `--ro-bind` at `/run/user/1000/Xauthority`, and deletes it on shutdown.
 - **Emergency Kill Switch:** `safebox-core stop` acquires an exclusive `safebox-stop.lock`, validates PID identity (`/proc/<pid>/stat` `starttime`, executable, `cmdline`, `safebox-app.scope`), and terminates the sandbox cleanly (`SIGTERM` -> `SIGKILL`).
 - **Unresponsive Sandbox Watchdog:** Tracks engine (`15s`) and Xephyr desktop (`20s`) heartbeats separately with 2-strike GUI hysteresis and offers recovery without silent auto-kills.
 - **One-Click Security Profiles:** Quickly apply session-only **Strict**, **Balanced**, or **Dev** settings (with live profile badge and explicit Seccomp-off warning; permissions are never persisted in `settings.json`).
 - **Live Resource Monitor:** Displays cgroup v2 CPU% and memory usage in the interface with explicit `cgroup_error` diagnostics if cgroup v2 telemetry is unavailable.
 - **File Import (`--import-file`):** Validates a single regular host file (`<= 256 MiB`, `16 MiB` free headroom, `O_NOFOLLOW | O_NONBLOCK`, `(dev, ino)` + bounded size/byte-count TOCTOU checks; symlinks/FIFOs rejected), stages via a `0600` temp file finalized to `0400` (`fchmod`) inside `0700` `runtime_dir`, and mounts it `--ro-bind` at `/home/safebox/Imported/<filename>`.
 - **Python/GTK4 + Libadwaita Desktop & Bash Guest Init:** Modular bilingual UI (`safebox_gui.py`, `safebox_gui_state.py`, `safebox_diagnostics.py`) with Dark/Light/System themes and non-blocking telemetry polling, paired with a `shellcheck`-clean Bash guest entrypoint (`guest-init`).
+
+### 📦 Default RootFS Applications
+- **Embedded Debian Bookworm `rootfs.squashfs` (default, zero-Snap, `fuse3`/`squashfuse`):** native `.deb` **Firefox ESR**, **XFCE 4.18** (bottom panel, Whisker Menu, `Arc-Dark`/`Papirus-Dark`), **XFCE Terminal**, **Thunar**, **Mousepad**, **XFCE Task Manager**, Ristretto, Xarchiver, qpdfview, and Galculator.
+- **Optional Ubuntu RootFS (`safebox-setup`):** XFCE 4, Thunar, XFCE Terminal, Mousepad, XFCE Task Manager, and Epiphany.
 
 ---
 
@@ -103,14 +108,10 @@ sudo safebox-setup
 
 ### RootFS Optimization & Benchmark Suite
 
-- **Minimal direct Cinnamon 2D package set:** Replaces the `cinnamon-core` metapackage with explicit Cinnamon components (`cinnamon`, `cinnamon-session`, `cinnamon-control-center`, `cinnamon-settings-daemon`, `cinnamon-screensaver`, `muffin`, `cinnamon-l10n`, `dconf-gsettings-backend`, `librsvg2-common`). Preserves Nemo, GNOME Terminal, GNOME System Monitor, Gedit, Epiphany, `Yaru`/`Adwaita`/`DMZ-White` themes, and Turkish (`tr_TR.UTF-8`, `C.UTF-8`) localization while excluding Xephyr-unused `lightdm`, `xserver-xorg*`, `desktop-base`, and `plymouth`.
-- **Font and thumbnailer cleanup:** Replaces `fonts-noto` with `fonts-dejavu-core` alongside `fonts-liberation`, and removes XFCE's `tumbler` (Nemo uses its own thumbnailer).
+- **Minimal direct XFCE package set:** Installs explicit XFCE components (`xfce4-session`, `xfce4-panel`, `xfwm4`, `xfdesktop4`, `xfce4-settings`, `xfce4-whiskermenu-plugin`, `thunar`, `xfce4-terminal`, `mousepad`, `xfce4-taskmanager`) instead of the `xfce4` metapackage. Preserves `Arc-Dark`/`Papirus-Dark`/`DMZ-White` themes and Turkish (`tr_TR.UTF-8`, `C.UTF-8`) localization while excluding Xephyr-unused `lightdm`, `xserver-xorg*`, `desktop-base`, `plymouth`, and `gnome-shell`.
+- **Font and compositor tuning:** Uses `fonts-liberation` + `fonts-dejavu-core` and disables `xfwm4` compositing (`use_compositing = false`) and shadows for low RAM/CPU overhead inside Xephyr.
 - **`dpkg` `path-exclude` & `apt` tuning:** Writes `/etc/dpkg/dpkg.cfg.d/01-safebox-nodoc` before Stage 2 installs (preserving `tr*`, `en*`, `C*`, `locale.alias`, `/usr/share/doc/*/copyright`, and `/usr/share/i18n`), narrows Stage 1 `debootstrap` to `--components=main`, and passes `-o Acquire::Languages=none` to `apt-get update`.
-- **Recorded real & simulation measurements:**
-  - *Real Ubuntu 24.04.5 LTS VM comparison (`d01983e` vs working tree, `1280x800`, `6s`, `net=0`, `scripts/benchmark/compare_versions.py`)*: RootFS `1262.37 -> 1249.29 MiB` (`-13.08 MiB`, `678 -> 715` packages; `706` `copyright` files preserved vs `0` in `d01983e`), GUI idle `141.07 -> 141.58 MiB` (`0.333% -> 0.000%` CPU), Cinnamon idle `cg 317.05 -> 331.41 MiB` (`PSS 443.68 -> 457.34 MiB`, `0.81% -> 0.86%` CPU), healthy session ready `165.2 -> 112.0 ms`.
-  - *Real Ubuntu 22.04 (`jammy`) RootFS build & live Cinnamon 5.2 2D test (inside Ubuntu 24.04 VM)*: `1304.10 MiB` allocated (`1180.91 MiB` apparent, `691` packages, `682` `copyright` files preserved, `dpkg --audit` clean); Cinnamon 5.2.7, Nemo 5.2.4, GNOME Terminal 3.44.0, Gedit 41.0, GNOME System Monitor 42.0, and Epiphany 42.4 verified live.
-  - *APT metadata simulations (NOT live disk size)*: `noble` (`bench_disk.sh --simulate-noble`): `698 -> 662` pkgs (`-36`), `1217.36 -> 1150.12 MiB` `Installed-Size` (`-67.24 MiB`, `-21.78 MiB` download); `jammy` (`--simulate-jammy`): `681 -> 641` pkgs (`-40`), `1290.28 -> 1254.32 MiB` `Installed-Size` (`-35.97 MiB`, `-11.81 MiB` download).
-  - *Open finding:* During real `debootstrap` builds (unlike host `apt-get -s` simulations), `network-manager-gnome`'s `gnome-shell | policykit-1-gnome | polkit-1-auth-agent` OR dependency pulled `gnome-shell` on both `noble` and `jammy`, limiting net disk savings. See [`scripts/benchmark/README.md`](scripts/benchmark/README.md) to reproduce all 8 scenarios.
+- **Historical benchmark note:** See [`scripts/benchmark/README.md`](scripts/benchmark/README.md) for the reproducible 8-scenario suite and prior v2.1.x baseline notes.
 
 ---
 
@@ -131,7 +132,7 @@ cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 SAFEBOX_REQUIRE_SECCOMP_BWRAP=1 cargo test --workspace --offline --locked
 cargo build --release --offline --locked --workspace
-shellcheck --severity=style usr/bin/safebox usr/share/safebox/guest-init usr/share/safebox/safebox-guest-blocker packaging/arch/update-checksum.sh
+shellcheck --severity=style usr/bin/safebox usr/share/safebox/guest-init usr/share/safebox/safebox-guest-blocker scripts/build-rootfs.sh packaging/arch/update-checksum.sh
 shellcheck -s bash -e SC2034,SC2154,SC2164 packaging/arch/PKGBUILD
 python3 -m py_compile usr/share/safebox/safebox_gui.py usr/share/safebox/safebox_gui_state.py usr/share/safebox/safebox_diagnostics.py tests/test_safebox.py tests/test_sandbox_integration.py tests/check_version_consistency.py tests/gui_smoke.py
 python3 tests/check_version_consistency.py --tag v2.2.0

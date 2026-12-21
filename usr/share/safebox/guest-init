@@ -19,9 +19,7 @@ export XDG_SESSION_TYPE=x11
 export LIBGL_ALWAYS_SOFTWARE=1
 export GALLIUM_DRIVER=llvmpipe
 export vblank_mode=0
-export CLUTTER_BACKEND=x11
 export GDK_BACKEND=x11
-export CINNAMON_SOFTWARE_RENDERING=1
 export GTK_ENABLE_ANIMATIONS=0
 export GSK_RENDERER=cairo
 if [ ! -x /usr/libexec/gvfsd ] && [ ! -x /usr/lib/gvfs/gvfsd ]; then
@@ -37,10 +35,10 @@ chmod 1777 /tmp/.ICE-unix 2>/dev/null || true
 
 requested_desktop="${SAFEBOX_DESKTOP:-auto}"
 case "$requested_desktop" in
-    cinnamon2d)
-        requested_desktop=cinnamon
+    cinnamon|cinnamon2d)
+        requested_desktop=xfce
         ;;
-    auto|openbox|icewm|xfce|cinnamon)
+    auto|openbox|icewm|xfce)
         ;;
     *)
         printf 'Unknown desktop selection %s; using auto. / Bilinmeyen masaüstü seçimi %s; otomatik seçim kullanılacak.\n' \
@@ -56,7 +54,6 @@ desktop_available() {
             ;;
         icewm) command -v icewm-session >/dev/null 2>&1 ;;
         xfce) command -v startxfce4 >/dev/null 2>&1 || command -v xfce4-session >/dev/null 2>&1 ;;
-        cinnamon) command -v cinnamon-session >/dev/null 2>&1 ;;
         *) return 1 ;;
     esac
 }
@@ -65,9 +62,9 @@ selected_desktop="$requested_desktop"
 if [ "$selected_desktop" = "auto" ]; then
     selected_desktop=""
     if [ "${SAFEBOX_MODE:-host}" = "rootfs" ]; then
-        desktop_candidates=(cinnamon xfce openbox icewm)
+        desktop_candidates=(xfce openbox icewm)
     else
-        desktop_candidates=(openbox icewm xfce cinnamon)
+        desktop_candidates=(openbox icewm xfce)
     fi
     for candidate in "${desktop_candidates[@]}"; do
         if desktop_available "$candidate"; then
@@ -132,9 +129,9 @@ if [ "$selected_desktop" = "openbox" ]; then
         rm -f -- "$temporary"
     }
 
-    terminal_command="$(resolve_guest_command xterm xfce4-terminal lxterminal mate-terminal x-terminal-emulator || true)"
+    terminal_command="$(resolve_guest_command xterm xfce4-terminal lxterminal mate-terminal gnome-terminal kgx konsole x-terminal-emulator || true)"
     panel_command="$(resolve_guest_command tint2 lxpanel fbpanel || true)"
-    file_manager_command="$(resolve_guest_command pcmanfm thunar nemo nautilus || true)"
+    file_manager_command="$(resolve_guest_command pcmanfm thunar nautilus || true)"
     apps_menu_command="$HOME/.local/bin/safebox-apps-menu"
 
     write_apps_menu_script() {
@@ -450,11 +447,6 @@ case "$selected_desktop" in
         export XDG_CURRENT_DESKTOP=XFCE
         export DESKTOP_SESSION=xfce
         ;;
-    cinnamon)
-        session_command=(cinnamon-session --session cinnamon2d)
-        export XDG_CURRENT_DESKTOP=X-Cinnamon
-        export DESKTOP_SESSION=cinnamon2d
-        ;;
     terminal)
         if command -v xterm >/dev/null 2>&1; then
             session_command=(xterm -fa Monospace -fs 10 -bg '#1e1e2e' -fg '#cdd6f4' -cr '#f5e0dc' -title 'SafeBox Terminal')
@@ -464,10 +456,17 @@ case "$selected_desktop" in
             session_command=(lxterminal)
         elif command -v mate-terminal >/dev/null 2>&1; then
             session_command=(mate-terminal)
+        elif command -v gnome-terminal >/dev/null 2>&1; then
+            session_command=(gnome-terminal --wait)
+        elif command -v kgx >/dev/null 2>&1; then
+            session_command=(kgx)
+        elif command -v konsole >/dev/null 2>&1; then
+            session_command=(konsole)
         elif command -v x-terminal-emulator >/dev/null 2>&1; then
             session_command=(x-terminal-emulator)
         else
-            session_command=(/bin/bash)
+            printf '[ERROR] No X11 desktop environment or graphical terminal found in sandbox (install openbox, xterm, or another supported desktop/terminal). / [HATA] Sanal alanda hiçbir X11 masaüstü ortamı veya grafik terminal bulunamadı (openbox, xterm veya desteklenen bir masaüstü/terminal kurun).\n' >&2
+            exit 127
         fi
         export XDG_CURRENT_DESKTOP=SafeBox
         export DESKTOP_SESSION=safebox-terminal
@@ -478,28 +477,29 @@ if mkdir -p /var/tmp 2>/dev/null; then
     chmod 1777 /var/tmp 2>/dev/null || true
 fi
 mkdir -p /home/safebox/Desktop /home/safebox/Downloads /home/safebox/Documents /home/safebox/.config
+# Sandbox has no NetworkManager (network comes from bwrap --share-net); hide the misleading nm-applet tray icon.
+mkdir -p /home/safebox/.config/autostart
+printf '[Desktop Entry]\nType=Application\nName=Network\nExec=nm-applet\nHidden=true\nX-GNOME-Autostart-enabled=false\n' \
+    > /home/safebox/.config/autostart/nm-applet.desktop 2>/dev/null || true
+
+# Timezone: keep a TZ passed by safebox-core; otherwise derive a safe IANA name from the guest's /etc/timezone or /etc/localtime.
+if [ -z "${TZ:-}" ]; then
+    guest_tz=""
+    if [ -r /etc/timezone ]; then
+        IFS= read -r guest_tz < /etc/timezone || true
+    fi
+    if [ -z "$guest_tz" ] && [ -L /etc/localtime ]; then
+        guest_tz="$(readlink /etc/localtime 2>/dev/null || true)"
+        guest_tz="${guest_tz#*zoneinfo/}"
+    fi
+    if [[ "$guest_tz" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}$ ]] && [ -e "/usr/share/zoneinfo/$guest_tz" ]; then
+        export TZ="$guest_tz"
+    fi
+    unset guest_tz
+fi
 if [ -d /etc/skel ]; then
     cp -Rn /etc/skel/. /home/safebox/ 2>/dev/null || true
     chmod -R u+rwX /home/safebox/.config 2>/dev/null || true
-fi
-if [ "$selected_desktop" = "xfce" ]; then
-    xfwm4_cfg="/home/safebox/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml"
-    mkdir -p "${xfwm4_cfg%/*}"
-    if [ ! -f "$xfwm4_cfg" ] || ! grep -q 'vblank_mode' "$xfwm4_cfg" 2>/dev/null; then
-        cat > "$xfwm4_cfg" << 'XFWMEOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<channel name="xfwm4" version="1.0">
-  <property name="general" type="empty">
-    <property name="theme" type="string" value="Arc-Dark"/>
-    <property name="title_font" type="string" value="Noto Sans Bold 10"/>
-    <property name="use_compositing" type="bool" value="false"/>
-    <property name="vblank_mode" type="string" value="off"/>
-    <property name="button_layout" type="string" value="O|HMC"/>
-    <property name="workspace_count" type="int" value="2"/>
-  </property>
-</channel>
-XFWMEOF
-    fi
 fi
 if [ "${SAFEBOX_SHARE:-1}" = "1" ]; then
     mkdir -p /home/safebox/Paylasim
@@ -570,32 +570,52 @@ for app in "${GUEST_APPS[@]}"; do
                     elif command -v firefox >/dev/null 2>&1; then
                         replacement_exec="firefox %u"
                         replacement_icon="firefox"
+                    elif command -v epiphany >/dev/null 2>&1; then
+                        replacement_exec="epiphany %u"
+                        replacement_icon="web-browser"
                     fi
                     ;;
                 editor)
-                    command -v mousepad >/dev/null 2>&1 && replacement_exec="mousepad %U"
+                    if command -v mousepad >/dev/null 2>&1; then
+                        replacement_exec="mousepad %U"
+                    elif command -v gedit >/dev/null 2>&1; then
+                        replacement_exec="gedit %U"
+                    fi
                     ;;
                 terminal)
-                    command -v xfce4-terminal >/dev/null 2>&1 && replacement_exec="xfce4-terminal"
+                    if command -v xfce4-terminal >/dev/null 2>&1; then
+                        replacement_exec="xfce4-terminal"
+                    elif command -v gnome-terminal >/dev/null 2>&1; then
+                        replacement_exec="gnome-terminal"
+                    elif command -v xterm >/dev/null 2>&1; then
+                        replacement_exec="xterm"
+                    fi
                     ;;
                 monitor)
-                    command -v xfce4-taskmanager >/dev/null 2>&1 && replacement_exec="xfce4-taskmanager"
+                    if command -v xfce4-taskmanager >/dev/null 2>&1; then
+                        replacement_exec="xfce4-taskmanager"
+                    elif command -v gnome-system-monitor >/dev/null 2>&1; then
+                        replacement_exec="gnome-system-monitor"
+                    fi
                     ;;
                 home)
-                    command -v thunar >/dev/null 2>&1 && replacement_exec="thunar %U"
+                    if command -v thunar >/dev/null 2>&1; then
+                        replacement_exec="thunar %U"
+                    elif command -v pcmanfm >/dev/null 2>&1; then
+                        replacement_exec="pcmanfm %U"
+                    fi
                     ;;
                 share)
-                    command -v thunar >/dev/null 2>&1 && replacement_exec="thunar /home/safebox/Paylasim"
+                    if command -v thunar >/dev/null 2>&1; then
+                        replacement_exec="thunar /home/safebox/Paylasim"
+                    elif command -v pcmanfm >/dev/null 2>&1; then
+                        replacement_exec="pcmanfm /home/safebox/Paylasim"
+                    fi
                     ;;
             esac
             if [ -z "$replacement_exec" ]; then
                 continue
             fi
-        elif [ "$selected_desktop" = "xfce" ] && command -v thunar >/dev/null 2>&1; then
-            case "$app" in
-                home) replacement_exec="thunar %U" ;;
-                share) replacement_exec="thunar /home/safebox/Paylasim" ;;
-            esac
         fi
         dest_app="/home/safebox/Desktop/${app}.desktop"
         if cp "$app_file" "$dest_app" 2>/dev/null; then
@@ -655,7 +675,7 @@ if [ -n "${SAFEBOX_KB_LAYOUT:-}" ] && command -v setxkbmap >/dev/null 2>&1; then
     setxkbmap -layout "$SAFEBOX_KB_LAYOUT" >/dev/null 2>&1 || true
 fi
 
-# Host izolasyonunu sağlamak için sahte (mock) bir System DBus başlat (Cinnamon çökmesini engeller)
+# Host izolasyonunu sağlamak için sahte (mock) bir System DBus başlat (XFCE ve masaüstü bileşenlerinin çökmesini engeller)
 # --session yerine özel adres ile başlatılır; --fork soket dinlemeye hazır olana kadar bekler
 SYS_DBUS_PID=""
 cleanup_guest() {
@@ -731,69 +751,335 @@ run_guest_session() {
     return "$status"
 }
 
-if [ "$selected_desktop" = "cinnamon" ]; then
-    GUEST_BG_URI="none"
-    GUEST_BG_OPTS="none"
-    for _bg_candidate in /usr/share/backgrounds/safebox/safebox-wallpaper.png "$HOME/.local/share/safebox-wallpaper.png"; do
-        if [ -r "$_bg_candidate" ]; then
-            GUEST_BG_URI="file://${_bg_candidate}"
-            GUEST_BG_OPTS="zoom"
+if [ "$selected_desktop" = "xfce" ]; then
+    xfce_cfg_dir="/home/safebox/.config/xfce4/xfconf/xfce-perchannel-xml"
+    xfce_panel_dir="/home/safebox/.config/xfce4/panel"
+    mkdir -p "$xfce_cfg_dir" "$xfce_panel_dir/launcher-2" "$xfce_panel_dir/launcher-3" "$xfce_panel_dir/launcher-4"
+
+    xfce_menu_plugin="applicationsmenu"
+    for _wm_so in \
+        /usr/lib/x86_64-linux-gnu/xfce4/panel/plugins/libwhiskermenu.so \
+        /usr/lib/aarch64-linux-gnu/xfce4/panel/plugins/libwhiskermenu.so \
+        /usr/lib/xfce4/panel/plugins/libwhiskermenu.so; do
+        if [ -r "$_wm_so" ]; then
+            xfce_menu_plugin="whiskermenu"
             break
         fi
     done
-    # Apply Cinnamon dark defaults & disable heavy effects inside session D-Bus before starting Cinnamon.
-    cat > /tmp/.guest-session.sh << EOF
-#!/usr/bin/env bash
-if [ -n "\${SAFEBOX_RESOLUTION:-}" ] && command -v xrandr >/dev/null 2>&1; then
-    xrandr -s "\$SAFEBOX_RESOLUTION" >/dev/null 2>&1 || true
-fi
-if [ -n "\${SAFEBOX_KB_LAYOUT:-}" ] && command -v setxkbmap >/dev/null 2>&1; then
-    setxkbmap -layout "\$SAFEBOX_KB_LAYOUT" >/dev/null 2>&1 || true
-fi
-if command -v dconf >/dev/null 2>&1; then
-    dconf load /org/cinnamon/desktop/ << DCONF || true
-[background]
-picture-uri='${GUEST_BG_URI}'
-picture-options='${GUEST_BG_OPTS}'
-primary-color='#1e1e2e'
-color-shading-type='solid'
 
-[interface]
-cursor-theme='DMZ-White'
-gtk-theme='${GUEST_GTK_THEME}'
-icon-theme='${GUEST_ICON_THEME}'
-font-name='${GUEST_FONT_NAME}'
-clock-use-24h=true
-
-[wm/preferences]
-theme='${GUEST_GTK_THEME}'
-DCONF
-    if [ "${GUEST_GTK_THEME}" = "Arc-Dark" ]; then
-        dconf write /org/cinnamon/theme/name "'Arc-Dark'" >/dev/null 2>&1 || true
+    xfce_term_exec="xfce4-terminal"
+    xfce_term_icon="utilities-terminal"
+    if ! command -v xfce4-terminal >/dev/null 2>&1; then
+        if command -v gnome-terminal >/dev/null 2>&1; then
+            xfce_term_exec="gnome-terminal"
+        elif command -v xterm >/dev/null 2>&1; then
+            xfce_term_exec="xterm"
+        fi
     fi
-    dconf write /org/cinnamon/desktop-effects false >/dev/null 2>&1 || true
-    dconf write /org/cinnamon/desktop-effects-workspace false >/dev/null 2>&1 || true
-    dconf write /org/cinnamon/startup-animation false >/dev/null 2>&1 || true
-    dconf write /org/cinnamon/enable-vfade false >/dev/null 2>&1 || true
-    dconf write /org/x/editor/preferences/ui/color-scheme "'prefer-dark'" >/dev/null 2>&1 || true
-    dconf write /org/gnome/desktop/interface/color-scheme "'prefer-dark'" >/dev/null 2>&1 || true
-fi
-if [ ! -d /usr/share/cinnamon-session/sessions ] || [ -f /usr/share/cinnamon-session/sessions/cinnamon2d.session ]; then
-    exec cinnamon-session --session cinnamon2d
-else
-    exec cinnamon-session
-fi
+
+    xfce_fm_exec="thunar %U"
+    xfce_fm_icon="system-file-manager"
+    if ! command -v thunar >/dev/null 2>&1 && command -v pcmanfm >/dev/null 2>&1; then
+        xfce_fm_exec="pcmanfm %U"
+    fi
+
+    xfce_browser_exec="firefox-esr %u"
+    xfce_browser_icon="firefox-esr"
+    if ! command -v firefox-esr >/dev/null 2>&1; then
+        if command -v firefox >/dev/null 2>&1; then
+            xfce_browser_exec="firefox %u"
+            xfce_browser_icon="firefox"
+        elif command -v epiphany >/dev/null 2>&1; then
+            xfce_browser_exec="epiphany %u"
+            xfce_browser_icon="web-browser"
+        fi
+    fi
+
+    xfce_font_base="${GUEST_FONT_NAME% *}"
+    xfce_font_size="${GUEST_FONT_NAME##* }"
+    xfce_title_font="${xfce_font_base} Bold ${xfce_font_size}"
+
+    cat > "$xfce_cfg_dir/xfwm4.xml" << EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfwm4" version="1.0">
+  <property name="general" type="empty">
+    <property name="theme" type="string" value="${GUEST_GTK_THEME}"/>
+    <property name="title_font" type="string" value="${xfce_title_font}"/>
+    <property name="use_compositing" type="bool" value="false"/>
+    <property name="vblank_mode" type="string" value="off"/>
+    <property name="show_frame_shadow" type="bool" value="false"/>
+    <property name="show_popup_shadow" type="bool" value="false"/>
+    <property name="button_layout" type="string" value="O|HMC"/>
+    <property name="workspace_count" type="int" value="2"/>
+  </property>
+</channel>
 EOF
-    chmod +x /tmp/.guest-session.sh
-    run_guest_session /tmp/.guest-session.sh
+
+    cat > "$xfce_cfg_dir/xsettings.xml" << EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xsettings" version="1.0">
+  <property name="Net" type="empty">
+    <property name="ThemeName" type="string" value="${GUEST_GTK_THEME}"/>
+    <property name="IconThemeName" type="string" value="${GUEST_ICON_THEME}"/>
+    <property name="EnableEventSounds" type="bool" value="false"/>
+    <property name="EnableInputFeedbackSounds" type="bool" value="false"/>
+  </property>
+  <property name="Gtk" type="empty">
+    <property name="CursorThemeName" type="string" value="DMZ-White"/>
+    <property name="FontName" type="string" value="${GUEST_FONT_NAME}"/>
+    <property name="MonospaceFontName" type="string" value="DejaVu Sans Mono 10"/>
+    <property name="DialogsUseHeader" type="bool" value="false"/>
+  </property>
+  <property name="Xft" type="empty">
+    <property name="Antialias" type="int" value="1"/>
+    <property name="Hinting" type="int" value="1"/>
+    <property name="HintStyle" type="string" value="hintslight"/>
+    <property name="RGBA" type="string" value="rgb"/>
+  </property>
+</channel>
+EOF
+
+    cat > "$xfce_cfg_dir/xfce4-desktop.xml" << 'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfce4-desktop" version="1.0">
+  <property name="backdrop" type="empty">
+    <property name="screen0" type="empty">
+      <property name="monitor0" type="empty">
+        <property name="workspace0" type="empty">
+          <property name="color-style" type="int" value="0"/>
+          <property name="image-style" type="int" value="0"/>
+          <property name="rgba1" type="array">
+            <value type="double" value="0.117647"/>
+            <value type="double" value="0.133333"/>
+            <value type="double" value="0.164706"/>
+            <value type="double" value="1.000000"/>
+          </property>
+        </property>
+      </property>
+      <property name="monitordefault" type="empty">
+        <property name="workspace0" type="empty">
+          <property name="color-style" type="int" value="0"/>
+          <property name="image-style" type="int" value="0"/>
+          <property name="rgba1" type="array">
+            <value type="double" value="0.117647"/>
+            <value type="double" value="0.133333"/>
+            <value type="double" value="0.164706"/>
+            <value type="double" value="1.000000"/>
+          </property>
+        </property>
+      </property>
+      <property name="monitorscreen" type="empty">
+        <property name="workspace0" type="empty">
+          <property name="color-style" type="int" value="0"/>
+          <property name="image-style" type="int" value="0"/>
+          <property name="rgba1" type="array">
+            <value type="double" value="0.117647"/>
+            <value type="double" value="0.133333"/>
+            <value type="double" value="0.164706"/>
+            <value type="double" value="1.000000"/>
+          </property>
+        </property>
+      </property>
+      <property name="monitorXephyr0" type="empty">
+        <property name="workspace0" type="empty">
+          <property name="color-style" type="int" value="0"/>
+          <property name="image-style" type="int" value="0"/>
+          <property name="rgba1" type="array">
+            <value type="double" value="0.117647"/>
+            <value type="double" value="0.133333"/>
+            <value type="double" value="0.164706"/>
+            <value type="double" value="1.000000"/>
+          </property>
+        </property>
+      </property>
+    </property>
+  </property>
+  <property name="desktop-icons" type="empty">
+    <property name="file-icons" type="empty">
+      <property name="show-filesystem" type="bool" value="false"/>
+      <property name="show-removable" type="bool" value="false"/>
+      <property name="show-trash" type="bool" value="false"/>
+      <property name="show-home" type="bool" value="false"/>
+    </property>
+  </property>
+</channel>
+EOF
+
+    xfce_wallpaper=""
+    for _wp in /usr/share/backgrounds/safebox/safebox-wallpaper.png "$HOME/.local/share/safebox-wallpaper.png"; do
+        if [ -r "$_wp" ]; then
+            xfce_wallpaper="$_wp"
+            break
+        fi
+    done
+    if [ -n "$xfce_wallpaper" ]; then
+        sed -i "s|<property name=\"image-style\" type=\"int\" value=\"0\"/>|<property name=\"image-style\" type=\"int\" value=\"5\"/>\n          <property name=\"last-image\" type=\"string\" value=\"${xfce_wallpaper}\"/>|" "$xfce_cfg_dir/xfce4-desktop.xml" 2>/dev/null || true
+    fi
+
+    cat > "$xfce_cfg_dir/xfce4-panel.xml" << EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfce4-panel" version="1.0">
+  <property name="configver" type="int" value="2"/>
+  <property name="panels" type="array">
+    <value type="int" value="1"/>
+    <property name="dark-mode" type="bool" value="true"/>
+    <property name="panel-1" type="empty">
+      <property name="position" type="string" value="p=8;x=0;y=0"/>
+      <property name="length" type="uint" value="100"/>
+      <property name="position-locked" type="bool" value="true"/>
+      <property name="size" type="uint" value="48"/>
+      <property name="icon-size" type="uint" value="28"/>
+      <property name="background-style" type="uint" value="1"/>
+      <property name="background-rgba" type="array">
+        <value type="double" value="0.117647"/>
+        <value type="double" value="0.133333"/>
+        <value type="double" value="0.164706"/>
+        <value type="double" value="1.000000"/>
+      </property>
+      <property name="plugin-ids" type="array">
+        <value type="int" value="1"/>
+        <value type="int" value="2"/>
+        <value type="int" value="3"/>
+        <value type="int" value="4"/>
+        <value type="int" value="5"/>
+        <value type="int" value="6"/>
+        <value type="int" value="7"/>
+        <value type="int" value="8"/>
+      </property>
+    </property>
+  </property>
+  <property name="plugins" type="empty">
+    <property name="plugin-1" type="string" value="${xfce_menu_plugin}">
+      <property name="button-title" type="string" value="Uygulamalar"/>
+      <property name="show-button-title" type="bool" value="true"/>
+    </property>
+    <property name="plugin-2" type="string" value="launcher">
+      <property name="items" type="array">
+        <value type="string" value="terminal.desktop"/>
+      </property>
+    </property>
+    <property name="plugin-3" type="string" value="launcher">
+      <property name="items" type="array">
+        <value type="string" value="thunar.desktop"/>
+      </property>
+    </property>
+    <property name="plugin-4" type="string" value="launcher">
+      <property name="items" type="array">
+        <value type="string" value="firefox.desktop"/>
+      </property>
+    </property>
+    <property name="plugin-5" type="string" value="tasklist">
+      <property name="flat-buttons" type="bool" value="true"/>
+      <property name="grouping" type="uint" value="1"/>
+      <property name="show-handle" type="bool" value="false"/>
+      <property name="show-labels" type="bool" value="true"/>
+      <property name="sort-order" type="uint" value="1"/>
+    </property>
+    <property name="plugin-6" type="string" value="separator">
+      <property name="expand" type="bool" value="true"/>
+      <property name="style" type="uint" value="0"/>
+    </property>
+    <property name="plugin-7" type="string" value="systray">
+      <property name="square-icons" type="bool" value="true"/>
+      <property name="icon-size" type="int" value="24"/>
+    </property>
+    <property name="plugin-8" type="string" value="clock">
+      <property name="mode" type="uint" value="2"/>
+      <property name="digital-layout" type="uint" value="3"/>
+      <property name="digital-time-format" type="string" value="%d.%m %H:%M"/>
+      <property name="digital-time-font" type="string" value="${xfce_font_base} Bold 9"/>
+      <property name="digital-date-font" type="string" value="${xfce_font_base} 9"/>
+    </property>
+  </property>
+</channel>
+EOF
+
+    if [ -n "${SAFEBOX_KB_LAYOUT:-}" ]; then
+        cat > "$xfce_cfg_dir/keyboard-layout.xml" << EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="keyboard-layout" version="1.0">
+  <property name="Default" type="empty">
+    <property name="XkbDisable" type="bool" value="false"/>
+    <property name="XkbLayout" type="string" value="${SAFEBOX_KB_LAYOUT}"/>
+  </property>
+</channel>
+EOF
+    fi
+
+    cat > "$xfce_panel_dir/whiskermenu-1.rc" << 'EOF'
+button-title=Uygulamalar
+show-button-title=true
+show-button-icon=true
+button-icon=applications-system
+menu-width=420
+menu-height=420
+favorites=xfce4-terminal.desktop,thunar.desktop,firefox-esr.desktop,mousepad.desktop,xfce4-taskmanager.desktop
+EOF
+
+    cat > "$xfce_panel_dir/launcher-2/terminal.desktop" << EOF
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Exec=${xfce_term_exec}
+Icon=${xfce_term_icon}
+Terminal=false
+Categories=System;TerminalEmulator;
+EOF
+
+    cat > "$xfce_panel_dir/launcher-3/thunar.desktop" << EOF
+[Desktop Entry]
+Type=Application
+Name=Dosya Yöneticisi
+Exec=${xfce_fm_exec}
+Icon=${xfce_fm_icon}
+Terminal=false
+Categories=System;FileManager;
+EOF
+
+    cat > "$xfce_panel_dir/launcher-4/firefox.desktop" << EOF
+[Desktop Entry]
+Type=Application
+Name=Web Tarayıcısı
+Exec=${xfce_browser_exec}
+Icon=${xfce_browser_icon}
+Terminal=false
+Categories=Network;WebBrowser;
+EOF
+
+    cat > /tmp/.guest-xfce-session.sh << 'XFCEEOF'
+#!/usr/bin/env bash
+if [ -n "${SAFEBOX_RESOLUTION:-}" ] && command -v xrandr >/dev/null 2>&1; then
+    xrandr -s "$SAFEBOX_RESOLUTION" >/dev/null 2>&1 || true
+fi
+if [ -n "${SAFEBOX_KB_LAYOUT:-}" ] && command -v setxkbmap >/dev/null 2>&1; then
+    setxkbmap -layout "$SAFEBOX_KB_LAYOUT" >/dev/null 2>&1 || true
+fi
+if command -v gio >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; then
+    for _desktop_file in /home/safebox/Desktop/*.desktop; do
+        if [ -f "$_desktop_file" ]; then
+            _checksum="$(sha256sum "$_desktop_file" | awk '{print $1}')"
+            if [ -n "$_checksum" ]; then
+                gio set -t string "$_desktop_file" metadata::xfce-exe-checksum "$_checksum" >/dev/null 2>&1 || true
+            fi
+        fi
+    done
+fi
+if command -v startxfce4 >/dev/null 2>&1; then
+    exec startxfce4
 else
-    guest_status=0
-    run_guest_session "${session_command[@]}" || guest_status=$?
-    if [ "$guest_status" -ne 0 ]; then
-        exit "$guest_status"
-    fi
-    if [ -f /tmp/.guest-panel-failed ]; then
-        rm -f /tmp/.guest-panel-failed
-        exit 1
-    fi
+    exec xfce4-session
+fi
+XFCEEOF
+    chmod +x /tmp/.guest-xfce-session.sh
+    session_command=(/tmp/.guest-xfce-session.sh)
+fi
+
+guest_status=0
+run_guest_session "${session_command[@]}" || guest_status=$?
+if [ "$guest_status" -ne 0 ]; then
+    exit "$guest_status"
+fi
+if [ -f /tmp/.guest-panel-failed ]; then
+    rm -f /tmp/.guest-panel-failed
+    exit 1
 fi

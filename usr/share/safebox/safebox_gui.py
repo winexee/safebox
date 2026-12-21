@@ -18,6 +18,8 @@ from safebox_gui_state import (
     ACTIVE_POLL_INTERVAL_SECONDS,
     available_ram_limits,
     available_resolutions,
+    host_timezone_name,
+    resolution_exceeds_workarea,
     DEFAULT_PERMISSIONS,
     DESKTOP_ENVIRONMENTS,
     IDLE_POLL_INTERVAL_SECONDS,
@@ -30,12 +32,14 @@ from safebox_gui_state import (
     detect_active_security_profile,
     format_memory_usage,
     get_app_version,
+    has_bundled_rootfs_squashfs,
     idle_runtime_fingerprint,
     is_host_desktop_installed,
     load_user_settings,
     next_cpu_sample_state,
     parse_host_mode_status,
     poll_interval_seconds,
+    profile_index_for_state,
     resolve_bin,
     runtime_dir,
     security_profile_settings,
@@ -84,6 +88,25 @@ window.safebox-main popover.background > arrow {
 .console { background-color: @view_bg_color; color: @view_fg_color; }
 button.suggested-action { background-color: @accent_bg_color; color: @accent_fg_color; }
 """
+
+
+def _purge_safebox_cache(base_dir):
+    """Safely remove mock_* and extracted RootFS caches without following symlinks."""
+    if os.path.islink(base_dir):
+        raise OSError(f"Refusing to purge symlinked cache directory: {base_dir}")
+    targets = list(glob.glob(os.path.join(base_dir, "mock_*")))
+    for extra in ("rootfs-extracted", ".rootfs-extracted.tmp"):
+        candidate = os.path.join(base_dir, extra)
+        if os.path.lexists(candidate):
+            targets.append(candidate)
+    for target in targets:
+        if os.path.islink(target):
+            os.unlink(target)
+        elif os.path.isdir(target):
+            shutil.rmtree(target)
+        else:
+            os.remove(target)
+    return len(targets)
 
 
 def is_error_log_line(message, is_error=False):
@@ -168,10 +191,13 @@ class SafeBoxGUI:
         self.translatable = []
         self.window = Adw.ApplicationWindow(application=application)
         self.window.add_css_class("safebox-main")
-        self.window.set_default_size(1040, 720)
+        self.screen_workarea = self._host_screen_workarea()
+        self.window.set_default_size(
+            min(1040, max(760, self.screen_workarea[0] - 48)),
+            min(720, max(540, self.screen_workarea[1] - 48)),
+        )
         self.window.set_title(f"SafeBox {self.version}")
         self.window.connect("close-request", self._on_window_close_request)
-        self.screen_workarea = self._host_screen_workarea()
 
         Adw.StyleManager.get_default().set_color_scheme(
             (
@@ -332,6 +358,10 @@ class SafeBoxGUI:
         status_line.append(self.rootfs_badge)
         status_line.append(self.profile_badge)
         hero.append(status_line)
+        self.host_mode_notice = Gtk.Label(xalign=0, wrap=True)
+        self.host_mode_notice.add_css_class("muted")
+        self.host_mode_notice.set_visible(False)
+        hero.append(self.host_mode_notice)
         self.btn_start = Gtk.Button()
         self._bind(self.btn_start, "set_label", "start")
         self.btn_start.add_css_class("suggested-action")
@@ -405,11 +435,18 @@ class SafeBoxGUI:
             self.ram_limits.index(self.user_settings["ram_limit"]),
         )
         self.ram_combo.connect("notify::selected", self._on_resource_setting_changed)
-        self.resolutions = available_resolutions(*self.screen_workarea)
+        self.resolutions = available_resolutions(
+            *self.screen_workarea, monitor_size=getattr(self, "screen_monitor_size", None)
+        )
         if not self.resolutions:
             self.resolutions = ("800x600",)
         if self.user_settings["resolution"] not in self.resolutions:
-            self.user_settings["resolution"] = self.resolutions[-1]
+            fitted = fit_resolution_to_workarea(
+                self.user_settings["resolution"], *self.screen_workarea
+            )
+            self.user_settings["resolution"] = (
+                fitted if fitted in self.resolutions else self.resolutions[-1]
+            )
         self.res_combo = self._combo_row(
             resources,
             "resolution",
@@ -417,6 +454,7 @@ class SafeBoxGUI:
             self.resolutions.index(self.user_settings["resolution"]),
         )
         self.res_combo.connect("notify::selected", self._on_resource_setting_changed)
+        self._update_resolution_hint()
 
         monitor = self._preferences_group(page, "live_monitor")
         for title_key, attribute in (
@@ -623,13 +661,16 @@ class SafeBoxGUI:
             preferences,
             "security_profile",
             [
-                translate(self.language, "security_profile_choose"),
-                *[
-                    translate(self.language, f"profile_{profile}")
-                    for profile in SECURITY_PROFILES
-                ],
+                translate(self.language, f"profile_{profile}")
+                for profile in SECURITY_PROFILES
             ],
-            0,
+            profile_index_for_state(
+                sandbox_mode=self.user_settings["sandbox_mode"],
+                seccomp=DEFAULT_PERMISSIONS.seccomp,
+                network=DEFAULT_PERMISSIONS.network,
+                audio=DEFAULT_PERMISSIONS.audio,
+                shared_folder=DEFAULT_PERMISSIONS.shared_folder,
+            ),
         )
         self._bind(
             self.profile_combo,
@@ -724,21 +765,27 @@ class SafeBoxGUI:
                     for environment in DESKTOP_ENVIRONMENTS
                 ]
             )
+            self._update_resolution_hint()
             self.desktop_environment_combo.set_model(desktop_model)
             self.desktop_environment_combo.set_selected(
                 DESKTOP_ENVIRONMENTS.index(self.user_settings["desktop_environment"])
             )
             profile_model = self.Gtk.StringList.new(
                 [
-                    translate(self.language, "security_profile_choose"),
-                    *[
-                        translate(self.language, f"profile_{profile}")
-                        for profile in SECURITY_PROFILES
-                    ],
+                    translate(self.language, f"profile_{profile}")
+                    for profile in SECURITY_PROFILES
                 ]
             )
             self.profile_combo.set_model(profile_model)
-            self.profile_combo.set_selected(0)
+            self.profile_combo.set_selected(
+                profile_index_for_state(
+                    sandbox_mode=SANDBOX_MODES[self.sandbox_mode_combo.get_selected()],
+                    seccomp=self.chk_seccomp.get_active(),
+                    network=self.chk_net.get_active(),
+                    audio=self.chk_audio.get_active(),
+                    shared_folder=self.chk_share.get_active(),
+                )
+            )
         finally:
             self._updating_settings = False
 
@@ -770,9 +817,9 @@ class SafeBoxGUI:
         if self._updating_settings:
             return
         selected = row.get_selected()
-        if selected <= 0 or selected > len(SECURITY_PROFILES):
+        if selected < 0 or selected >= len(SECURITY_PROFILES):
             return
-        profile = SECURITY_PROFILES[selected - 1]
+        profile = SECURITY_PROFILES[selected]
         profile_values = security_profile_settings(profile)
         self._updating_settings = True
         try:
@@ -795,9 +842,6 @@ class SafeBoxGUI:
                 profile=translate(self.language, f"profile_{profile}"),
             )
         )
-        self._updating_settings = True
-        row.set_selected(0)
-        self._updating_settings = False
 
     def _on_watchdog_changed(self, row, _property):
         if self._updating_settings:
@@ -832,6 +876,29 @@ class SafeBoxGUI:
             translate(self.language, "active_profile_badge", profile=profile_name)
         )
         self.active_profile_name = profile
+        if hasattr(self, "profile_combo"):
+            target_idx = profile_index_for_state(
+                sandbox_mode=mode,
+                seccomp=seccomp,
+                network=network,
+                audio=audio,
+                shared_folder=shared_folder,
+            )
+            prev_updating = self._updating_settings
+            self._updating_settings = True
+            try:
+                if self.profile_combo.get_selected() != target_idx:
+                    self.profile_combo.set_selected(target_idx)
+            finally:
+                self._updating_settings = prev_updating
+            self.profile_combo.set_subtitle(
+                translate(
+                    self.language,
+                    "security_profile_custom_hint"
+                    if profile == "custom"
+                    else "security_profile_description",
+                )
+            )
         elevated_risk = (not seccomp) or network or audio or shared_folder
         if elevated_risk:
             self.profile_badge.remove_css_class("status-pill")
@@ -870,18 +937,31 @@ class SafeBoxGUI:
         ]
         if host_mode:
             desktop_label = translate(self.language, f"desktop_{selected_desktop}")
+            desktop_installed = is_host_desktop_installed(selected_desktop)
             hint_key = (
                 "desktop_host_installed_hint"
-                if is_host_desktop_installed(selected_desktop)
+                if desktop_installed
                 else "desktop_host_missing_hint"
             )
             self.desktop_environment_combo.set_subtitle(
                 translate(self.language, hint_key, desktop=desktop_label)
             )
+            if hasattr(self, "host_mode_notice"):
+                notice_key = (
+                    "host_mode_overview_notice"
+                    if desktop_installed
+                    else "host_mode_overview_fallback_notice"
+                )
+                self.host_mode_notice.set_text(
+                    translate(self.language, notice_key, desktop=desktop_label)
+                )
+                self.host_mode_notice.set_visible(True)
         else:
             self.desktop_environment_combo.set_subtitle(
                 translate(self.language, "desktop_environment_description")
             )
+            if hasattr(self, "host_mode_notice"):
+                self.host_mode_notice.set_visible(False)
         seccomp_active = self.chk_seccomp.get_active()
         if hasattr(self, "seccomp_warning_badge"):
             self.seccomp_warning_badge.set_visible(not seccomp_active)
@@ -901,7 +981,26 @@ class SafeBoxGUI:
         )[selected]
         self.Adw.StyleManager.get_default().set_color_scheme(scheme)
 
+    def _update_resolution_hint(self):
+        combo = getattr(self, "res_combo", None)
+        if combo is None:
+            return
+        requested = self._combo_value(combo)
+        if requested and resolution_exceeds_workarea(requested, *self.screen_workarea):
+            actual = fit_resolution_to_workarea(requested, *self.screen_workarea)
+            combo.set_subtitle(
+                translate(
+                    self.language,
+                    "resolution_workarea_hint",
+                    requested=requested,
+                    actual=actual,
+                )
+            )
+        else:
+            combo.set_subtitle("")
+
     def _on_resource_setting_changed(self, *_args):
+        self._update_resolution_hint()
         if not self._updating_settings:
             self._save_user_settings()
 
@@ -1521,6 +1620,8 @@ class SafeBoxGUI:
         return None
 
     def _fit_sandbox_resolution(self, requested):
+        if hasattr(self, "Gdk"):
+            self.screen_workarea = self._host_screen_workarea()
         return fit_resolution_to_workarea(requested, *self.screen_workarea)
 
     def _host_screen_workarea(self):
@@ -1533,6 +1634,7 @@ class SafeBoxGUI:
                 monitor_size = (geometry.width, geometry.height)
         except (AttributeError, RuntimeError):
             pass
+        self.screen_monitor_size = monitor_size
 
         workarea = None
         try:
@@ -1556,7 +1658,7 @@ class SafeBoxGUI:
         if workarea:
             return workarea
         if monitor_size:
-            return (max(800, monitor_size[0] - 32), max(600, monitor_size[1] - 132))
+            return (max(800, monitor_size[0] - 32), max(540, monitor_size[1] - 116))
         return (
             max(int(resolution.split("x", 1)[0]) for resolution in RESOLUTIONS),
             max(int(resolution.split("x", 1)[1]) for resolution in RESOLUTIONS),
@@ -1682,14 +1784,11 @@ class SafeBoxGUI:
                         )
                     else:
                         try:
-                            targets = glob.glob(os.path.expanduser("~/.local/share/safebox/mock_*"))
-                            for target in targets:
-                                if os.path.isdir(target):
-                                    shutil.rmtree(target)
-                                else:
-                                    os.remove(target)
+                            count = _purge_safebox_cache(
+                                os.path.expanduser("~/.local/share/safebox")
+                            )
                             msg = (
-                                translate(lang, "console_purge_done", count=len(targets)),
+                                translate(lang, "console_purge_done", count=count),
                                 False,
                             )
                         except Exception as e:
@@ -1891,6 +1990,10 @@ class SafeBoxGUI:
 
             rc = 1
             try:
+                launch_env = os.environ.copy()
+                host_tz = host_timezone_name()
+                if host_tz:
+                    launch_env["TZ"] = host_tz
                 proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
@@ -1899,6 +2002,7 @@ class SafeBoxGUI:
                     encoding="utf-8",
                     errors="replace",
                     bufsize=1,
+                    env=launch_env,
                 )
                 readers = [
                     threading.Thread(
@@ -1949,10 +2053,57 @@ class SafeBoxGUI:
             return
 
         if returncode == 105:
+            self._busy_starting = False
             self._busy_importing = False
-            self._update_status_labels()
-            self.append_log(translate(self.language, "sandbox_rootfs_missing_log"), is_error=True)
-            self._show_rootfs_dialog()
+            if not has_bundled_rootfs_squashfs():
+                self._update_status_labels()
+                self.append_log(
+                    translate(self.language, "sandbox_rootfs_missing_log"),
+                    is_error=True,
+                )
+                self._show_rootfs_dialog()
+                return
+            self.btn_start.set_sensitive(True)
+            self.btn_start.set_label(translate(self.language, "start"))
+            self.refresh_status()
+            log_path = os.path.expanduser("~/.local/share/safebox/safebox-engine.log")
+            recent_lines, log_read_error = read_recent_engine_log(log_path)
+            if log_read_error:
+                self.append_log(
+                    translate(
+                        self.language,
+                        "sandbox_error_dialog_log_read_failed",
+                        error=log_read_error,
+                    ),
+                    is_error=True,
+                )
+            self.append_log(
+                translate(self.language, "sandbox_squashfs_mount_failed_log"),
+                is_error=True,
+            )
+            error_lines = [
+                safe_display_text(line)
+                for line in recent_lines
+                if any(
+                    marker in line.lower()
+                    for marker in (
+                        "squashfs",
+                        "squashfuse",
+                        "unsquashfs",
+                        "/dev/fuse",
+                        "[hata]",
+                        "[error]",
+                    )
+                )
+            ]
+            if error_lines:
+                self.append_log(translate(self.language, "sandbox_error_details_header"))
+                for el in error_lines[-3:]:
+                    self.append_log(el, is_error=True)
+                self.append_log("-------------------")
+            elif log_read_error:
+                error_lines = [log_read_error]
+            self._show_sandbox_error_dialog(returncode, error_lines)
             return
 
         self.btn_start.set_sensitive(True)

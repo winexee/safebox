@@ -1,5 +1,5 @@
 //! SafeBox RootFS Setup Tool (Rust implementation).
-//! Atomically creates and verifies the isolated Ubuntu Cinnamon RootFS.
+//! Atomically creates and verifies the isolated Ubuntu XFCE RootFS.
 
 use std::env;
 use std::ffi::CString;
@@ -36,35 +36,29 @@ path-include=/usr/share/locale/tr_TR/*
 ";
 
 const ROOTFS_DESKTOP_PACKAGES: &[&str] = &[
-    // Keep policykit-1-gnome explicitly before cinnamon so apt satisfies
-    // network-manager-gnome's OR dependency (gnome-shell | policykit-1-gnome)
-    // without pulling gnome-shell, libmutter-*, or ubuntu-wallpapers*.
+    // Install policykit-1-gnome explicitly so apt does not pull gnome-shell.
     "policykit-1-gnome",
-    "cinnamon",
-    "cinnamon-session",
-    "cinnamon-control-center",
-    "cinnamon-settings-daemon",
-    "cinnamon-screensaver",
-    "muffin",
-    "cinnamon-l10n",
-    "dconf-gsettings-backend",
-    "librsvg2-common",
-    "nemo",
-    "gnome-terminal",
-    "gnome-system-monitor",
-    "gedit",
+    "xfce4-session",
+    "xfce4-panel",
+    "xfwm4",
+    "xfdesktop4",
+    "xfce4-settings",
+    "xfce4-whiskermenu-plugin",
+    "thunar",
+    "xfce4-terminal",
+    "mousepad",
+    "xfce4-taskmanager",
     "epiphany-browser",
+    "arc-theme",
+    "papirus-icon-theme",
     "adwaita-icon-theme",
     "dmz-cursor-theme",
-    "gnome-themes-extra",
     "fonts-liberation",
     "fonts-dejavu-core",
-    "dconf-cli",
+    "librsvg2-common",
+    "x11-xserver-utils",
     "dbus-x11",
     "locales",
-    "language-pack-gnome-tr-base",
-    "yaru-theme-icon",
-    "yaru-theme-gtk",
     "xdg-utils",
     "libgtk-3-0",
     "gvfs",
@@ -1961,14 +1955,17 @@ fn run_setup_with(cfg: SetupConfig, platform: &dyn SetupPlatform) -> i32 {
         return code;
     }
 
-    print_info("Cinnamon bileşenleri doğrulanıyor...");
+    print_info("XFCE bileşenleri doğrulanıyor...");
     let required_bins = [
-        "cinnamon",
-        "cinnamon-session",
-        "nemo",
-        "gnome-terminal",
-        "gnome-system-monitor",
-        "gedit",
+        "xfce4-session",
+        "startxfce4",
+        "xfce4-panel",
+        "xfwm4",
+        "xfdesktop",
+        "thunar",
+        "xfce4-terminal",
+        "mousepad",
+        "xfce4-taskmanager",
         "epiphany",
         "dbus-daemon",
         "dbus-run-session",
@@ -1991,14 +1988,14 @@ fn run_setup_with(cfg: SetupConfig, platform: &dyn SetupPlatform) -> i32 {
         return 1;
     }
 
-    for ver_bin in ["cinnamon-session", "cinnamon", "nemo"] {
+    for ver_bin in ["xfce4-session", "xfce4-panel", "thunar"] {
         if !platform.chroot_version_check(&tmp_str, ver_bin) {
             print_warn(&format!(
                 "{ver_bin} sürüm sorgusu başarısız (Display eksikliği olabilir)"
             ));
         }
     }
-    print_ok("Tüm Cinnamon bileşenleri başarıyla kuruldu ve çalıştırılabilir durumda.");
+    print_ok("Tüm XFCE bileşenleri başarıyla kuruldu ve çalıştırılabilir durumda.");
 
     print_info("Türkçe dil desteği ayarlanıyor...");
     if let Err(e) = platform.run_command(
@@ -2217,7 +2214,7 @@ fn run_setup_with(cfg: SetupConfig, platform: &dyn SetupPlatform) -> i32 {
     println!("  Konum : {}", rootfs_dir.display());
     println!("  Boyut : {rootfs_size}");
     println!("  Distro: {distro_label}");
-    println!("  DE    : Cinnamon");
+    println!("  DE    : XFCE");
     println!();
     println!("  Artık SafeBox'ı başlatabilirsiniz:");
     println!("    safebox");
@@ -2650,7 +2647,7 @@ mod tests {
         signal_on_chroot: Option<i32>,
         fail_debootstrap: bool,
         fail_chroot: bool,
-        create_cinnamon_bins: bool,
+        create_xfce_bins: bool,
         fail_unmount_path: Option<PathBuf>,
         leave_mount_in_mountinfo: bool,
         unmount_calls: RefCell<Vec<PathBuf>>,
@@ -2672,7 +2669,7 @@ mod tests {
                 signal_on_chroot: None,
                 fail_debootstrap: false,
                 fail_chroot: false,
-                create_cinnamon_bins: true,
+                create_xfce_bins: true,
                 fail_unmount_path: None,
                 leave_mount_in_mountinfo: false,
                 unmount_calls: RefCell::new(Vec::new()),
@@ -2818,14 +2815,17 @@ mod tests {
                 if self.fail_chroot {
                     return Err("mock chroot failed".into());
                 }
-                if self.create_cinnamon_bins {
+                if self.create_xfce_bins {
                     for bin in [
-                        "cinnamon",
-                        "cinnamon-session",
-                        "nemo",
-                        "gnome-terminal",
-                        "gnome-system-monitor",
-                        "gedit",
+                        "xfce4-session",
+                        "startxfce4",
+                        "xfce4-panel",
+                        "xfwm4",
+                        "xfdesktop",
+                        "thunar",
+                        "xfce4-terminal",
+                        "mousepad",
+                        "xfce4-taskmanager",
                         "epiphany",
                         "dbus-daemon",
                         "dbus-run-session",
@@ -2905,9 +2905,9 @@ mod tests {
         );
         assert_eq!(mock2.unmount_calls.borrow().len(), 3);
 
-        // Failure when required Cinnamon binaries are missing
+        // Failure when required XFCE binaries are missing
         let mut mock3 = MockPlatform::new(tmp.path().join("mountinfo3"));
-        mock3.create_cinnamon_bins = false;
+        mock3.create_xfce_bins = false;
         let rc3 = run_setup_with(
             SetupConfig {
                 auto_yes: true,
@@ -2948,7 +2948,7 @@ mod tests {
             COMPLETE_MARKER,
             &mock
         ));
-        assert!(rootfs.join("usr/bin/cinnamon").is_file());
+        assert!(rootfs.join("usr/bin/xfce4-session").is_file());
         assert!(!rootfs.join("old_only").exists());
         assert!(!rootfs.join(IN_PROGRESS_MARKER).exists());
         assert!(!rootfs_tmp.exists());
@@ -3407,43 +3407,33 @@ mod tests {
     }
 
     #[test]
-    fn rootfs_package_list_uses_minimal_cinnamon_and_preserves_apps_themes_l10n() {
-        let polkit_pos = ROOTFS_DESKTOP_PACKAGES
-            .iter()
-            .position(|&p| p == "policykit-1-gnome")
-            .expect("policykit-1-gnome must be explicitly listed");
-        let cinnamon_pos = ROOTFS_DESKTOP_PACKAGES
-            .iter()
-            .position(|&p| p == "cinnamon")
-            .expect("cinnamon must be listed");
-        assert!(
-            polkit_pos < cinnamon_pos,
-            "policykit-1-gnome must appear before cinnamon to prevent apt pulling gnome-shell"
-        );
+    fn rootfs_package_list_uses_minimal_xfce_and_preserves_apps_themes_l10n() {
         for required in [
             "policykit-1-gnome",
-            "cinnamon",
-            "cinnamon-session",
-            "cinnamon-control-center",
-            "cinnamon-settings-daemon",
-            "cinnamon-screensaver",
-            "muffin",
-            "cinnamon-l10n",
-            "dconf-gsettings-backend",
-            "librsvg2-common",
-            "nemo",
-            "gnome-terminal",
-            "gnome-system-monitor",
-            "gedit",
+            "xfce4-session",
+            "xfce4-panel",
+            "xfwm4",
+            "xfdesktop4",
+            "xfce4-settings",
+            "xfce4-whiskermenu-plugin",
+            "thunar",
+            "xfce4-terminal",
+            "mousepad",
+            "xfce4-taskmanager",
             "epiphany-browser",
-            "yaru-theme-icon",
-            "yaru-theme-gtk",
+            "arc-theme",
+            "papirus-icon-theme",
             "adwaita-icon-theme",
+            "dmz-cursor-theme",
             "fonts-liberation",
             "fonts-dejavu-core",
+            "librsvg2-common",
+            "x11-xserver-utils",
             "dbus-x11",
             "locales",
-            "language-pack-gnome-tr-base",
+            "xdg-utils",
+            "libgtk-3-0",
+            "gvfs",
         ] {
             assert!(
                 ROOTFS_DESKTOP_PACKAGES.contains(&required),
@@ -3452,7 +3442,11 @@ mod tests {
         }
 
         for excluded in [
+            "cinnamon",
             "cinnamon-core",
+            "cinnamon-session",
+            "nemo",
+            "muffin",
             "gnome-shell",
             "lightdm",
             "gdm3",

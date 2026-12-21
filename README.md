@@ -12,7 +12,7 @@
 
 SafeBox, Linux üzerinde şüpheli dosyaları incelemek, güvenli ortamda gezinmek ve ana sistem dosya yapısını korumak için geliştirilmiş, **Rust** çekirdekli ve **Bubblewrap** tabanlı bir **konteyner (namespace)** sanal alanıdır.
 
-**v2.2.0:** Ek indirme gerektirmeyen, Snap içermeyen gömülü Debian Bookworm `rootfs.squashfs` imajı (koyu temalı Cinnamon ve XFCE, saf `.deb` Firefox ESR ve temel günlük uygulamalar) ile `squashfuse`/`unsquashfs` çalışma zamanı desteği eklendi; masaüstü menüsü Cinnamon ve XFCE olarak sadeleştirildi ve Host modunda koyu temalı Openbox + `tint2` yedek oturumu iyileştirildi.
+**v2.2.0:** Ek indirme gerektirmeyen, Snap içermeyen gömülü Debian Bookworm `rootfs.squashfs` imajı (koyu temalı ve hafif XFCE 4.18, saf `.deb` Firefox ESR ve temel günlük uygulamalar) ile `squashfuse`/`unsquashfs` çalışma zamanı desteği eklendi; masaüstü deneyimi **XFCE** olarak sadeleştirildi ve Host modunda koyu temalı Openbox + `tint2` yedek oturumu iyileştirildi.
 
 > ⚠️ **UYARI - İzolasyon Sınırları:** SafeBox bir "Sanal Makine (VM)" DEĞİLDİR. Tam donanım izolasyonu sağlamaz ve çekirdeği ana sistemle paylaşır. GPU düğümleri (`/dev/dri`, `/dev/nvidia*`) ve ana sistem `:0` X11 soketi aktarılmaz. Salt Okunur Ana Sistem modu seçili sistem yollarını salt okunur bağlar; ev dizini (`/home/safebox`), `/tmp`, `/var` ve `/run` Xephyr (`-nolisten tcp`) içinde geçicidir.
 
@@ -23,10 +23,11 @@ SafeBox, Linux üzerinde şüpheli dosyaları incelemek, güvenli ortamda gezinm
 ### 🔒 Güvenlik & Yerel İkililer (Rust)
 * **Rust Çekirdek Motoru (`crates/safebox-core`):** Sıfır harici crate bağımlılığı ile derlenen (`--offline --locked`) yerel ikili; `config`, `mounts`, `seccomp`, `import_file`, `lifecycle`, `telemetry`, `mock` ve `sys` modülleriyle `flock` kilit yönetimi, `0700` çalışma zamanı/günlük dizinleri (üst `$XDG_RUNTIME_DIR` dizinine dokunmadan), `0600` `O_NOFOLLOW` çalışma zamanı dosyaları, sinyal tuzakları, `Xephyr` yaşam döngüsü, `--exec-bwrap` FD 7/8 köprüsü, `bwrap` yürütmesi ve `status --json` durum sözleşmesini yönetir.
 * **Rust RootFS Kurulumu (`crates/safebox-setup`):** Bileşen bazlı sembolik bağlantı reddi, sahip (`uid == euid`) ve yazma izni doğrulaması, münhasır `.safebox-setup.lock` kilidi, mevcut çalışan RootFS'i koruyan atomik `rootfs -> .old -> .tmp -> rootfs` geçişi, doğrulanmış `.old` geri alma, en derin/ters sırada fail-closed alt bağlama (`umount2`) ayrımı ve `SIGHUP`/`SIGINT`/`SIGTERM` temizliği sunar.
-* **Sanal Alan Modları ve Masaüstleri:** Varsayılan Anında Ana Sistem modu RootFS indirmeden başlar; Tam İzole RootFS gelişmiş seçenek olarak kalır. Masaüstü seçimi Otomatik (Openbox, IceWM, XFCE, Cinnamon) veya belirli bir oturum olabilir.
+* **Sanal Alan Modları ve Masaüstleri:** Gömülü `rootfs.squashfs` bulunduğunda arayüz varsayılan olarak **İzole RootFS** modunda açılır (yoksa Anında Ana Sistem modu kullanılır). RootFS masaüstü ortamı modern, hafif ve koyu temalı **XFCE** olarak yapılandırılmıştır; Host modunda XFCE kurulu değilse koyu temalı Openbox + `tint2` + `xterm` yedek oturumu açılır. CLI (`--desktop`) eski `auto`/`openbox`/`icewm`/`cinnamon` değerlerini uyumluluk için desteklemeye devam eder (`cinnamon` -> `xfce`).
 * **Namespace İzolasyonu:** Bubblewrap ile User, PID, UTS, IPC, Cgroup (`--unshare-cgroup-try`) ve isteğe bağlı Network namespace'leri ayrılır.
-* **Seccomp BPF Koruması:** Doğrudan Rust çekirdeği tarafından `x86_64` ve `aarch64` için üretilen klasik BPF filtresi (`seccomp.rs`) varsayılan olarak aktiftir; `unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl` ve `ptrace` gibi tehlikeli çekirdek çağrılarını `-EPERM` ile, `clone` ad alanı bayraklarını `-EPERM` ile ve `clone3` çağrısını `-ENOSYS` ile engeller.
-* **Sınırlandırılmış Kaynaklar:** Cgroup v2 (`systemd-run --user --scope`) ve `taskset` ile maksimum CPU ve RAM kullanım limiti fail-closed olarak uygulanır (`exit 107`).
+* **Seccomp BPF Koruması:** Doğrudan Rust çekirdeği tarafından `x86_64` ve `aarch64` için üretilen klasik BPF filtresi (`seccomp.rs`) varsayılan olarak aktiftir; `unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl` ve `ptrace` gibi tehlikeli çekirdek çağrılarını `-EPERM` ile, `clone` ad alanı bayraklarını `-EPERM` ile, `clone3` çağrısını `-ENOSYS` ile ve mimari uyuşmazlıklarını `SECCOMP_RET_KILL_PROCESS` ile engeller.
+* **Sınırlandırılmış Kaynaklar:** Cgroup v2 (`systemd-run --user --scope`: `MemoryMax`, `MemorySwapMax=0`, `TasksMax=1536`, `CPUQuota`) ve `taskset` ile maksimum CPU ve RAM kullanım limiti fail-closed olarak uygulanır (`exit 107`).
+* **Oturumluk Xephyr Kimlik Doğrulama:** Her oturumda `0700` `runtime_dir` altında `0600` izinli geçici `Xauthority` (`MIT-MAGIC-COOKIE-1`) üretilir; `Xephyr -auth` ile başlatılır ve konuk içine `/run/user/1000/Xauthority` olarak salt-okunur bağlanır.
 * **Acil Durdurma Anahtarı (Emergency Kill Switch):** `safebox-core stop` ile `safebox-stop.lock` kilidi alınır, `/proc/<pid>` yürütülebilir adı, `starttime`, `cmdline` ve `safebox-app.scope` doğrulaması yapılarak çalışan sanal alan durdurulur (`SIGTERM` -> `SIGKILL`).
 * **Yanıt Vermeyen Sanal Alan Watchdog'u:** Motor ve Xephyr masaüstü kalp atışlarını ayrı izler (`15s` / `20s`), 2 adımlı histerezis ile takılmalarda kurtarma seçeneği sunar (veri kaybını önlemek için sessiz otomatik kapatma yapmaz).
 * **Tek Tıklamalı Güvenlik Profilleri:** Strict, Balanced ve Dev profilleriyle oturum bazlı güvenlik ayarlarını hızlıca seçin; Genel Bakış'ta etkin profili görün (izinler `settings.json` içine asla kaydedilmez).
@@ -38,11 +39,12 @@ SafeBox, Linux üzerinde şüpheli dosyaları incelemek, güvenli ortamda gezinm
 * **Masaüstü Oturumu (`guest-init`):** Hafif Bash başlatıcısı izole D-Bus içinde seçilen masaüstünü veya otomatik olarak en hafif kurulu oturumu açar.
 
 ### 📦 Standart İçerik (RootFS)
-* **Epiphany:** Web tarayıcısı
-* **Nemo:** Dosya yöneticisi
-* **GNOME Terminal:** Komut satırı
-* **Gedit:** Metin düzenleyici
-* **GNOME System Monitor:** Kaynak takibi
+* **Gömülü Debian Bookworm `rootfs.squashfs` (varsayılan, Snap'siz, `fuse3`/`squashfuse`):**
+  * **Tarayıcı:** Firefox ESR (saf `.deb`, Türkçe dil paketiyle)
+  * **Masaüstü ve Terminal:** XFCE 4.18 (alt görev çubuğu, Whisker Menu, koyu `Arc-Dark`/`Papirus-Dark` tema), XFCE Terminal (`xfce4-terminal`), Thunar
+  * **Günlük Araçlar:** Mousepad, XFCE Task Manager (`xfce4-taskmanager`), Ristretto, Xarchiver, qpdfview, Galculator
+* **İsteğe Bağlı Ubuntu RootFS (`safebox-setup`):**
+  * XFCE 4, Thunar, XFCE Terminal, Mousepad, XFCE Task Manager, Epiphany
 
 ---
 
@@ -110,19 +112,15 @@ Varsayılan Anında Ana Sistem modu RootFS indirmez. Tam İzole RootFS modu içi
 ```bash
 sudo safebox-setup
 ```
-*(Etkileşimsiz çalıştırma için `sudo safebox-setup --yes`. Bu işlem internet hızınıza bağlı olarak birkaç dakika sürebilir ve Cinnamon tabanlı minimal bir Ubuntu sistemini `/var/lib/safebox/rootfs` dizinine kurar.)*
+*(Etkileşimsiz çalıştırma için `sudo safebox-setup --yes`. Bu işlem internet hızınıza bağlı olarak birkaç dakika sürebilir ve XFCE tabanlı minimal bir Ubuntu sistemini `/var/lib/safebox/rootfs` dizinine kurar.)*
 `--distro` yalnızca `noble` (Ubuntu 24.04) ve `jammy` (Ubuntu 22.04) değerlerini kabul eder; diğer kod adları ve kontrol karakterleri kurulmadan reddedilir.
 
 ### RootFS Optimizasyonu ve Benchmark Altyapısı
 
-- **Minimal doğrudan Cinnamon 2D paket listesi:** `cinnamon-core` yerine doğrudan Cinnamon bileşenleri (`cinnamon`, `cinnamon-session`, `cinnamon-control-center`, `cinnamon-settings-daemon`, `cinnamon-screensaver`, `muffin`, `cinnamon-l10n`, `dconf-gsettings-backend`, `librsvg2-common`) kurulur. Nemo, GNOME Terminal, GNOME System Monitor, Gedit, Epiphany, `Yaru`/`Adwaita`/`DMZ-White` temaları ve Türkçe (`tr_TR.UTF-8`, `C.UTF-8`) desteği eksiksiz korunurken Xephyr mimarisinde gerekmeyen `lightdm`, `xserver-xorg*`, `desktop-base` ve `plymouth` bağımlılıkları dışlanır.
-- **Font ve yardımcı araç sadeleştirmesi:** `fonts-noto` yerine `fonts-liberation` + `fonts-dejavu-core`, XFCE'ye özgü `tumbler` çıkarılarak (Nemo dahili thumbnailer kullanır) gereksiz boyut azaltıldı.
+- **Minimal doğrudan XFCE paket listesi:** `xfce4` meta paketi yerine doğrudan çekirdek XFCE bileşenleri (`xfce4-session`, `xfce4-panel`, `xfwm4`, `xfdesktop4`, `xfce4-settings`, `xfce4-whiskermenu-plugin`, `thunar`, `xfce4-terminal`, `mousepad`, `xfce4-taskmanager`) kurulur. `Arc-Dark`/`Papirus-Dark`/`DMZ-White` temaları ve Türkçe (`tr_TR.UTF-8`, `C.UTF-8`) desteği korunurken Xephyr mimarisinde gerekmeyen `lightdm`, `xserver-xorg*`, `desktop-base`, `plymouth` ve `gnome-shell` bağımlılıkları dışlanır.
+- **Font ve yardımcı araç sadeleştirmesi:** `fonts-noto` yerine `fonts-liberation` + `fonts-dejavu-core` kullanılır ve kompozitör (`use_compositing = false`) ile pencere gölgeleri kapatılarak düşük RAM/CPU tüketimi sağlanır.
 - **`dpkg` `path-exclude` ve `apt` temizliği:** Kurulum öncesi `/etc/dpkg/dpkg.cfg.d/01-safebox-nodoc` yazılarak dokümantasyon/man/info/groff/lintian ve yabancı yereller (`tr*`, `en*`, `C*`, `locale.alias` ve `/usr/share/i18n` korunarak) dışlanır; Aşama 1 `debootstrap` `--components=main` ve `apt-get update -o Acquire::Languages=none` kullanır.
-- **Ölçülen gerçek değerler ve simülasyonlar:**
-  - *Gerçek Ubuntu 24.04.5 LTS VM karşılaştırması (`d01983e` vs güncel çalışma ağacı, `1280x800`, `6s`, `net=0`, `scripts/benchmark/compare_versions.py`)*: RootFS `1262.37 -> 1249.29 MiB` (`-13.08 MiB`, `678 -> 715` paket; yeni sürümde `706` `copyright` dosyası korundu, `d01983e`'de `0`), GUI boşta `141.07 -> 141.58 MiB` (`0.333% -> 0.000%` CPU), Cinnamon boşta `cg 317.05 -> 331.41 MiB` (`PSS 443.68 -> 457.34 MiB`, `0.81% -> 0.86%` CPU), sağlıklı oturum açılışı `165.2 -> 112.0 ms`.
-  - *Gerçek Ubuntu 22.04 (`jammy`) RootFS kurulumu ve canlı Cinnamon 5.2 2D testi (Ubuntu 24.04 VM içinde)*: `1304.10 MiB` tahsis edilen (`1180.91 MiB` apparent, `691` paket, `682` `copyright` dosyası korundu, `dpkg --audit` temiz); Cinnamon 5.2.7, Nemo 5.2.4, GNOME Terminal 3.44.0, Gedit 41.0, GNOME System Monitor 42.0 ve Epiphany 42.4 canlı doğrulandı.
-  - *APT metadata simülasyonları (canlı disk boyutu değildir)*: `noble` (`bench_disk.sh --simulate-noble`): `698 -> 662` paket (`-36`), `1217.36 -> 1150.12 MiB` `Installed-Size` (`-67.24 MiB`, `-21.78 MiB` indirme); `jammy` (`--simulate-jammy`): `681 -> 641` paket (`-40`), `1290.28 -> 1254.32 MiB` `Installed-Size` (`-35.97 MiB`, `-11.81 MiB` indirme).
-  - *Açık bulgu:* Gerçek `debootstrap` kurulumunda (host `apt-get -s` simülasyonundan farklı olarak) `network-manager-gnome`'un `gnome-shell | policykit-1-gnome | polkit-1-auth-agent` bağımlılığı hem `noble` hem `jammy` üzerinde `gnome-shell` paketini çektiği için net disk kazancı sınırlı kaldı. 8 senaryoyu tekrarlamak için [`scripts/benchmark/README.md`](scripts/benchmark/README.md).
+- **Geçmiş benchmark notu:** v2.1.x dönemindeki Cinnamon 2D karşılaştırma ölçümleri ve 8 senaryoyu tekrarlamak için [`scripts/benchmark/README.md`](scripts/benchmark/README.md) dosyasına bakın.
 
 ---
 
@@ -156,7 +154,7 @@ cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 SAFEBOX_REQUIRE_SECCOMP_BWRAP=1 cargo test --workspace --offline --locked
 cargo build --release --offline --locked --workspace
-shellcheck --severity=style usr/bin/safebox usr/share/safebox/guest-init usr/share/safebox/safebox-guest-blocker packaging/arch/update-checksum.sh
+shellcheck --severity=style usr/bin/safebox usr/share/safebox/guest-init usr/share/safebox/safebox-guest-blocker scripts/build-rootfs.sh packaging/arch/update-checksum.sh
 shellcheck -s bash -e SC2034,SC2154,SC2164 packaging/arch/PKGBUILD
 python3 -m py_compile usr/share/safebox/safebox_gui.py usr/share/safebox/safebox_gui_state.py usr/share/safebox/safebox_diagnostics.py tests/test_safebox.py tests/test_sandbox_integration.py tests/check_version_consistency.py tests/gui_smoke.py
 python3 tests/check_version_consistency.py --tag v2.2.0

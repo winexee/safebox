@@ -580,6 +580,7 @@ fn cleanup_runtime_artifacts(paths: &RuntimePaths) {
         &paths.bwrap_json,
         &paths.state_json,
         &paths.seccomp_bpf,
+        &paths.xauthority,
         &paths.xephyr_closed_flag,
         &paths.engine_heartbeat,
         &paths.desktop_heartbeat,
@@ -597,8 +598,13 @@ impl Drop for RuntimeGuard {
     }
 }
 
+const MIN_UNSQUASHFS_FREE_BYTES: u64 = 2_362_232_012; // ~2.2 GiB
+
 fn run_systemctl_bounded(args: &[&str]) {
-    let Ok(mut child) = Command::new("systemctl")
+    let Some(systemctl) = find_in_path("systemctl") else {
+        return;
+    };
+    let Ok(mut child) = Command::new(systemctl)
         .args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -717,6 +723,77 @@ pub(crate) fn exec_bwrap_bridge(
     1
 }
 
+const XAUTH_FAMILY_LOCAL: u16 = 256;
+const XAUTH_FAMILY_WILD: u16 = 65535;
+const XAUTH_PROTO_NAME: &[u8] = b"MIT-MAGIC-COOKIE-1";
+
+fn append_xauth_counted(buf: &mut Vec<u8>, bytes: &[u8]) {
+    let len = u16::try_from(bytes.len()).unwrap_or(0);
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(&bytes[..usize::from(len)]);
+}
+
+fn append_xauth_record(
+    buf: &mut Vec<u8>,
+    family: u16,
+    addr: &[u8],
+    disp_num: &[u8],
+    cookie: &[u8; 16],
+) {
+    buf.extend_from_slice(&family.to_be_bytes());
+    append_xauth_counted(buf, addr);
+    append_xauth_counted(buf, disp_num);
+    append_xauth_counted(buf, XAUTH_PROTO_NAME);
+    append_xauth_counted(buf, cookie);
+}
+
+fn read_host_hostname() -> Option<String> {
+    for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+        if let Ok(raw) = fs::read_to_string(path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn build_xauthority_bytes(disp: &str, cookie: &[u8; 16], host_hostname: Option<&str>) -> Vec<u8> {
+    let disp_num = disp.strip_prefix(':').unwrap_or(disp).as_bytes();
+    let mut buf = Vec::with_capacity(192);
+    append_xauth_record(
+        &mut buf,
+        XAUTH_FAMILY_LOCAL,
+        b"safebox-sandbox",
+        disp_num,
+        cookie,
+    );
+    if let Some(host) = host_hostname.filter(|h| !h.is_empty() && *h != "safebox-sandbox") {
+        append_xauth_record(
+            &mut buf,
+            XAUTH_FAMILY_LOCAL,
+            host.as_bytes(),
+            disp_num,
+            cookie,
+        );
+    }
+    append_xauth_record(&mut buf, XAUTH_FAMILY_WILD, b"", disp_num, cookie);
+    buf
+}
+
+fn write_session_xauthority(path: &Path, disp: &str) -> Result<(), String> {
+    let mut cookie = [0u8; 16];
+    let mut urandom =
+        File::open("/dev/urandom").map_err(|e| format!("/dev/urandom açılamadı: {e}"))?;
+    urandom
+        .read_exact(&mut cookie)
+        .map_err(|e| format!("/dev/urandom okunamadı: {e}"))?;
+    let host_hostname = read_host_hostname();
+    let bytes = build_xauthority_bytes(disp, &cookie, host_hostname.as_deref());
+    sys::write_secure_file(path, &bytes)
+}
+
 fn find_free_display() -> Option<String> {
     for d in 10..=99 {
         let unix_sock = PathBuf::from(format!("/tmp/.X11-unix/X{d}"));
@@ -753,11 +830,14 @@ fn launch_and_wait_xephyr(guard: &mut RuntimeGuard, disp: &str, resolution: &str
         return false;
     };
     let mut cmd = Command::new(xephyr_bin);
+    cmd.arg(disp);
+    cmd.arg("-auth");
+    cmd.arg(&guard.paths.xauthority);
     cmd.args([
-        disp,
         "-nolisten",
         "tcp",
         "-noreset",
+        "-resizeable",
         "-screen",
         resolution,
         "-title",
@@ -825,7 +905,7 @@ fn launch_and_wait_xephyr(guard: &mut RuntimeGuard, disp: &str, resolution: &str
         if fs::symlink_metadata(&sock_path).is_ok() {
             if let Some(xlsclients) = &xlsclients {
                 let probe = Command::new(xlsclients)
-                    .env_remove("XAUTHORITY")
+                    .env("XAUTHORITY", &guard.paths.xauthority)
                     .env("DISPLAY", disp)
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -894,29 +974,134 @@ fn validate_share_and_etc(guard: &mut RuntimeGuard, share_dir: &Path) -> Result<
 }
 
 fn unmount_squashfuse_dir(mount_dir: &Path) {
-    if !mount_dir.exists() {
-        return;
+    match fs::symlink_metadata(mount_dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => {}
     }
-    for (tool, args) in [
-        ("fusermount3", &["-u", "-z"][..]),
-        ("fusermount", &["-u", "-z"][..]),
-        ("umount", &["-l"][..]),
-    ] {
-        if let Some(bin) = find_in_path(tool) {
-            if let Ok(status) = Command::new(bin)
-                .args(args)
-                .arg(mount_dir)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-            {
-                if status.success() {
-                    break;
-                }
+    let run_unmount = |tool: &str, args: &[&str]| -> bool {
+        let Some(bin) = find_in_path(tool) else {
+            return false;
+        };
+        Command::new(bin)
+            .args(args)
+            .arg(mount_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let mut unmounted = false;
+    for (tool, args) in [("fusermount3", &["-u"][..]), ("fusermount", &["-u"][..])] {
+        if run_unmount(tool, args) {
+            unmounted = true;
+            break;
+        }
+    }
+    if !unmounted {
+        thread::sleep(Duration::from_millis(150));
+        for (tool, args) in [
+            ("fusermount3", &["-u", "-z"][..]),
+            ("fusermount", &["-u", "-z"][..]),
+            ("umount", &["-l"][..]),
+        ] {
+            if run_unmount(tool, args) {
+                break;
             }
         }
     }
     let _ = fs::remove_dir(mount_dir);
+}
+
+fn parse_bwrap_version(output: &str) -> Option<(u32, u32, u32)> {
+    let ver_token = output
+        .split_whitespace()
+        .find(|tok| tok.chars().next().is_some_and(|c| c.is_ascii_digit()))?;
+    let mut parts = ver_token
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty());
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+fn validate_bwrap_binary(bwrap_bin: &Path, guard: &mut RuntimeGuard) -> Result<(), i32> {
+    if let Ok(sym_meta) = fs::symlink_metadata(bwrap_bin) {
+        if (sym_meta.mode() & 0o4000) != 0 {
+            guard.log_line(&format!(
+                "[HATA] Güvenlik nedeniyle setuid-root bwrap ikilisi reddedildi: {}",
+                bwrap_bin.display()
+            ));
+            return Err(1);
+        }
+    }
+    let meta = match fs::metadata(bwrap_bin) {
+        Ok(m) => m,
+        Err(err) => {
+            guard.log_line(&format!(
+                "[HATA] bwrap ikilisi incelenemedi ({}): {err}",
+                bwrap_bin.display()
+            ));
+            return Err(sys::EXIT_MISSING_TOOL_OR_XEPHYR);
+        }
+    };
+    if (meta.mode() & 0o4000) != 0 {
+        guard.log_line(&format!(
+            "[HATA] Güvenlik nedeniyle setuid-root bwrap ikilisi reddedildi: {}",
+            bwrap_bin.display()
+        ));
+        return Err(1);
+    }
+    if let Ok(out) = Command::new(bwrap_bin).arg("--version").output() {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Some(ver) = parse_bwrap_version(&stdout) {
+                if ver < (0, 12, 0) {
+                    guard.log_line(&format!(
+                        "[UYARI] Eski Bubblewrap sürümü algılandı ({}.{}.{} < 0.12.0). Güvenlik yamaları için Bubblewrap >= 0.12.0 önerilir.",
+                        ver.0, ver.1, ver.2
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_cache_dir_no_symlink(dir: &Path, label: &str) -> Result<(), String> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Güvensiz symlink önbellek dizini reddedildi ({label}): {}",
+                    dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "Önbellek yolu bir dizin değil ({label}): {}",
+                    dir.display()
+                ));
+            }
+            if meta.uid() != sys::current_euid() {
+                return Err(format!(
+                    "Önbellek dizini sahibi uyuşmuyor ({label}: uid={}): {}",
+                    meta.uid(),
+                    dir.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "Önbellek dizini incelenemedi ({label}, {}): {err}",
+            dir.display()
+        )),
+    }
 }
 
 fn prepare_squashfs_rootfs(squashfs_path: &Path, guard: &mut RuntimeGuard) -> Result<PathBuf, i32> {
@@ -968,10 +1153,26 @@ fn prepare_squashfs_rootfs(squashfs_path: &Path, guard: &mut RuntimeGuard) -> Re
     };
     let stamp = format!("{}:{}\n", meta.len(), meta.mtime());
     let extracted_dir = guard.paths.log_dir.join("rootfs-extracted");
+    let tmp_dir = guard.paths.log_dir.join(".rootfs-extracted.tmp");
+    if let Err(err) = validate_cache_dir_no_symlink(&extracted_dir, "rootfs-extracted") {
+        guard.log_line(&format!("[HATA] {err}"));
+        return Err(1);
+    }
+    if let Err(err) = validate_cache_dir_no_symlink(&tmp_dir, ".rootfs-extracted.tmp") {
+        guard.log_line(&format!("[HATA] {err}"));
+        return Err(1);
+    }
     let stamp_path = extracted_dir.join(".safebox-squashfs-stamp");
-    if validate_rootfs_dir(&extracted_dir)
-        && fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str())
-    {
+    let cached_stamp = match sys::read_secure_to_string_if_exists(&stamp_path) {
+        Ok(val) => val,
+        Err(err) => {
+            guard.log_line(&format!(
+                "[HATA] SquashFS önbellek damgası güvenli biçimde okunamadı: {err}"
+            ));
+            return Err(1);
+        }
+    };
+    if validate_rootfs_dir(&extracted_dir) && cached_stamp.as_deref() == Some(stamp.as_str()) {
         guard.log_line(&format!(
             "[BİLGİ] Yerel önbellekten açılmış SquashFS RootFS kullanılıyor: {}",
             extracted_dir.display()
@@ -979,11 +1180,28 @@ fn prepare_squashfs_rootfs(squashfs_path: &Path, guard: &mut RuntimeGuard) -> Re
         return Ok(extracted_dir);
     }
 
+    match sys::available_disk_space_bytes(&guard.paths.log_dir) {
+        Ok(free_bytes) if free_bytes >= MIN_UNSQUASHFS_FREE_BYTES => {}
+        Ok(free_bytes) => {
+            guard.log_line(&format!(
+                "[HATA] SquashFS açılımı için yetersiz boş disk alanı (kullanılabilir: {} MiB, gereken: {} MiB).",
+                free_bytes / (1024 * 1024),
+                MIN_UNSQUASHFS_FREE_BYTES / (1024 * 1024)
+            ));
+            return Err(sys::EXIT_MISSING_ROOTFS);
+        }
+        Err(err) => {
+            guard.log_line(&format!(
+                "[HATA] SquashFS açılımı öncesi boş disk alanı denetlenemedi: {err}"
+            ));
+            return Err(sys::EXIT_MISSING_ROOTFS);
+        }
+    }
+
     guard.log_line(&format!(
         "[BİLGİ] /dev/fuse veya squashfuse kullanılamıyor; yerel SquashFS imajı unsquashfs ile açılıyor ({})...",
         squashfs_path.display()
     ));
-    let tmp_dir = guard.paths.log_dir.join(".rootfs-extracted.tmp");
     let _ = fs::remove_dir_all(&tmp_dir);
     let status = Command::new(unsquashfs_bin)
         .args(["-f", "-no-xattrs", "-d"])
@@ -1073,6 +1291,7 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
         &paths.bwrap_json,
         &paths.state_json,
         &paths.seccomp_bpf,
+        &paths.xauthority,
         &paths.xephyr_closed_flag,
     ] {
         if let Err(e) = sys::remove_file_if_exists(stale) {
@@ -1164,6 +1383,13 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
             return sys::EXIT_MISSING_TOOL_OR_XEPHYR;
         }
     }
+    let Some(bwrap_bin) = find_in_path("bwrap") else {
+        guard.log_line("[HATA] Gerekli sistem aracı bulunamadı: bwrap");
+        return sys::EXIT_MISSING_TOOL_OR_XEPHYR;
+    };
+    if let Err(code) = validate_bwrap_binary(&bwrap_bin, &mut guard) {
+        return code;
+    }
 
     let Some(taskset_bin) = find_in_path("taskset") else {
         guard.log_line("[HATA] Gerekli sistem aracı bulunamadı: taskset");
@@ -1210,6 +1436,11 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
         return sys::EXIT_NO_DISPLAY;
     };
     guard.target_disp = Some(disp.clone());
+
+    if let Err(e) = write_session_xauthority(&paths.xauthority, &disp) {
+        guard.log_line(&format!("[HATA] Xauthority dosyası oluşturulamadı: {e}"));
+        return 1;
+    }
 
     if cfg.seccomp {
         match seccomp::write_current_arch_bpf(&paths.seccomp_bpf) {
@@ -1273,6 +1504,8 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
     cmd.args(["--user", "--scope", "--unit=safebox-app.scope"]);
     cmd.args(["-p", "TimeoutStopSec=3s"]);
     cmd.args(["-p", &format!("MemoryMax={}G", cfg.ram_gb)]);
+    cmd.args(["-p", "MemorySwapMax=0"]);
+    cmd.args(["-p", "TasksMax=1536"]);
     cmd.args(["-p", &format!("CPUQuota={cpu_quota_val}%")]);
     cmd.arg(&self_exe);
     cmd.arg("--exec-bwrap");
@@ -1426,7 +1659,7 @@ fn monitor_sandbox(
         } else if last_desktop_probe.elapsed() >= HEARTBEAT_INTERVAL {
             if let (Some(bin), Some(disp)) = (&xlsclients_bin, &guard.target_disp) {
                 match Command::new(bin)
-                    .env_remove("XAUTHORITY")
+                    .env("XAUTHORITY", &guard.paths.xauthority)
                     .env("DISPLAY", disp)
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -1856,19 +2089,26 @@ fn stop_active_sandbox_with_proc(paths: &RuntimePaths, proc_root: &Path) -> i32 
         .collect();
 
     if live_targets.is_empty() {
-        let had_stale_files = [
-            &paths.state_json,
-            &paths.bwrap_json,
-            &paths.pid_file,
-            &paths.seccomp_bpf,
-            &paths.xephyr_closed_flag,
-            &paths.imported_file,
-            &paths.imported_file_tmp,
-            &paths.engine_heartbeat,
-            &paths.desktop_heartbeat,
-        ]
-        .iter()
-        .any(|p| fs::symlink_metadata(p).is_ok());
+        let rootfs_mnt = paths.runtime_dir.join("rootfs-mnt");
+        let rootfs_mnt_present = match fs::symlink_metadata(&rootfs_mnt) {
+            Ok(_) => true,
+            Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+        };
+        let had_stale_files = rootfs_mnt_present
+            || [
+                &paths.state_json,
+                &paths.bwrap_json,
+                &paths.pid_file,
+                &paths.seccomp_bpf,
+                &paths.xauthority,
+                &paths.xephyr_closed_flag,
+                &paths.imported_file,
+                &paths.imported_file_tmp,
+                &paths.engine_heartbeat,
+                &paths.desktop_heartbeat,
+            ]
+            .iter()
+            .any(|p| fs::symlink_metadata(p).is_ok());
         if had_stale_files {
             eprintln!("[BİLGİ] Eski veya kimliği doğrulanamayan oturum kalıntıları temizleniyor.");
             cleanup_runtime_artifacts(paths);
@@ -2361,7 +2601,7 @@ mod tests {
         assert_eq!(
             classify_stderr_line(
                 "systemd-run",
-                "Gjs-Message: 22:05:37.123: JS LOG: About to start Cinnamon (X11 backend)",
+                "Gjs-Message: 22:05:37.123: JS LOG: About to start desktop session (X11 backend)",
                 &mut in_xkb,
             ),
             StderrLevel::Info
@@ -2473,5 +2713,121 @@ mod tests {
                 "Openbox error marker was downgraded: {line:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_bwrap_version_and_validate_binary_checks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(parse_bwrap_version("bubblewrap 0.12.0\n"), Some((0, 12, 0)));
+        assert_eq!(parse_bwrap_version("bubblewrap 0.9.0\n"), Some((0, 9, 0)));
+        assert_eq!(parse_bwrap_version("bubblewrap 1.2\n"), Some((1, 2, 0)));
+        assert_eq!(parse_bwrap_version("unknown"), None);
+
+        let tmp = std::env::temp_dir().join(format!("safebox_bwrap_val_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let paths = RuntimePaths::for_test_base(&tmp);
+
+        let old_bwrap = tmp.join("bwrap_old");
+        fs::write(&old_bwrap, "#!/bin/sh\necho 'bubblewrap 0.9.0'\n").unwrap();
+        fs::set_permissions(&old_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut guard = RuntimeGuard::new(paths.clone());
+        guard.log = Some(EngineLog::open_truncate(&paths.engine_log).unwrap());
+        assert_eq!(validate_bwrap_binary(&old_bwrap, &mut guard), Ok(()));
+        drop(guard);
+        let log_old = fs::read_to_string(&paths.engine_log).unwrap();
+        assert!(log_old.contains("0.9.0 < 0.12.0"), "log={log_old}");
+
+        let suid_bwrap = tmp.join("bwrap_suid");
+        fs::write(&suid_bwrap, "#!/bin/sh\necho 'bubblewrap 0.12.0'\n").unwrap();
+        fs::set_permissions(&suid_bwrap, fs::Permissions::from_mode(0o4755)).unwrap();
+        if fs::metadata(&suid_bwrap).unwrap().permissions().mode() & 0o4000 != 0 {
+            let mut guard_suid = RuntimeGuard::new(paths.clone());
+            guard_suid.log = Some(EngineLog::open_truncate(&paths.engine_log).unwrap());
+            assert_eq!(validate_bwrap_binary(&suid_bwrap, &mut guard_suid), Err(1));
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validate_cache_dir_no_symlink_rejects_symlinks_and_files() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = std::env::temp_dir().join(format!("safebox_cache_sym_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        assert!(validate_cache_dir_no_symlink(&tmp.join("missing"), "test").is_ok());
+        let real_dir = tmp.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        assert!(validate_cache_dir_no_symlink(&real_dir, "test").is_ok());
+
+        let sym_dir = tmp.join("sym");
+        symlink(&real_dir, &sym_dir).unwrap();
+        assert!(validate_cache_dir_no_symlink(&sym_dir, "test").is_err());
+
+        let file_path = tmp.join("not_a_dir");
+        fs::write(&file_path, b"x").unwrap();
+        assert!(validate_cache_dir_no_symlink(&file_path, "test").is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn write_session_xauthority_creates_0600_unique_records_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("safebox_xauth_test_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = RuntimePaths::for_test_base(&tmp);
+        sys::ensure_secure_dir(&paths.runtime_dir).unwrap();
+
+        write_session_xauthority(&paths.xauthority, ":17").unwrap();
+        let meta = fs::symlink_metadata(&paths.xauthority).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
+        let first = fs::read(&paths.xauthority).unwrap();
+
+        // Parse binary Xauth records and verify FamilyLocal + FamilyWild and cookie fields.
+        let mut cursor = 0usize;
+        let mut families = Vec::new();
+        let mut first_cookie = Vec::new();
+        let read_u16 = |data: &[u8], pos: &mut usize| -> u16 {
+            let val = u16::from_be_bytes([data[*pos], data[*pos + 1]]);
+            *pos += 2;
+            val
+        };
+        let read_bytes = |data: &[u8], pos: &mut usize| -> Vec<u8> {
+            let len = usize::from(read_u16(data, pos));
+            let slice = data[*pos..*pos + len].to_vec();
+            *pos += len;
+            slice
+        };
+        while cursor < first.len() {
+            let family = read_u16(&first, &mut cursor);
+            let _addr = read_bytes(&first, &mut cursor);
+            let disp_num = read_bytes(&first, &mut cursor);
+            let proto = read_bytes(&first, &mut cursor);
+            let cookie = read_bytes(&first, &mut cursor);
+            assert_eq!(disp_num, b"17");
+            assert_eq!(proto, b"MIT-MAGIC-COOKIE-1");
+            assert_eq!(cookie.len(), 16);
+            if first_cookie.is_empty() {
+                first_cookie = cookie.clone();
+            } else {
+                assert_eq!(cookie, first_cookie);
+            }
+            families.push(family);
+        }
+        assert!(families.contains(&XAUTH_FAMILY_LOCAL));
+        assert!(families.contains(&XAUTH_FAMILY_WILD));
+
+        write_session_xauthority(&paths.xauthority, ":17").unwrap();
+        let second = fs::read(&paths.xauthority).unwrap();
+        assert_ne!(first, second, "each session must generate a fresh cookie");
+
+        cleanup_runtime_artifacts(&paths);
+        assert!(!paths.xauthority.exists());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

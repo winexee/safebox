@@ -4,8 +4,8 @@ title: SafeBox
 summary: Read-only host sandbox desktop with GTK4 and Libadwaita controls
 description: |
   SafeBox is a Rust-powered Bubblewrap sandbox with an Instant Host Read-Only
-  mode that starts without a RootFS download. Choose Openbox, IceWM, XFCE, or
-  Cinnamon inside Xephyr, with Cinnamon 2D available in Isolated RootFS mode.
+  mode that starts without a RootFS download. Choose Openbox, IceWM, or XFCE
+  inside Xephyr, with XFCE as the default Isolated RootFS desktop.
   It provides namespace isolation, Seccomp BPF, Cgroup v2 resource limits, and
   a GTK4/Libadwaita control center.
 
@@ -86,6 +86,8 @@ parts:
       - dbus-x11
       - dbus-daemon
       - debootstrap
+      - squashfuse
+      - squashfs-tools
       - pulseaudio-utils
     prime:
       - -.git

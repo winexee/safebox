@@ -130,6 +130,41 @@ _MESSAGES = {
 }
 
 
+def is_isolated_rootfs_root_mount(mountinfo_text, rootfs_path):
+    """Return True if the effective '/' mount in mountinfo is read-only and isolated."""
+    if not isinstance(mountinfo_text, str):
+        return False
+    root_entry = None
+    for line in mountinfo_text.splitlines():
+        left, sep, right = line.partition(" - ")
+        if not sep:
+            continue
+        left_fields = left.split()
+        right_fields = right.split()
+        if len(left_fields) < 6 or not right_fields:
+            continue
+        if left_fields[4] == "/":
+            root_entry = (left_fields[3], left_fields[5].split(","), right_fields[0])
+    if root_entry is None:
+        return False
+    root_field, mount_opts, fs_type = root_entry
+    if "ro" not in mount_opts:
+        return False
+    if fs_type in ("fuse.squashfuse", "squashfs"):
+        return True
+    if root_field == "/":
+        return False
+    norm_root = root_field.rstrip("/")
+    norm_rootfs = (rootfs_path or "").rstrip("/")
+    if norm_root.endswith("/rootfs-extracted") or norm_root.endswith("/rootfs-mnt"):
+        return True
+    if norm_rootfs and not norm_rootfs.endswith(".squashfs") and norm_rootfs in norm_root:
+        return True
+    if norm_root.endswith("/safebox/rootfs"):
+        return True
+    return False
+
+
 def run_diagnostics(
     *,
     is_ultra,
@@ -174,8 +209,11 @@ def run_diagnostics(
             if isinstance(status_data, dict)
             else (
                 os.path.isfile(os.path.join(rootfs_path, ".safebox-rootfs-complete"))
-                and os.path.isfile(os.path.join(rootfs_path, "usr/bin/cinnamon"))
-                and os.path.isfile(os.path.join(rootfs_path, "usr/bin/nemo"))
+                and (
+                    os.path.isfile(os.path.join(rootfs_path, "usr/bin/xfce4-session"))
+                    or os.path.isfile(os.path.join(rootfs_path, "usr/bin/startxfce4"))
+                )
+                and os.path.isfile(os.path.join(rootfs_path, "usr/bin/thunar"))
             )
         )
         host_mode_ok = (
@@ -447,7 +485,8 @@ def run_diagnostics(
                     tests_total += 1
                     try:
                         with open(f"/proc/{sandbox_pid}/mountinfo", "r", encoding="utf-8") as mf:
-                            mounts = [m.split() for m in mf if len(m.split()) >= 5]
+                            mountinfo_text = mf.read()
+                        mounts = [m.split() for m in mountinfo_text.splitlines() if len(m.split()) >= 5]
 
                         if active_mode == "host":
                             usr_ro = any(
@@ -462,8 +501,7 @@ def run_diagnostics(
                                 log_fn(t("host_root_mount_bad"))
                                 errors.append("Host RO mount isolation check failed.")
                         else:
-                            root_mounts = [m for m in mounts if m[4] == "/"]
-                            if root_mounts and rootfs_path in root_mounts[0][3]:
+                            if is_isolated_rootfs_root_mount(mountinfo_text, rootfs_path):
                                 log_fn(t("root_mount_ok"))
                                 tests_passed += 1
                             else:

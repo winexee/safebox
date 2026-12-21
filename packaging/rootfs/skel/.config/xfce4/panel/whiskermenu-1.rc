@@ -1,6 +1,6 @@
-favorites=firefox-esr.desktop,thunar.desktop,xfce4-terminal.desktop,mousepad.desktop,ristretto.desktop,qpdfview.desktop,xarchiver.desktop,galculator.desktop,xfce4-taskmanager.desktop
+favorites=xfce4-terminal.desktop,thunar.desktop,firefox-esr.desktop,mousepad.desktop,xfce4-taskmanager.desktop
 recent=
-button-title=SafeBox
+button-title=Uygulamalar
 button-icon=applications-system
 button-single-row=false
 show-button-title=true
@@ -24,6 +24,6 @@ position-categories-horizontal=false
 stay-on-focus-out=false
 profile-shape=0
 confirm-session-command=true
-menu-width=460
-menu-height=500
+menu-width=420
+menu-height=420
 menu-opacity=100

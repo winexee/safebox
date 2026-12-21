@@ -226,7 +226,7 @@ def build_minimal_dbus_rootfs(rootfs):
     session_conf = "/usr/share/dbus-1/session.conf"
     if os.path.isfile(session_conf):
         shutil.copy2(session_conf, os.path.join(rootfs, "usr/share/dbus-1/session.conf"))
-    write_executable(os.path.join(rootfs, "usr/bin/cinnamon"), "#!/bin/sh\nexit 0\n")
+    write_executable(os.path.join(rootfs, "usr/bin/xfce4-session"), "#!/bin/sh\nexit 0\n")
 
     bash = shutil.which("bash")
     copy_elf_with_ldd(rootfs, bash, "/bin/bash")
@@ -285,6 +285,9 @@ def run_in_bwrap_tmpfs(td, bin_dir, home, xdg, path_env, bash_script, extra_args
         "--setenv",
         "XDG_RUNTIME_DIR",
         xdg,
+        "--setenv",
+        "SAFEBOX_ALLOW_PATH_OVERRIDE",
+        "1",
         "--setenv",
         "PATH",
         path_env,
@@ -474,8 +477,8 @@ class TestSafeBoxSandboxIntegration(unittest.TestCase):
                 "#!/bin/sh\nexit 0\n",
             )
             write_executable(
-                os.path.join(rootfs, "usr/bin/cinnamon-session"),
-                "#!/bin/sh\nprintf 'PY_CINNAMON_SESSION_ARGS=%s\\n' \"$*\"\n",
+                os.path.join(rootfs, "usr/bin/xfce4-session"),
+                "#!/bin/sh\nprintf 'PY_XFCE_SESSION_ARGS=%s\\n' \"$*\"\n",
             )
             write_executable(
                 os.path.join(rootfs, "usr/bin/xmessage"),
@@ -539,11 +542,11 @@ class TestSafeBoxSandboxIntegration(unittest.TestCase):
             self.assertEqual(
                 auto_res.returncode,
                 0,
-                f"RootFS auto desktop should prefer Cinnamon: stderr={auto_res.stderr}",
+                f"RootFS auto desktop should prefer XFCE: stderr={auto_res.stderr}",
             )
             with open(os.path.join(home, ".local/share/safebox/safebox-engine.log"), encoding="utf-8") as lf:
                 auto_log = lf.read()
-            self.assertIn("PY_CINNAMON_SESSION_ARGS=--session cinnamon2d", auto_log)
+            self.assertIn("PY_XFCE_SESSION_ARGS=", auto_log)
 
             write_executable(ob_stub, "#!/bin/sh\necho FORCED_FAIL\nexit 37\n")
             res_fail = run_in_bwrap_tmpfs(
@@ -712,7 +715,7 @@ print("PY_ISOLATION_SECCOMP_OK", flush=True)
                 gui.res_combo = _FakeCombo(["1280x720", "1366x768"], 0)
                 gui.sandbox_mode_combo = _FakeCombo(["Instant Host", "Isolated RootFS"], 0)
                 gui.desktop_environment_combo = _FakeCombo(["Auto"], 0)
-                gui.profile_combo = _FakeCombo(["Choose...", "Strict", "Balanced", "Dev"], 0)
+                gui.profile_combo = _FakeCombo(["Strict", "Balanced", "Dev"], 1)
                 gui.chk_seccomp = _FakeSwitch(True)
                 gui.chk_net = _FakeSwitch(False)
                 gui.chk_audio = _FakeSwitch(False)
@@ -722,20 +725,23 @@ print("PY_ISOLATION_SECCOMP_OK", flush=True)
 
                 gui._update_permission_availability()
                 self.assertEqual(gui.active_profile_name, "balanced")
+                self.assertEqual(gui.profile_combo.get_selected(), 1)
                 self.assertFalse(gui.chk_share.sensitive)
 
                 # Switch to Dev (rootfs, net=True, share=True)
-                gui.profile_combo.set_selected(3)
+                gui.profile_combo.set_selected(2)
                 gui._on_profile_selected(gui.profile_combo, None)
                 self.assertEqual(gui.active_profile_name, "dev")
+                self.assertEqual(gui.profile_combo.get_selected(), 2)
                 self.assertTrue(gui.chk_net.get_active())
                 self.assertTrue(gui.chk_share.get_active())
                 self.assertTrue(gui.chk_share.sensitive)
 
                 # Switch to Strict (rootfs, net=False, share=False)
-                gui.profile_combo.set_selected(1)
+                gui.profile_combo.set_selected(0)
                 gui._on_profile_selected(gui.profile_combo, None)
                 self.assertEqual(gui.active_profile_name, "strict")
+                self.assertEqual(gui.profile_combo.get_selected(), 0)
                 self.assertFalse(gui.chk_net.get_active())
                 self.assertFalse(gui.chk_share.get_active())
 

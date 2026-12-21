@@ -42,7 +42,6 @@ pub enum DesktopEnvironment {
     Openbox,
     Icewm,
     Xfce,
-    Cinnamon,
 }
 
 impl DesktopEnvironment {
@@ -51,10 +50,9 @@ impl DesktopEnvironment {
             "auto" => Ok(Self::Auto),
             "openbox" => Ok(Self::Openbox),
             "icewm" => Ok(Self::Icewm),
-            "xfce" => Ok(Self::Xfce),
-            "cinnamon" => Ok(Self::Cinnamon),
+            "xfce" | "cinnamon" | "cinnamon2d" => Ok(Self::Xfce),
             _ => Err(format!(
-                "[HATA] Geçersiz masaüstü ortamı: {value} (auto, openbox, icewm, xfce veya cinnamon olmalı)"
+                "[HATA] Geçersiz masaüstü ortamı: {value} (auto, openbox, icewm veya xfce olmalı)"
             )),
         }
     }
@@ -65,7 +63,6 @@ impl DesktopEnvironment {
             Self::Openbox => "openbox",
             Self::Icewm => "icewm",
             Self::Xfce => "xfce",
-            Self::Cinnamon => "cinnamon",
         }
     }
 
@@ -75,7 +72,6 @@ impl DesktopEnvironment {
             Self::Openbox => "Openbox",
             Self::Icewm => "IceWM",
             Self::Xfce => "XFCE",
-            Self::Cinnamon => "Cinnamon 2D",
         }
     }
 }
@@ -127,6 +123,7 @@ pub struct RuntimePaths {
     pub bwrap_json: PathBuf,
     pub state_json: PathBuf,
     pub seccomp_bpf: PathBuf,
+    pub xauthority: PathBuf,
     pub xephyr_closed_flag: PathBuf,
     pub engine_heartbeat: PathBuf,
     pub desktop_heartbeat: PathBuf,
@@ -163,6 +160,7 @@ impl RuntimePaths {
         let bwrap_json = runtime_dir.join("safebox-bwrap.json");
         let state_json = runtime_dir.join("safebox-state.json");
         let seccomp_bpf = runtime_dir.join("safebox-seccomp.bpf");
+        let xauthority = runtime_dir.join("Xauthority");
         let xephyr_closed_flag = runtime_dir.join("xephyr-closed");
         let engine_heartbeat = runtime_dir.join("safebox-heartbeat");
         let desktop_heartbeat = runtime_dir.join("safebox-desktop-heartbeat");
@@ -182,6 +180,7 @@ impl RuntimePaths {
             bwrap_json,
             state_json,
             seccomp_bpf,
+            xauthority,
             xephyr_closed_flag,
             engine_heartbeat,
             desktop_heartbeat,
@@ -205,6 +204,7 @@ impl RuntimePaths {
             bwrap_json: runtime_dir.join("safebox-bwrap.json"),
             state_json: runtime_dir.join("safebox-state.json"),
             seccomp_bpf: runtime_dir.join("safebox-seccomp.bpf"),
+            xauthority: runtime_dir.join("Xauthority"),
             xephyr_closed_flag: runtime_dir.join("xephyr-closed"),
             engine_heartbeat: runtime_dir.join("safebox-heartbeat"),
             desktop_heartbeat: runtime_dir.join("safebox-desktop-heartbeat"),
@@ -275,7 +275,7 @@ where
         .map(PathBuf::from);
     let env_mode = env::var("SAFEBOX_MODE").ok();
     let mode_default = env_mode.as_deref().unwrap_or("host");
-    let desktop_default = env::var("SAFEBOX_DESKTOP").unwrap_or_else(|_| "auto".into());
+    let desktop_default = env::var("SAFEBOX_DESKTOP").unwrap_or_else(|_| "xfce".into());
     let mut mode = SandboxMode::parse(mode_default)?;
     let mut mode_explicit = env_mode.is_some();
     let mut desktop = DesktopEnvironment::parse(&desktop_default)?;
@@ -514,6 +514,10 @@ fn parse_bool_flag(s: &str) -> Result<bool, String> {
 }
 
 pub fn find_in_path(bin_name: &str) -> Option<PathBuf> {
+    if Path::new(bin_name).is_absolute() {
+        let candidate = PathBuf::from(bin_name);
+        return sys::is_executable_file(&candidate).then_some(candidate);
+    }
     if let Some(snap_dir) = env::var_os("SNAP").filter(|v| !v.is_empty()) {
         let snap_root = PathBuf::from(snap_dir);
         for sub in ["usr/bin", "bin"] {
@@ -523,21 +527,31 @@ pub fn find_in_path(bin_name: &str) -> Option<PathBuf> {
             }
         }
     }
-    if let Some(path_var) = env::var_os("PATH") {
+    let allow_path_override = env::var_os("SAFEBOX_ALLOW_PATH_OVERRIDE").is_some_and(|v| v == "1");
+    let search_system = || {
+        for dir in [Path::new("/usr/bin"), Path::new("/bin")] {
+            let candidate = dir.join(bin_name);
+            if sys::is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+        None
+    };
+    let search_env_path = || {
+        let path_var = env::var_os("PATH")?;
         for dir in env::split_paths(&path_var) {
             let candidate = dir.join(bin_name);
             if sys::is_executable_file(&candidate) {
                 return Some(candidate);
             }
         }
+        None
+    };
+    if allow_path_override {
+        search_env_path().or_else(search_system)
+    } else {
+        search_system().or_else(search_env_path)
     }
-    for dir in [Path::new("/usr/bin"), Path::new("/bin")] {
-        let candidate = dir.join(bin_name);
-        if sys::is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 pub fn is_squashfs_image(path: &Path) -> bool {
@@ -568,8 +582,9 @@ pub fn validate_rootfs_dir(rootfs: &Path) -> bool {
     let complete = rootfs.join(".safebox-rootfs-complete").is_file();
     let has_bash = sys::is_executable_file(&rootfs.join("bin/bash"))
         || sys::is_executable_file(&rootfs.join("usr/bin/bash"));
-    let has_cinnamon = sys::is_executable_file(&rootfs.join("usr/bin/cinnamon"));
-    complete && has_bash && has_cinnamon
+    let has_xfce = sys::is_executable_file(&rootfs.join("usr/bin/xfce4-session"))
+        || sys::is_executable_file(&rootfs.join("usr/bin/startxfce4"));
+    complete && has_bash && has_xfce
 }
 
 pub fn validate_rootfs(rootfs: &Path) -> bool {
@@ -629,7 +644,7 @@ mod tests {
         assert_eq!(cfg.cpu_cores, 4);
         assert_eq!(cfg.resolution, "1366x768");
         assert_eq!(cfg.mode, SandboxMode::Host);
-        assert_eq!(cfg.desktop, DesktopEnvironment::Auto);
+        assert_eq!(cfg.desktop, DesktopEnvironment::Xfce);
         assert!(!cfg.share_folder);
         assert!(!cfg.audio);
         assert!(!cfg.net);
@@ -647,6 +662,13 @@ mod tests {
         };
         assert_eq!(cfg.mode, SandboxMode::Rootfs);
         assert_eq!(cfg.desktop, DesktopEnvironment::Icewm);
+
+        for legacy in [["--desktop", "cinnamon"], ["--desktop=cinnamon2d", "4"]] {
+            let CliAction::Run(cfg) = parse_args(legacy).unwrap() else {
+                panic!("expected Run");
+            };
+            assert_eq!(cfg.desktop, DesktopEnvironment::Xfce);
+        }
     }
 
     #[test]
@@ -749,6 +771,48 @@ mod tests {
         let no_xdg = RuntimePaths::from_home_and_xdg(home.clone(), None);
         assert_eq!(no_xdg.runtime_dir, home.join(".local/share/safebox/run"));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn find_in_path_prefers_system_usr_bin_unless_override_enabled() {
+        let tmp = env::temp_dir().join(format!("safebox_find_path_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let fake_dir = tmp.join("fake_bin");
+        fs::create_dir_all(&fake_dir).unwrap();
+        let fake_env = fake_dir.join("env");
+        fs::write(&fake_env, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_env, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prev_path = env::var_os("PATH");
+        let prev_override = env::var_os("SAFEBOX_ALLOW_PATH_OVERRIDE");
+        let prev_snap = env::var_os("SNAP");
+        env::remove_var("SNAP");
+        env::set_var("PATH", &fake_dir);
+
+        env::remove_var("SAFEBOX_ALLOW_PATH_OVERRIDE");
+        let resolved_default = find_in_path("env");
+        assert!(
+            resolved_default.as_deref() == Some(Path::new("/usr/bin/env"))
+                || resolved_default.as_deref() == Some(Path::new("/bin/env")),
+            "expected system env binary, got {resolved_default:?}"
+        );
+
+        env::set_var("SAFEBOX_ALLOW_PATH_OVERRIDE", "1");
+        assert_eq!(find_in_path("env"), Some(fake_env));
+
+        match prev_path {
+            Some(v) => env::set_var("PATH", v),
+            None => env::remove_var("PATH"),
+        }
+        match prev_override {
+            Some(v) => env::set_var("SAFEBOX_ALLOW_PATH_OVERRIDE", v),
+            None => env::remove_var("SAFEBOX_ALLOW_PATH_OVERRIDE"),
+        }
+        match prev_snap {
+            Some(v) => env::set_var("SNAP", v),
+            None => env::remove_var("SNAP"),
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 }

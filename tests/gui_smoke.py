@@ -19,6 +19,7 @@ def verify_translations():
     en_keys = set(safebox_gui_state.TRANSLATIONS["en"])
     tr_keys = set(safebox_gui_state.TRANSLATIONS["tr"])
     assert en_keys == tr_keys, f"Translation key mismatch: en^tr={en_keys ^ tr_keys}"
+    assert "security_profile_choose" not in en_keys, "Placeholder profile item must be removed"
     for lang in ("en", "tr"):
         for key, text in safebox_gui_state.TRANSLATIONS[lang].items():
             assert isinstance(text, str) and text.strip(), f"Empty translation: {lang}.{key}"
@@ -105,8 +106,23 @@ def main():
                 assert gui.resolutions
                 assert gui.res_combo.get_selected() < len(gui.resolutions)
                 assert "1920x1080" not in gui.resolutions or (
-                    gui.screen_workarea[0] >= 1936
-                    and gui.screen_workarea[1] >= 1116
+                    gui.screen_workarea[0] >= 1920 + safebox_gui_state.XEPHYR_FRAME_WIDTH_MARGIN
+                    and gui.screen_workarea[1] >= 1080 + safebox_gui_state.XEPHYR_FRAME_HEIGHT_MARGIN
+                )
+                assert safebox_gui_state.available_resolutions(1366, 669) == (
+                    "800x600",
+                    "1024x576",
+                )
+                assert safebox_gui_state.available_resolutions(1366, 669, (1366, 768)) == (
+                    "800x600",
+                    "1024x576",
+                    "1024x768",
+                    "1280x720",
+                    "1366x768",
+                )
+                assert (
+                    safebox_gui_state.fit_resolution_to_workarea("1366x768", 1366, 669)
+                    == "1024x576"
                 )
                 assert gui.ram_limits == safebox_gui_state.available_ram_limits()
 
@@ -182,19 +198,41 @@ def main():
                 assert not gui.chk_share.get_active()
                 assert gui.chk_seccomp.get_active()
 
+                # Verify profile_combo has exactly 3 real profiles (no placeholder) and stays synced.
+                profile_model = gui.profile_combo.get_model()
+                assert profile_model.get_n_items() == 3, profile_model.get_n_items()
+                profile_labels = [profile_model.get_string(i) for i in range(3)]
+                for forbidden in ("Profil seçin", "Choose a profile"):
+                    assert all(forbidden not in label for label in profile_labels), profile_labels
+                assert (
+                    gui.profile_combo.get_selected()
+                    == safebox_gui_state.SECURITY_PROFILES.index(expected_profile)
+                )
+                desktop_model = gui.desktop_environment_combo.get_model()
+                assert desktop_model.get_n_items() == 1, desktop_model.get_n_items()
+                assert desktop_model.get_string(0) == "XFCE", desktop_model.get_string(0)
+                assert gui.desktop_environment_combo.get_selected() == 0
+                assert gui.host_mode_notice.get_visible() == (expected_mode == "host")
+
                 # Verify profile switching via profile_combo and custom seccomp warning badge.
-                gui.profile_combo.set_selected(1)
+                gui.profile_combo.set_selected(0)
                 assert gui.active_profile_name == "strict", gui.active_profile_name
-                gui.profile_combo.set_selected(3)
-                assert gui.active_profile_name == "dev", gui.active_profile_name
+                assert gui.profile_combo.get_selected() == 0
+                assert not gui.host_mode_notice.get_visible()
                 gui.profile_combo.set_selected(2)
+                assert gui.active_profile_name == "dev", gui.active_profile_name
+                assert gui.profile_combo.get_selected() == 2
+                gui.profile_combo.set_selected(1)
                 assert gui.active_profile_name == "balanced", gui.active_profile_name
+                assert gui.profile_combo.get_selected() == 1
+                assert gui.host_mode_notice.get_visible()
                 gui.chk_seccomp.set_active(False)
                 assert gui.active_profile_name == "custom"
                 assert gui.seccomp_warning_badge.get_visible()
                 gui.chk_seccomp.set_active(True)
                 assert not gui.seccomp_warning_badge.get_visible()
                 assert gui.active_profile_name == "balanced"
+                assert gui.profile_combo.get_selected() == 1
 
                 # Verify RAM/CPU resource monitor updates (live values and fail-closed cgroup_error).
                 gui._update_resource_monitor(

@@ -27,7 +27,7 @@ fn print_help() {
          \x20 safebox-core stop     Çalışan SafeBox oturumunu durdur\n\
          Seçenekler:\n\
          \x20 --mode <host|rootfs> Varsayılan host modu veya izole RootFS modu\n\
-         \x20 --desktop <ad>      auto, openbox, icewm, xfce veya cinnamon\n\
+         \x20 --desktop <ad>      auto, openbox, icewm veya xfce (varsayılan: xfce)\n\
          \x20 --import-file <yol> Tek bir dosyanın salt okunur, geçici kopyasını aktar (en fazla 256 MiB)\n\
          \x20 --rootfs <YOL>      Varsayılan /var/lib/safebox/rootfs yerine özel RootFS yolu kullan (test amaçlı)\n\
          \x20 --share-dir <YOL>   Varsayılan paylaşım/varlık dizini yerine özel dizin kullan\n\

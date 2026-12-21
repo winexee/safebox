@@ -27,21 +27,50 @@ import safebox_gui
 
 class TestSafeBoxUserSettings(unittest.TestCase):
     def test_available_resolutions_drop_unsupported_modes_and_clamp_old_settings(self):
-        available = safebox_gui_state.available_resolutions(1366, 669)
-        self.assertEqual(available, ("800x600", "1024x600", "1280x600"))
-        self.assertNotIn("1920x1080", available)
         self.assertEqual(
-            safebox_gui_state.fit_resolution_to_workarea(
-                "1920x1080", 1366, 669
-            ),
-            "1280x600",
+            safebox_gui_state.RESOLUTIONS,
+            ("800x600", "1024x576", "1024x768", "1280x720", "1366x768", "1600x900", "1920x1080"),
+        )
+        available = safebox_gui_state.available_resolutions(1366, 669)
+        self.assertEqual(available, ("800x600", "1024x576"))
+        monitor_modes = safebox_gui_state.available_resolutions(1366, 669, (1366, 768))
+        self.assertEqual(
+            monitor_modes, ("800x600", "1024x576", "1024x768", "1280x720", "1366x768")
+        )
+        self.assertNotIn("1920x1080", monitor_modes)
+        self.assertTrue(safebox_gui_state.resolution_exceeds_workarea("1280x720", 1366, 669))
+        self.assertFalse(safebox_gui_state.resolution_exceeds_workarea("1024x576", 1366, 669))
+        self.assertEqual(
+            safebox_gui_state.fit_resolution_to_workarea("1920x1080", 1366, 669),
+            "1024x576",
         )
 
     def test_sandbox_resolution_fits_workarea_without_breaking_standard_modes(self):
         fit = safebox_gui_state.fit_resolution_to_workarea
-        self.assertEqual(fit("1366x768", 1366, 669), "1280x600")
-        self.assertEqual(fit("1280x720", 1366, 768), "1280x720")
+        self.assertEqual(fit("1280x720", 1366, 669), "1024x576")
+        self.assertEqual(fit("1366x768", 1366, 669), "1024x576")
+        self.assertEqual(fit("1280x720", 1600, 900), "1280x720")
         self.assertEqual(fit("800x600", 1366, 669), "800x600")
+        self.assertEqual(fit("800x540", 1366, 669), "1024x576")
+
+    def test_host_timezone_name_is_validated(self):
+        with tempfile.TemporaryDirectory() as td:
+            tzfile = os.path.join(td, "timezone")
+            with open(tzfile, "w", encoding="utf-8") as fh:
+                fh.write("Europe/Istanbul\n")
+            self.assertEqual(
+                safebox_gui_state.host_timezone_name({}, tzfile, os.path.join(td, "nolink")),
+                "Europe/Istanbul",
+            )
+            with open(tzfile, "w", encoding="utf-8") as fh:
+                fh.write("../../etc/passwd\n")
+            self.assertIsNone(
+                safebox_gui_state.host_timezone_name({}, tzfile, os.path.join(td, "nolink"))
+            )
+            self.assertEqual(
+                safebox_gui_state.host_timezone_name({"TZ": "UTC"}, tzfile, "/nonexistent"),
+                "UTC",
+            )
 
     def test_host_memory_and_cpu_limits_are_detected_from_system(self):
         with tempfile.NamedTemporaryFile(mode="w", encoding="ascii") as meminfo:
@@ -92,7 +121,7 @@ class TestSafeBoxUserSettings(unittest.TestCase):
             os.makedirs(settings_dir)
             settings_path = os.path.join(settings_dir, "settings.json")
             defaults = safebox_gui_state.default_user_settings()
-            self.assertEqual(defaults["resolution"], "1280x600")
+            self.assertEqual(defaults["resolution"], "1024x576")
             with open(settings_path, "w", encoding="utf-8") as settings_file:
                 settings_file.write("{invalid json")
             self.assertEqual(safebox_gui_state.load_user_settings(config_home), defaults)
@@ -143,7 +172,7 @@ class TestSafeBoxUserSettings(unittest.TestCase):
                     "ram_limit": min(safebox_gui_state.available_ram_limits()),
                     "resolution": "1024x768",
                     "sandbox_mode": "host",
-                    "desktop_environment": "cinnamon",
+                    "desktop_environment": "xfce",
                     "watchdog_enabled": True,
                 },
             )
@@ -152,19 +181,19 @@ class TestSafeBoxUserSettings(unittest.TestCase):
                 self.assertEqual(set(json.load(settings_file)), set(loaded))
 
     def test_desktop_environments_and_legacy_migration(self):
-        self.assertEqual(safebox_gui_state.DESKTOP_ENVIRONMENTS, ("cinnamon", "xfce"))
+        self.assertEqual(safebox_gui_state.DESKTOP_ENVIRONMENTS, ("xfce",))
         with tempfile.TemporaryDirectory() as config_home:
             settings_dir = os.path.join(config_home, "safebox")
             os.makedirs(settings_dir)
             settings_path = os.path.join(settings_dir, "settings.json")
-            for legacy in ("auto", "openbox", "icewm"):
+            for legacy in ("auto", "openbox", "icewm", "cinnamon", "cinnamon2d"):
                 with open(settings_path, "w", encoding="utf-8") as settings_file:
                     json.dump({"desktop_environment": legacy}, settings_file)
                 loaded = safebox_gui_state.load_user_settings(config_home)
-                self.assertEqual(loaded["desktop_environment"], "cinnamon")
+                self.assertEqual(loaded["desktop_environment"], "xfce")
         self.assertTrue(
             safebox_gui_state.is_host_desktop_installed(
-                "cinnamon", which=lambda name: "/usr/bin/cinnamon-session" if name == "cinnamon-session" else None
+                "xfce", which=lambda name: "/usr/bin/xfce4-session" if name == "xfce4-session" else None
             )
         )
         self.assertFalse(
@@ -189,6 +218,199 @@ class TestSafeBoxUserSettings(unittest.TestCase):
                 safebox_gui_state.default_user_settings(share_dir)["sandbox_mode"],
                 "rootfs",
             )
+
+    def test_profile_index_for_state_and_no_placeholder_label(self):
+        for lang in ("en", "tr"):
+            self.assertNotIn("security_profile_choose", safebox_gui_state.TRANSLATIONS[lang])
+        self.assertEqual(
+            safebox_gui_state.profile_index_for_state(
+                sandbox_mode="rootfs", seccomp=True, network=False, audio=False, shared_folder=False
+            ),
+            0,
+        )
+        self.assertEqual(
+            safebox_gui_state.profile_index_for_state(
+                sandbox_mode="host", seccomp=True, network=False, audio=False, shared_folder=False
+            ),
+            1,
+        )
+        self.assertEqual(
+            safebox_gui_state.profile_index_for_state(
+                sandbox_mode="rootfs", seccomp=True, network=True, audio=False, shared_folder=True
+            ),
+            2,
+        )
+        self.assertEqual(
+            safebox_gui_state.profile_index_for_state(
+                sandbox_mode="rootfs", seccomp=False, network=False, audio=False, shared_folder=False
+            ),
+            0,
+        )
+        self.assertEqual(
+            safebox_gui_state.profile_index_for_state(
+                sandbox_mode="host", seccomp=False, network=False, audio=False, shared_folder=False
+            ),
+            1,
+        )
+
+    def test_start_sandbox_never_sends_host_when_rootfs_selected(self):
+        captured = {}
+
+        class _Switch:
+            def __init__(self, active):
+                self._active = active
+
+            def get_active(self):
+                return self._active
+
+        class _Spin:
+            def get_value(self):
+                return 2
+
+        class _Combo:
+            def __init__(self, value, selected):
+                self._value = value
+                self._selected = selected
+
+            def get_selected(self):
+                return self._selected
+
+        class _Btn:
+            def set_sensitive(self, _flag):
+                pass
+
+        class _GLib:
+            @staticmethod
+            def idle_add(fn, *args):
+                fn(*args)
+                return 1
+
+        class _FakeProc:
+            stdout = []
+            stderr = []
+
+            def wait(self):
+                return 0
+
+        gui = safebox_gui.SafeBoxGUI.__new__(safebox_gui.SafeBoxGUI)
+        gui.language = "tr"
+        gui._busy_starting = False
+        gui._busy_importing = False
+        gui._busy_installing = False
+        gui._busy_stopping = False
+        gui.screen_workarea = (1366, 669)
+        gui.ram_combo = _Combo("4 GB", 0)
+        gui.cpu_combo = _Spin()
+        gui.res_combo = _Combo("1280x720", 0)
+        gui.chk_net = _Switch(False)
+        gui.chk_audio = _Switch(False)
+        gui.chk_share = _Switch(False)
+        gui.chk_seccomp = _Switch(True)
+        gui.sandbox_mode_combo = _Combo("rootfs", safebox_gui_state.SANDBOX_MODES.index("rootfs"))
+        gui.desktop_environment_combo = _Combo("xfce", 0)
+        gui.btn_start = _Btn()
+        gui.btn_import_file = _Btn()
+        gui.GLib = _GLib()
+        gui._combo_value = lambda row: row._value
+        gui._update_status_labels = lambda: None
+        gui._schedule_status_poll = lambda *_args: None
+        gui.append_log = lambda *_args, **_kwargs: None
+        gui.on_sandbox_finished = lambda rc: captured.setdefault("rc", rc)
+
+        def fake_popen(cmd, **_kwargs):
+            captured["cmd"] = list(cmd)
+            return _FakeProc()
+
+        class _SyncThread:
+            def __init__(self, target, daemon=True):
+                self._target = target
+
+            def start(self):
+                self._target()
+
+            def join(self):
+                pass
+
+        with mock.patch.object(safebox_gui.subprocess, "Popen", side_effect=fake_popen):
+            with mock.patch.object(safebox_gui.threading, "Thread", _SyncThread):
+                gui.on_start_sandbox(None)
+
+        cmd = captured["cmd"]
+        mode_idx = cmd.index("--mode")
+        self.assertEqual(cmd[mode_idx + 1], "rootfs")
+        self.assertEqual(cmd[mode_idx + 6], "1024x576")
+
+    def test_host_mode_notice_visibility_and_copy(self):
+        class _Notice:
+            def __init__(self):
+                self.visible = False
+                self.text = ""
+
+            def set_visible(self, flag):
+                self.visible = bool(flag)
+
+            def set_text(self, text):
+                self.text = text
+
+        class _Switch:
+            def __init__(self, active):
+                self._active = active
+
+            def get_active(self):
+                return self._active
+
+            def set_active(self, flag):
+                self._active = bool(flag)
+
+            def set_sensitive(self, _flag):
+                pass
+
+            def set_subtitle(self, _text):
+                pass
+
+        class _Combo:
+            def __init__(self, selected):
+                self._selected = selected
+                self.subtitle = ""
+
+            def get_selected(self):
+                return self._selected
+
+            def set_selected(self, idx):
+                self._selected = idx
+
+            def set_subtitle(self, text):
+                self.subtitle = text
+
+        gui = safebox_gui.SafeBoxGUI.__new__(safebox_gui.SafeBoxGUI)
+        gui.language = "tr"
+        gui._updating_settings = False
+        gui.sandbox_mode_combo = _Combo(0)  # host
+        gui.desktop_environment_combo = _Combo(0)  # xfce
+        gui.profile_combo = _Combo(1)
+        gui.chk_seccomp = _Switch(True)
+        gui.chk_net = _Switch(False)
+        gui.chk_audio = _Switch(False)
+        gui.chk_share = _Switch(False)
+        gui.host_mode_notice = _Notice()
+
+        with mock.patch.object(safebox_gui, "is_host_desktop_installed", return_value=False):
+            gui._update_permission_availability()
+        self.assertTrue(gui.host_mode_notice.visible)
+        self.assertIn("Openbox + tint2", gui.host_mode_notice.text)
+        self.assertIn("/usr/share/applications", gui.host_mode_notice.text)
+
+        gui.sandbox_mode_combo.set_selected(1)  # rootfs
+        gui._update_permission_availability()
+        self.assertFalse(gui.host_mode_notice.visible)
+
+        gui.language = "en"
+        gui.sandbox_mode_combo.set_selected(0)  # host
+        with mock.patch.object(safebox_gui, "is_host_desktop_installed", return_value=False):
+            gui._update_permission_availability()
+        self.assertTrue(gui.host_mode_notice.visible)
+        self.assertIn("Openbox + tint2", gui.host_mode_notice.text)
+        self.assertIn("read-only", gui.host_mode_notice.text)
 
 
 class TestSafeBoxStatusHelpers(unittest.TestCase):
@@ -241,6 +463,64 @@ class TestSafeBoxStatusHelpers(unittest.TestCase):
                     self.assertEqual(
                         safebox_gui_state.resolve_bin("safebox-setup"), path_setup
                     )
+
+    def test_resolve_bin_setup_rejects_untrusted_path_when_installed(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            installed_root = os.path.join(temp_dir, "installed")
+            installed_file = os.path.join(
+                installed_root, "usr", "share", "safebox", "safebox_gui_state.py"
+            )
+            fake_path_dir = os.path.join(temp_dir, "user-bin")
+            os.makedirs(os.path.dirname(installed_file))
+            os.makedirs(fake_path_dir)
+            fake_setup = os.path.join(fake_path_dir, "safebox-setup")
+            with open(fake_setup, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(fake_setup, 0o755)
+
+            with mock.patch.object(safebox_gui_state, "__file__", installed_file):
+                with mock.patch.dict(os.environ, {"PATH": fake_path_dir, "SNAP": ""}):
+                    with mock.patch.object(
+                        safebox_gui_state, "_is_trusted_root_executable", return_value=False
+                    ):
+                        self.assertEqual(
+                            safebox_gui_state.resolve_bin("safebox-setup"), ""
+                        )
+                    with mock.patch.object(
+                        safebox_gui_state,
+                        "_is_trusted_root_executable",
+                        side_effect=lambda p: p == "/usr/bin/safebox-setup",
+                    ):
+                        self.assertEqual(
+                            safebox_gui_state.resolve_bin("safebox-setup"),
+                            "/usr/bin/safebox-setup",
+                        )
+
+    def test_is_isolated_rootfs_root_mount_cases(self):
+        import safebox_diagnostics
+
+        check = safebox_diagnostics.is_isolated_rootfs_root_mount
+        squashfuse_info = (
+            "120 119 0:42 / / ro,nosuid,nodev - fuse.squashfuse squashfuse ro,user_id=1000\n"
+        )
+        extracted_info = (
+            "121 119 8:2 /home/u/.local/share/safebox/rootfs-extracted / ro,relatime - ext4 /dev/sda2 rw\n"
+        )
+        setup_rootfs_info = (
+            "122 119 8:2 /var/lib/safebox/rootfs / ro,relatime - ext4 /dev/sda2 rw\n"
+        )
+        host_leak_info = (
+            "123 119 8:2 / / ro,relatime - ext4 /dev/sda2 rw\n"
+        )
+        rw_rootfs_info = (
+            "124 119 0:42 / / rw,nosuid,nodev - fuse.squashfuse squashfuse rw\n"
+        )
+
+        self.assertTrue(check(squashfuse_info, "/usr/share/safebox/rootfs.squashfs"))
+        self.assertTrue(check(extracted_info, "/usr/share/safebox/rootfs.squashfs"))
+        self.assertTrue(check(setup_rootfs_info, "/var/lib/safebox/rootfs"))
+        self.assertFalse(check(host_leak_info, "/usr/share/safebox/rootfs.squashfs"))
+        self.assertFalse(check(rw_rootfs_info, "/usr/share/safebox/rootfs.squashfs"))
 
     def test_security_profiles_preserve_safe_audio_and_seccomp_defaults(self):
         expected = {
@@ -909,6 +1189,32 @@ class TestSafeBoxErrorDialogs(unittest.TestCase):
         self.assertTrue(dialog.destroyed)
         gui._on_rootfs_dialog_response.assert_called_once_with(dialog, "setup")
 
+    def test_exit_105_resets_busy_starting_and_distinguishes_bundled_squashfs(self):
+        dialogs = []
+        gui = self.make_gui(dialogs)
+        with mock.patch.object(safebox_gui, "has_bundled_rootfs_squashfs", return_value=False):
+            gui.on_sandbox_finished(105)
+        self.assertFalse(gui._busy_starting)
+        self.assertFalse(gui._busy_importing)
+        self.assertEqual(len(dialogs), 1)
+        self.assertIn("missing", dialogs[0].kwargs["text"].lower())
+
+        dialogs_sq = []
+        gui_sq = self.make_gui(dialogs_sq)
+        with tempfile.TemporaryDirectory() as home:
+            log_path = os.path.join(home, ".local", "share", "safebox", "safebox-engine.log")
+            os.makedirs(os.path.dirname(log_path))
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write("=== [session] ===\n[HATA] unsquashfs başarısız oldu (no space)\n")
+            with mock.patch.object(safebox_gui, "has_bundled_rootfs_squashfs", return_value=True):
+                with mock.patch.dict(os.environ, {"HOME": home}):
+                    gui_sq.on_sandbox_finished(105)
+        self.assertFalse(gui_sq._busy_starting)
+        self.assertFalse(gui_sq._busy_importing)
+        self.assertEqual(len(dialogs_sq), 1)
+        self.assertIn("105", dialogs_sq[0].kwargs["secondary_text"])
+        self.assertIn("unsquashfs", dialogs_sq[0].kwargs["secondary_text"])
+
 
 def find_rust_binary(name):
     for rel in (f"target/release/{name}", f"target/debug/{name}"):
@@ -946,6 +1252,7 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
             "usr/bin/safebox",
             "usr/share/safebox/guest-init",
             "usr/share/safebox/safebox-guest-blocker",
+            "scripts/build-rootfs.sh",
         ]
         for rel in scripts:
             path = os.path.join(REPO_ROOT, rel)
@@ -1020,6 +1327,7 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         self.assertIn("dbus-daemon", control)
         self.assertIn("Suggests: debootstrap", control)
         self.assertIn("x11-utils", control)
+        self.assertIn("fuse3", control)
         self.assertIn("gir1.2-gtk-4.0", control)
         self.assertIn("gir1.2-adw-1", control)
         self.assertNotIn("gir1.2-gtk-3.0", control)
@@ -1079,7 +1387,16 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         self.assertIn(f"pkgver={expected_ver}", pkgbuild_text)
         self.assertNotIn("sha256sums=('SKIP')", pkgbuild_text)
         self.assertRegex(pkgbuild_text, r"sha256sums=\('[0-9a-f]{64}'\)")
-        for arch_dep in ("'gtk4'", "'libadwaita'", "'bubblewrap'", "'xorg-server-xephyr'", "'xorg-xlsclients'", "'dbus'"):
+        for arch_dep in (
+            "'gtk4'",
+            "'libadwaita'",
+            "'bubblewrap'",
+            "'xorg-server-xephyr'",
+            "'xorg-xlsclients'",
+            "'dbus'",
+            "'squashfuse:",
+            "'squashfs-tools:",
+        ):
             self.assertIn(arch_dep, pkgbuild_text)
         for pkg_target in (
             "/usr/bin/safebox-core",
@@ -1095,8 +1412,10 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
             snap_text = fh.read()
         self.assertIn(f"version: '{expected_ver}'", snap_text)
         self.assertIn("license: MIT", snap_text)
-        self.assertIn("Cinnamon 2D", snap_text)
+        self.assertIn("XFCE", snap_text)
         self.assertIn("confinement: classic", snap_text)
+        self.assertIn("squashfuse", snap_text)
+        self.assertIn("squashfs-tools", snap_text)
         self.assertIn("gir1.2-gtk-4.0", snap_text)
         self.assertIn("gir1.2-adw-1", snap_text)
         self.assertIn("libgtk-4-1", snap_text)
@@ -1116,11 +1435,75 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, "debian", "copyright"), encoding="utf-8") as fh:
             self.assertIn("License: MIT", fh.read())
 
+    def test_ci_and_release_workflows_cover_build_rootfs_and_deb_smoke(self):
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"), encoding="utf-8") as fh:
+            ci_text = fh.read()
+        self.assertGreaterEqual(ci_text.count("scripts/build-rootfs.sh"), 6)
+
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "release.yml"), encoding="utf-8") as fh:
+            release_text = fh.read()
+        self.assertIn("dpkg-deb -f \"$deb_file\" Depends", release_text)
+        self.assertIn("fuse3", release_text)
+        self.assertIn("safebox-core status --json", release_text)
+        self.assertIn("safebox_latest_amd64.deb", release_text)
+
+    def test_purge_safebox_cache_handles_symlinks_and_rootfs_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache = os.path.join(td, "safebox")
+            victim = os.path.join(td, "victim")
+            os.makedirs(os.path.join(cache, "mock_proc"))
+            os.makedirs(os.path.join(cache, "rootfs-extracted"))
+            os.makedirs(os.path.join(cache, ".rootfs-extracted.tmp"))
+            os.makedirs(victim)
+            victim_file = os.path.join(victim, "keep.txt")
+            with open(victim_file, "w", encoding="utf-8") as fh:
+                fh.write("keep")
+            sym_entry = os.path.join(cache, "mock_sys")
+            os.symlink(victim, sym_entry)
+
+            count = safebox_gui._purge_safebox_cache(cache)
+            self.assertEqual(count, 4)
+            self.assertFalse(os.path.lexists(sym_entry))
+            self.assertTrue(os.path.isfile(victim_file))
+            self.assertFalse(os.path.exists(os.path.join(cache, "rootfs-extracted")))
+            self.assertFalse(os.path.exists(os.path.join(cache, ".rootfs-extracted.tmp")))
+
+            sym_base = os.path.join(td, "sym_cache")
+            os.symlink(victim, sym_base)
+            with self.assertRaises(OSError):
+                safebox_gui._purge_safebox_cache(sym_base)
+            self.assertTrue(os.path.isfile(victim_file))
+
+    def test_changelog_top_heading_rejects_unreleased(self):
+        tests_dir = os.path.dirname(os.path.abspath(__file__))
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        import check_version_consistency
+
+        with tempfile.TemporaryDirectory() as td:
+            for rel in (
+                "debian/changelog",
+                "packaging/arch/PKGBUILD",
+                "README.md",
+                "README.en.md",
+            ):
+                dst = os.path.join(td, rel)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copyfile(os.path.join(REPO_ROOT, rel), dst)
+            with open(os.path.join(td, "CHANGELOG.md"), "w", encoding="utf-8") as fh:
+                fh.write("## Unreleased\n\n- draft\n\n# SafeBox v2.2.0\n")
+            errors = check_version_consistency._collect_auxiliary_checks(td, "2.2.0")
+            self.assertTrue(
+                any("top heading" in e for e in errors),
+                f"Expected top heading error, got: {errors}",
+            )
+
     def test_bash_scripts_shellcheck_and_snap_launcher_env(self):
         scripts = [
             os.path.join(REPO_ROOT, "usr", "bin", "safebox"),
             os.path.join(REPO_ROOT, "usr", "share", "safebox", "guest-init"),
             os.path.join(REPO_ROOT, "usr", "share", "safebox", "safebox-guest-blocker"),
+            os.path.join(REPO_ROOT, "scripts", "build-rootfs.sh"),
             os.path.join(REPO_ROOT, "packaging", "arch", "update-checksum.sh"),
         ]
         for path in scripts:
@@ -1314,7 +1697,7 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
             self.assertIsInstance(payload["host_mode_ok"], bool)
             self.assertIsInstance(payload["host_mode_missing"], list)
             self.assertEqual(payload["host_mode_ok"], not payload["host_mode_missing"])
-            self.assertEqual(payload["desktop"], "Cinnamon 2D")
+            self.assertEqual(payload["desktop"], "XFCE")
 
             no_path_env = env.copy()
             no_path_env["PATH"] = ""

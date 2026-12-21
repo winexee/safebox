@@ -512,9 +512,9 @@ fn try_build_status_json_payload(
     let xephyr_pid = if running { state_xephyr_pid } else { None };
     let display = if running { state_display } else { None };
     let desktop = if running {
-        extract_json_string(&state_raw, "desktop").unwrap_or_else(|| "Cinnamon 2D".to_string())
+        extract_json_string(&state_raw, "desktop").unwrap_or_else(|| "XFCE".to_string())
     } else {
-        "Cinnamon 2D".to_string()
+        "XFCE".to_string()
     };
     let mode = if running {
         extract_json_string(&state_raw, "mode")
@@ -660,7 +660,7 @@ pub(crate) fn run_status(json: bool, rootfs: &Path) -> i32 {
         }
     };
     let desktop_name =
-        extract_json_string(&payload, "desktop").unwrap_or_else(|| "Cinnamon 2D".to_string());
+        extract_json_string(&payload, "desktop").unwrap_or_else(|| "XFCE".to_string());
     if json {
         println!("{payload}");
     } else if let Some(pid) = extract_json_u32(&payload, "child_pid") {

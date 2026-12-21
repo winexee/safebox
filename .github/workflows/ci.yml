@@ -109,6 +109,7 @@ jobs:
             usr/bin/safebox \
             usr/share/safebox/guest-init \
             usr/share/safebox/safebox-guest-blocker \
+            scripts/build-rootfs.sh \
             packaging/arch/update-checksum.sh; do
             bash -n "$script"
           done
@@ -116,6 +117,7 @@ jobs:
             usr/bin/safebox \
             usr/share/safebox/guest-init \
             usr/share/safebox/safebox-guest-blocker \
+            scripts/build-rootfs.sh \
             packaging/arch/update-checksum.sh
           shellcheck -s bash -e SC2034,SC2154,SC2164 packaging/arch/PKGBUILD
 
@@ -297,6 +299,7 @@ jobs:
             usr/bin/safebox \
             usr/share/safebox/guest-init \
             usr/share/safebox/safebox-guest-blocker \
+            scripts/build-rootfs.sh \
             packaging/arch/update-checksum.sh; do
             bash -n "$script"
           done
@@ -304,6 +307,7 @@ jobs:
             usr/bin/safebox \
             usr/share/safebox/guest-init \
             usr/share/safebox/safebox-guest-blocker \
+            scripts/build-rootfs.sh \
             packaging/arch/update-checksum.sh
           shellcheck -s bash -e SC2034,SC2154,SC2164 packaging/arch/PKGBUILD
 
@@ -443,6 +447,7 @@ jobs:
             usr/bin/safebox \
             usr/share/safebox/guest-init \
             usr/share/safebox/safebox-guest-blocker \
+            scripts/build-rootfs.sh \
             packaging/arch/update-checksum.sh; do
             bash -n "$script"
           done
@@ -450,6 +455,7 @@ jobs:
             usr/bin/safebox \
             usr/share/safebox/guest-init \
             usr/share/safebox/safebox-guest-blocker \
+            scripts/build-rootfs.sh \
             packaging/arch/update-checksum.sh
           shellcheck -s bash -e SC2034,SC2154,SC2164 packaging/arch/PKGBUILD
 
