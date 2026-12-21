@@ -244,7 +244,8 @@ fi
 printf '[4/6] Verifying zero-Snap guarantee and native .deb Firefox binary...\n'
 # Intentional single-quoted dpkg-query format string.
 # shellcheck disable=SC2016
-if run_in_chroot dpkg-query -W -f='${Status}\n' snapd 2>/dev/null | grep -q 'install ok installed'; then
+if snap_status=$(run_in_chroot dpkg-query -W -f='${Status}\n' snapd 2>/dev/null) \
+    && [[ "$snap_status" == *'install ok installed'* ]]; then
     printf '[FATAL] snapd was detected inside RootFS! Aborting build.\n' >&2
     exit 1
 fi
@@ -257,7 +258,8 @@ if [ ! -x "$FIREFOX_REAL_BIN" ]; then
     printf '[FATAL] Real Firefox ESR binary (%s) is missing! Aborting build.\n' "$FIREFOX_REAL_BIN" >&2
     exit 1
 fi
-if [ "$(head -c 4 "$FIREFOX_REAL_BIN" | wc -c)" -ne 4 ] || ! head -c 4 "$FIREFOX_REAL_BIN" | grep -q $'\x7fELF'; then
+ELF_MAGIC=$(od -An -N4 -tx1 "$FIREFOX_REAL_BIN" | tr -d ' \n')
+if [ "$ELF_MAGIC" != "7f454c46" ]; then
     printf '[FATAL] %s is not a native ELF binary! Aborting build.\n' "$FIREFOX_REAL_BIN" >&2
     exit 1
 fi
