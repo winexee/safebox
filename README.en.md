@@ -1,4 +1,4 @@
-# 🛡️ SafeBox - Ephemeral Container Desktop (Host Read-Only by default)
+# 🛡️ SafeBox — Ephemeral, Isolated Linux Desktop
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
@@ -6,81 +6,85 @@
 [![Rust](https://img.shields.io/badge/Rust-1.82+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
+[![safebox](https://snapcraft.io/safebox/badge.svg)](https://snapcraft.io/safebox)
 
-🇹🇷 **[Türkçe Dokümantasyon (README.md)](README.md)** | 🏗️ **[Architecture & Developer Guide (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)** | 🛡️ **[Security Policy (SECURITY.md)](SECURITY.md)**
+🌐 **[Türkçe dokümantasyon (README.md)](README.md)** · 🏗️ **[Architecture and developer guide](docs/ARCHITECTURE.md)** · 🛡️ **[Security policy](SECURITY.md)**
 
-SafeBox is a **Rust-powered**, **Bubblewrap**-based Linux **container (namespace)** desktop workspace designed to inspect untrusted files, browse in an ephemeral environment, and keep the host filesystem protected.
+SafeBox is a **Rust** and **Bubblewrap**-based Linux namespace sandbox that provides a separate desktop session. It helps protect host files, but it is not a virtual machine (VM) and shares the host's Linux kernel.
 
-**v2.2.0:** Added an embedded, zero-Snap Debian Bookworm `rootfs.squashfs` image (dark-themed, lightweight XFCE 4.18, native `.deb` Firefox ESR, and lightweight daily apps) with instant `squashfuse`/`unsquashfs` runtime mounting; streamlined the RootFS desktop to **XFCE** and refined the dark Openbox + `tint2` fallback in Instant Host mode.
+**v2.2.0:** Includes a Debian Bookworm `rootfs.squashfs` image, an XFCE desktop, Firefox ESR, and `squashfuse`/`unsquashfs` runtime support; the published `.deb` bundles the RootFS, so it needs no separate download. In Host Read-Only mode, SafeBox can use an Openbox + `tint2` fallback when XFCE is not installed on the host.
 
-> ⚠️ **WARNING - Isolation Boundaries:** SafeBox is **NOT** a Virtual Machine (VM). It shares the host Linux kernel and does not provide hardware virtualization. GPU device nodes (`/dev/dri`, `/dev/nvidia*`) and the host `:0` X11 display are not passed through. Host Read-Only mode mounts selected system paths read-only and uses disposable `/home/safebox`, `/tmp`, `/var`, and `/run` directories inside Xephyr (`-nolisten tcp`).
+> ⚠️ **Isolation boundary:** SafeBox does not provide hardware virtualization. Guest applications share the host kernel. Network, audio, and writable sharing are separate permissions; read the limitations below, especially before inspecting suspicious software.
 
----
+## ✨ Features
 
-## ✨ Key Features & Polyglot Architecture
+### One desktop: XFCE
 
-- **Rust Core Engine (`crates/safebox-core`):** Compiled native binary with zero external crate dependencies (`cargo build --offline --locked`), modularized across `config`, `mounts`, `seccomp`, `import_file`, `lifecycle`, `telemetry`, `mock`, and `sys` to manage CLI validation, `flock`, `0700` log/runtime directories (leaving parent `$XDG_RUNTIME_DIR` untouched), `0600` `O_NOFOLLOW` runtime artifacts, signal/cleanup RAII guards, `Xephyr`, classic BPF seccomp generation (`x86_64` / `aarch64`), `--exec-bwrap` FD bridging, and `status --json`.
-- **Rust RootFS Installer (`crates/safebox-setup`):** Root-only `debootstrap` / `chroot` XFCE RootFS builder with per-component symlink checks, ownership/permission validation, exclusive `.safebox-setup.lock`, atomic `rootfs -> .old -> .tmp -> rootfs` upgrade keeping working RootFS intact on failure, validated `.old` rollback, reverse-order fail-closed submount unmount, and `SIGHUP`/`SIGINT`/`SIGTERM` cleanup.
-- **Sandbox modes and desktops:** When the bundled `rootfs.squashfs` is present, the GUI defaults to **Isolated RootFS** (otherwise Instant Host Read-Only). The RootFS desktop is streamlined to dark-themed, lightweight **XFCE**, falling back to themed Openbox + `tint2` + `xterm` in Instant Host mode if XFCE is unavailable. The CLI (`--desktop`) continues to accept legacy `auto`/`openbox`/`icewm`/`cinnamon` values for compatibility (`cinnamon` -> `xfce`).
-- **Namespace Isolation:** Separates User, PID, UTS, IPC, Cgroup (`--unshare-cgroup-try`), and optional Network namespaces via Bubblewrap (`bwrap`).
-- **Seccomp BPF Filtering:** Denies high-risk syscalls (`unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl`, `ptrace`, etc.) with `-EPERM`; filters namespace flags on `clone`, returns `ENOSYS` for `clone3`, and uses `SECCOMP_RET_KILL_PROCESS` on architecture mismatch (`x86_64` and `aarch64`).
-- **Fail-Closed Resource Limits:** Enforces Cgroup v2 `MemoryMax`, `MemorySwapMax=0`, `TasksMax=1536`, `CPUQuota`, and dynamic CPU affinity (`taskset`) through `systemd-run --user --scope` (`exit 107`).
-- **Per-Session Xephyr Authentication:** Generates a fresh `0600` `Xauthority` (`MIT-MAGIC-COOKIE-1`) inside `0700` `runtime_dir`, starts `Xephyr -auth`, probes via `xlsclients` using that file, mounts it `--ro-bind` at `/run/user/1000/Xauthority`, and deletes it on shutdown.
-- **Emergency Kill Switch:** `safebox-core stop` acquires an exclusive `safebox-stop.lock`, validates PID identity (`/proc/<pid>/stat` `starttime`, executable, `cmdline`, `safebox-app.scope`), and terminates the sandbox cleanly (`SIGTERM` -> `SIGKILL`).
-- **Unresponsive Sandbox Watchdog:** Tracks engine (`15s`) and Xephyr desktop (`20s`) heartbeats separately with 2-strike GUI hysteresis and offers recovery without silent auto-kills.
-- **One-Click Security Profiles:** Quickly apply session-only **Strict**, **Balanced**, or **Dev** settings (with live profile badge and explicit Seccomp-off warning; permissions are never persisted in `settings.json`).
-- **Live Resource Monitor:** Displays cgroup v2 CPU% and memory usage in the interface with explicit `cgroup_error` diagnostics if cgroup v2 telemetry is unavailable.
-- **File Import (`--import-file`):** Validates a single regular host file (`<= 256 MiB`, `16 MiB` free headroom, `O_NOFOLLOW | O_NONBLOCK`, `(dev, ino)` + bounded size/byte-count TOCTOU checks; symlinks/FIFOs rejected), stages via a `0600` temp file finalized to `0400` (`fchmod`) inside `0700` `runtime_dir`, and mounts it `--ro-bind` at `/home/safebox/Imported/<filename>`.
-- **Python/GTK4 + Libadwaita Desktop & Bash Guest Init:** Modular bilingual UI (`safebox_gui.py`, `safebox_gui_state.py`, `safebox_diagnostics.py`) with Dark/Light/System themes and non-blocking telemetry polling, paired with a `shellcheck`-clean Bash guest entrypoint (`guest-init`).
+- **XFCE** is the only default desktop in the embedded RootFS; Cinnamon 2D has been removed.
+- Legacy `cinnamon` and `cinnamon2d` values in old settings or `--desktop`/`SAFEBOX_DESKTOP` inputs are mapped to XFCE for compatibility.
+- In Host Read-Only mode, if XFCE is not installed on the host, SafeBox falls back to **Openbox + `tint2`**. Before launch, the interface warns that host applications (`/usr/share/applications`) will be visible read-only.
 
-### 📦 Default RootFS Applications
-- **Embedded Debian Bookworm `rootfs.squashfs` (default, zero-Snap, `fuse3`/`squashfuse`):** native `.deb` **Firefox ESR**, **XFCE 4.18** (bottom panel, Whisker Menu, `Arc-Dark`/`Papirus-Dark`), **XFCE Terminal**, **Thunar**, **Mousepad**, **XFCE Task Manager**, Ristretto, Xarchiver, qpdfview, and Galculator.
-- **Optional Ubuntu RootFS (`safebox-setup`):** XFCE 4, Thunar, XFCE Terminal, Mousepad, XFCE Task Manager, and Epiphany.
+### XFCE appearance and desktop applications
 
----
+- Embedded XFCE uses the `Arc-Dark` theme, `Papirus-Dark` icons, the `DMZ-White` cursor, and the `Noto Sans 10` font. The `xfwm4` compositor is disabled (`use_compositing=false`).
+- The bottom panel is `48px`, panel launcher icons are `28px`, and system tray icons are `24px`. The `whiskermenu` plugin is used when available; otherwise XFCE's built-in `applicationsmenu` is used.
+- The wallpaper is `safebox-wallpaper.png`; if the image is unavailable, the desktop background falls back to `#1e222a`.
+- `nm-applet` autostart is hidden to avoid a misleading “Network management is not active” tray message. The host timezone is passed as a validated `TZ` value; if none is valid, the guest timezone is used as a safe fallback.
+- `gio` checksum metadata is set for XFCE desktop shortcuts so they are trusted launchers.
+- The embedded RootFS desktop shortcuts launch Firefox ESR (`firefox-esr`), Mousepad (`mousepad`), Thunar (`thunar`), XFCE Task Manager (`xfce4-taskmanager`), and XFCE Terminal (`xfce4-terminal`).
 
-## 📋 Supported Platforms & Architectures
+### Security profiles, display, and resources
 
-| Target | Status | Notes |
-|--------|--------|-------|
-| **Ubuntu 24.04 LTS+** | Full Support | Full runtime, cgroup v2, and GTK4/Libadwaita (`Adw >= 1.4`) GUI. Building from source requires Rust `1.82+` (use `rustup` where apt `rustc <= 1.75`). |
-| **Ubuntu 22.04 LTS** | Core / CLI | `safebox-core`, `safebox-setup`, `bwrap`, and Seccomp work cleanly; native apt `gir1.2-adw-1` (`1.1.7`) is below `SafeBoxGUI`'s `>= 1.4` API requirement (`NavigationSplitView`, `ToolbarView`, `SpinRow`, `SwitchRow`, `Breakpoint`). |
-| **Debian 13 (Trixie)+** | Full Support | Native `rustc 1.85.1` (`>= 1.82` MSRV) and `gir1.2-adw-1 1.7.6` (`>= 1.4`) support full source builds and GUI. Debian 12 (Bookworm) ships `rustc 1.63` and `Adw 1.2.2` and is not natively compatible. |
-| **Arch Linux (`x86_64`)** | Supported | Official `[core]` / `[extra]` packages (`debootstrap` is in official `[extra]`; requires `librsvg` and `python-cairo`). See [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD). |
-| **ARM64 (`aarch64`)** | Static Cross-Compile Only | `safebox-core` (including `aarch64` seccomp cBPF in `seccomp.rs`) and `safebox-setup` pass `aarch64-unknown-linux-gnu` CI `clippy` and release cross-builds; **live ARM64 runtime has not been tested on hardware**. |
+- There are three session profiles: **Strict** — Isolated RootFS, network/audio/sharing off; **Balanced** — Host Read-Only, network/audio/sharing off; **Developer** — Isolated RootFS, network and writable sharing on, audio off. Seccomp is enabled in all three.
+- The profile indicator follows the active mode and permissions. Manual permission combinations are shown as a custom state; there is no empty profile placeholder. Permission choices are not saved to persistent settings.
+- GUI resolutions are `800x600`, `1024x576`, `1024x768`, `1280x720`, `1366x768`, `1600x900`, and `1920x1080`; the default is `1024x576`. If a selection exceeds the available work area, the interface warns and fits the session to the available size. Xephyr supports resizing (`-resizeable`).
+- The memory setting is a **RAM limit**, not a disk quota: Cgroup v2 applies `MemoryMax` and disables swap with `MemorySwapMax=0`. `/home/safebox` is a temporary, per-session `tmpfs`; its contents do not persist after the session.
 
----
+### Security architecture and diagnostics
 
-## 🚀 Build & Installation
+- Bubblewrap separates user, PID, UTS, IPC, and Cgroup namespaces; the network namespace is separated when network access is disabled. The guest hostname is `safebox-sandbox`.
+- A classic BPF (cBPF) Seccomp filter is enabled by default, and `no_new_privs` is applied. Cgroup v2 also enforces CPU, RAM, swap, and task limits.
+- The embedded `rootfs.squashfs` is mounted read-only. Session paths such as `/home/safebox`, `/tmp`, `/var`, and `/run` are prepared as temporary `tmpfs` filesystems.
+- Each Xephyr session gets a `0600` `Xauthority` cookie, which is mounted read-only inside the guest.
+- Inspect the active session with `safebox-core status --json`. In the GUI Console, enter `developer` to enable developer commands, then run `test ultra` for the diagnostic suite.
 
-### Install via Prebuilt `.deb` Package (Recommended)
+## 📋 Supported systems
 
-Download the prebuilt `.deb` package directly for Ubuntu 24.04+ / Debian 13 (Trixie)+ (`amd64`):
+| System | Status |
+|---|---|
+| Ubuntu 24.04 LTS and later | GUI and runtime supported; source builds require Rust 1.82+. |
+| Debian 13 (Trixie) and later | GUI and runtime supported. |
+| Ubuntu 22.04 LTS | Core/CLI supported; the repository's Libadwaita version does not meet the GUI's `>= 1.4` requirement. |
+| Arch Linux (`x86_64`) | Packaging is supported through `packaging/arch/PKGBUILD`. |
+| ARM64 (`aarch64`) | CI cross-compilation is available; live ARM64 runtime has not been verified. |
+
+## 🚀 Installation, packaging, and running
+
+### Prebuilt `.deb` package (recommended)
+
+Download the latest package and checksum file for Ubuntu 24.04+ / Debian 13+ (`amd64`):
 
 - **Download:** [Latest `.deb` package](https://github.com/winexee/safebox/releases/latest/download/safebox_latest_amd64.deb) · [`SHA256SUMS`](https://github.com/winexee/safebox/releases/latest/download/SHA256SUMS) · [All releases](https://github.com/winexee/safebox/releases/latest)
 
 ```bash
-# (Optional) Verify SHA-256 integrity of the downloaded package:
+curl -fLO https://github.com/winexee/safebox/releases/latest/download/safebox_latest_amd64.deb
+curl -fLO https://github.com/winexee/safebox/releases/latest/download/SHA256SUMS
 sha256sum -c SHA256SUMS
-
-# Install (automatically resolves required system dependencies):
 sudo apt install ./safebox_latest_amd64.deb
 ```
 
-### 1. Install Dependencies & Rust Toolchain (MSRV: Rust 1.82+)
+The package declares `fuse3` for mounting the embedded RootFS and provides `squashfuse`/`squashfs-tools` alternatives. After installation, launch the application with `safebox`.
 
-On Ubuntu 24.04+ / Debian 13 (Trixie)+:
+### Build and install from source
+
+On Ubuntu 24.04+ / Debian 13+, install Rust `1.82+` and the runtime dependencies, then run:
+
+If Ubuntu's packaged Rust version is older than `1.82`, install the current `stable` toolchain with [rustup](https://rustup.rs/) before building.
 
 ```bash
 sudo apt update
-sudo apt install build-essential bubblewrap xserver-xephyr x11-utils dbus-x11 dbus-daemon openbox pkexec python3 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 librsvg2-common adwaita-icon-theme gsettings-desktop-schemas
+sudo apt install build-essential bubblewrap xserver-xephyr x11-utils x11-xserver-utils dbus-x11 dbus-daemon openbox tint2 pcmanfm xterm pkexec python3 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 librsvg2-common adwaita-icon-theme gsettings-desktop-schemas fuse3 squashfuse squashfs-tools systemd
 ```
-
-*(Optional: Install `debootstrap` only if you want Isolated RootFS mode: `sudo apt install debootstrap`. In the `.deb` package, `debootstrap` is listed under `Suggests` and `safebox-setup` installs it automatically when missing.)*
-
-> **Rust 1.82+ Note:** Debian 13 (`trixie`)+ provides `rustc >= 1.85` via apt. On Ubuntu 22.04/24.04 (where apt `rustc` is `<= 1.75`), install the stable toolchain via [rustup](https://rustup.rs/) before building from source.
-
-### 2. Build & Install from Source
 
 ```bash
 git clone https://github.com/winexee/safebox.git
@@ -89,72 +93,59 @@ cargo build --release --offline --locked --workspace
 sudo install -D -m 0755 target/release/safebox-core /usr/bin/safebox-core
 sudo install -D -m 0755 target/release/safebox-setup /usr/bin/safebox-setup
 sudo install -D -m 0755 usr/bin/safebox /usr/bin/safebox
-sudo cp -r usr/share/safebox /usr/share/
-```
-
-### Arch Linux
-
-Arch Linux packaging recipe: [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD).
-
-### 3. Optional: Build the Isolated Guest RootFS
-
-Instant Host Read-Only mode is the default and does not download a RootFS. To use Isolated RootFS mode, install it with the GUI's **Install RootFS** button or run:
-
-```bash
-sudo safebox-setup
-```
-
-*(For non-interactive setup, run `sudo safebox-setup --yes`. `--distro` accepts only `noble` and `jammy`.)*
-
-### RootFS Optimization & Benchmark Suite
-
-- **Minimal direct XFCE package set:** Installs explicit XFCE components (`xfce4-session`, `xfce4-panel`, `xfwm4`, `xfdesktop4`, `xfce4-settings`, `xfce4-whiskermenu-plugin`, `thunar`, `xfce4-terminal`, `mousepad`, `xfce4-taskmanager`) instead of the `xfce4` metapackage. Preserves `Arc-Dark`/`Papirus-Dark`/`DMZ-White` themes and Turkish (`tr_TR.UTF-8`, `C.UTF-8`) localization while excluding Xephyr-unused `lightdm`, `xserver-xorg*`, `desktop-base`, `plymouth`, and `gnome-shell`.
-- **Font and compositor tuning:** Uses `fonts-liberation` + `fonts-dejavu-core` and disables `xfwm4` compositing (`use_compositing = false`) and shadows for low RAM/CPU overhead inside Xephyr.
-- **`dpkg` `path-exclude` & `apt` tuning:** Writes `/etc/dpkg/dpkg.cfg.d/01-safebox-nodoc` before Stage 2 installs (preserving `tr*`, `en*`, `C*`, `locale.alias`, `/usr/share/doc/*/copyright`, and `/usr/share/i18n`), narrows Stage 1 `debootstrap` to `--components=main`, and passes `-o Acquire::Languages=none` to `apt-get update`.
-- **Historical benchmark note:** See [`scripts/benchmark/README.md`](scripts/benchmark/README.md) for the reproducible 8-scenario suite and prior v2.1.x baseline notes.
-
----
-
-## 💻 Usage & Automated Tests
-
-Launch the GTK4 + Libadwaita desktop:
-
-```bash
+sudo install -d /usr/share/safebox
+sudo cp -a usr/share/safebox/. /usr/share/safebox/
+sudo install -D -m 0644 usr/share/applications/safebox.desktop /usr/share/applications/safebox.desktop
 safebox
 ```
 
-Network access, audio sockets, and the shared host folder are disabled by default (and writable sharing is always disabled in Instant Host Read-Only mode). Enable only the access needed for a session.
-
-Run Rust, ShellCheck, and Python verification suites locally:
+If the source tree does not contain the bundled RootFS image, SafeBox can use Host Read-Only mode. To build the image separately, install `mmdebstrap` or `debootstrap` and `squashfs-tools`, then run:
 
 ```bash
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-SAFEBOX_REQUIRE_SECCOMP_BWRAP=1 cargo test --workspace --offline --locked
-cargo build --release --offline --locked --workspace
-shellcheck --severity=style usr/bin/safebox usr/share/safebox/guest-init usr/share/safebox/safebox-guest-blocker scripts/build-rootfs.sh packaging/arch/update-checksum.sh
-shellcheck -s bash -e SC2034,SC2154,SC2164 packaging/arch/PKGBUILD
-python3 -m py_compile usr/share/safebox/safebox_gui.py usr/share/safebox/safebox_gui_state.py usr/share/safebox/safebox_diagnostics.py tests/test_safebox.py tests/test_sandbox_integration.py tests/check_version_consistency.py tests/gui_smoke.py
-python3 tests/check_version_consistency.py --tag v2.2.0
-env -u DISPLAY -u WAYLAND_DISPLAY python3 -m unittest discover -s tests -v
-NO_AT_BRIDGE=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- python3 tests/gui_smoke.py
+sudo ./scripts/build-rootfs.sh --comp zstd --output usr/share/safebox/rootfs.squashfs
 ```
 
-For full security guarantees, threat model details, and vulnerability reporting, see [`SECURITY.md`](SECURITY.md).
+To install an optional Ubuntu RootFS, run `sudo safebox-setup`; non-interactive setup is available with `sudo safebox-setup --yes`.
 
----
+### Arch Linux
 
-## 🛡️ Security Threat Model & Trade-offs
+Build and install using the repository's `packaging/arch/PKGBUILD`:
 
-- **Shared Kernel:** Kernel exploits bypass container boundaries.
-- **Seccomp Denylist:** Blocks dangerous kernel/namespace/debug syscalls by default while keeping desktop apps working; it does not replace VM isolation.
-- **X11 / Xephyr:** Host `:0` X11 socket is not bound into the container; only the isolated Xephyr (`-nolisten tcp`) socket is mounted.
-- **Audio Sockets:** When enabled (`Audio=1`), host PulseAudio or PipeWire sockets are bind-mounted, exposing host audio/microphone access surface.
-- **Logs & Runtime Artifacts:** Guest session changes vanish on exit. Host `log_dir` (`~/.local/share/safebox`, `0700`), `safebox-engine.log` (`0600`, `O_NOFOLLOW`), `runtime_dir` (`$XDG_RUNTIME_DIR/safebox`, `0700`, leaving `$XDG_RUNTIME_DIR` parent untouched), and runtime files (`0600`) enforce UID/symlink checks; `--import-file` stages via `0600` temp -> `0400` final read-only bind.
-- **Snap Confinement:** Uses `confinement: classic` intentionally so Bubblewrap, `systemd-run`, and `pkexec` can manage namespaces and `/var/lib/safebox/rootfs`.
+```bash
+cd packaging/arch
+makepkg -si
+```
 
----
+The recipe targets `x86_64`. `debootstrap` and the SquashFS mount/extraction tools are optional dependencies.
 
-## 📞 License
+### Snap
 
-Released under the **MIT License**. Author: Mehmet Akif Şahin ([winexee](https://github.com/winexee/safebox)).
+The repository's `snap/snapcraft.yaml` defines a `core24` Snap with `classic` confinement. Build it on a system with Snapcraft, then install from the Store:
+
+```bash
+snapcraft
+sudo snap install safebox --classic
+```
+
+`classic` confinement is required for Bubblewrap namespaces, Cgroups, and RootFS setup.
+
+## ⚠️ Known limitations
+
+- Inside the sandbox, you cannot install packages with `sudo`, `apt install`, or `snap`: the RootFS is read-only, session work areas are temporary `tmpfs` filesystems, and `no_new_privs` prevents privilege escalation.
+- SafeBox shares the host Linux kernel and does not provide full hardware/kernel isolation. Use a QEMU/KVM virtual machine for heavy system modifications, Windows `.exe`/Wine installation, or malware analysis.
+- Portable `.AppImage` files that need no installation can be run from the shared folder, when sharing is enabled, with `./application.AppImage --appimage-extract-and-run`. Extraction may use temporary RAM/`tmpfs` space; account for the memory limit.
+- Host applications are visible but read-only in Host Read-Only mode. Writable sharing can only be enabled optionally in Isolated RootFS mode.
+
+## 🧪 Verification
+
+Check release versions and README headings with:
+
+```bash
+python3 tests/check_version_consistency.py
+```
+
+For Rust, ShellCheck, and Python checks, see the project CI workflow or the development commands in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). The security model and vulnerability reporting instructions are in [`SECURITY.md`](SECURITY.md).
+
+## 📞 License and support
+
+SafeBox is released under the MIT License. Report bugs and request features in [GitHub Issues](https://github.com/winexee/safebox/issues). Report security vulnerabilities through [GitHub Security Advisories](https://github.com/winexee/safebox/security/advisories/new), not public issues.
