@@ -1,4 +1,4 @@
-# 🛡️ SafeBox - Geçici Konteyner Masaüstü (Varsayılan: Salt Okunur Ana Sistem)
+# 🛡️ SafeBox — Geçici ve İzole Linux Masaüstü
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
@@ -8,88 +8,83 @@
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
 [![safebox](https://snapcraft.io/safebox/badge.svg)](https://snapcraft.io/safebox)
 
-🌐 **[English Documentation (README.en.md)](README.en.md)** | 🏗️ **[Mimari ve Geliştirici Rehberi (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)** | 🛡️ **[Güvenlik Politikası (SECURITY.md)](SECURITY.md)**
+🌐 **[English documentation (README.en.md)](README.en.md)** · 🏗️ **[Mimari ve geliştirici rehberi](docs/ARCHITECTURE.md)** · 🛡️ **[Güvenlik politikası](SECURITY.md)**
 
-SafeBox, Linux üzerinde şüpheli dosyaları incelemek, güvenli ortamda gezinmek ve ana sistem dosya yapısını korumak için geliştirilmiş, **Rust** çekirdekli ve **Bubblewrap** tabanlı bir **konteyner (namespace)** sanal alanıdır.
+SafeBox, Linux üzerinde ayrı bir masaüstü oturumu sunan, **Rust** ve **Bubblewrap** tabanlı bir namespace sanal alanıdır. Ana sistem dosyalarını korumaya yardımcı olur; bir sanal makine (VM) değildir ve ana makinenin Linux çekirdeğini paylaşır.
 
-**v2.2.0:** Ek indirme gerektirmeyen, Snap içermeyen gömülü Debian Bookworm `rootfs.squashfs` imajı (koyu temalı ve hafif XFCE 4.18, saf `.deb` Firefox ESR ve temel günlük uygulamalar) ile `squashfuse`/`unsquashfs` çalışma zamanı desteği eklendi; masaüstü deneyimi **XFCE** olarak sadeleştirildi ve Host modunda koyu temalı Openbox + `tint2` yedek oturumu iyileştirildi.
+**v2.2.0:** Debian Bookworm `rootfs.squashfs` imajı, XFCE masaüstü, Firefox ESR ve `squashfuse`/`unsquashfs` çalışma zamanı desteği sunar; yayımlanan `.deb` paketinde RootFS için ayrıca indirme gerekmez. Host Read-Only modunda ana sistemde XFCE yoksa Openbox + `tint2` yedek oturumu kullanılabilir.
 
-> ⚠️ **UYARI - İzolasyon Sınırları:** SafeBox bir "Sanal Makine (VM)" DEĞİLDİR. Tam donanım izolasyonu sağlamaz ve çekirdeği ana sistemle paylaşır. GPU düğümleri (`/dev/dri`, `/dev/nvidia*`) ve ana sistem `:0` X11 soketi aktarılmaz. Salt Okunur Ana Sistem modu seçili sistem yollarını salt okunur bağlar; ev dizini (`/home/safebox`), `/tmp`, `/var` ve `/run` Xephyr (`-nolisten tcp`) içinde geçicidir.
+> ⚠️ **İzolasyon sınırı:** SafeBox donanım sanallaştırması sağlamaz. Konuk uygulamalar ana makinenin çekirdeğini paylaşır. Ağ, ses ve yazılabilir paylaşım izinleri ayrıca açılabilir; özellikle şüpheli yazılımlar için aşağıdaki sınırlamaları okuyun.
 
----
+## ✨ Özellikler
 
-## ✨ Temel Özellikler & Çok Dilli Mimari
+### Tek masaüstü: XFCE
 
-### 🔒 Güvenlik & Yerel İkililer (Rust)
-* **Rust Çekirdek Motoru (`crates/safebox-core`):** Sıfır harici crate bağımlılığı ile derlenen (`--offline --locked`) yerel ikili; `config`, `mounts`, `seccomp`, `import_file`, `lifecycle`, `telemetry`, `mock` ve `sys` modülleriyle `flock` kilit yönetimi, `0700` çalışma zamanı/günlük dizinleri (üst `$XDG_RUNTIME_DIR` dizinine dokunmadan), `0600` `O_NOFOLLOW` çalışma zamanı dosyaları, sinyal tuzakları, `Xephyr` yaşam döngüsü, `--exec-bwrap` FD 7/8 köprüsü, `bwrap` yürütmesi ve `status --json` durum sözleşmesini yönetir.
-* **Rust RootFS Kurulumu (`crates/safebox-setup`):** Bileşen bazlı sembolik bağlantı reddi, sahip (`uid == euid`) ve yazma izni doğrulaması, münhasır `.safebox-setup.lock` kilidi, mevcut çalışan RootFS'i koruyan atomik `rootfs -> .old -> .tmp -> rootfs` geçişi, doğrulanmış `.old` geri alma, en derin/ters sırada fail-closed alt bağlama (`umount2`) ayrımı ve `SIGHUP`/`SIGINT`/`SIGTERM` temizliği sunar.
-* **Sanal Alan Modları ve Masaüstleri:** Gömülü `rootfs.squashfs` bulunduğunda arayüz varsayılan olarak **İzole RootFS** modunda açılır (yoksa Anında Ana Sistem modu kullanılır). RootFS masaüstü ortamı modern, hafif ve koyu temalı **XFCE** olarak yapılandırılmıştır; Host modunda XFCE kurulu değilse koyu temalı Openbox + `tint2` + `xterm` yedek oturumu açılır. CLI (`--desktop`) eski `auto`/`openbox`/`icewm`/`cinnamon` değerlerini uyumluluk için desteklemeye devam eder (`cinnamon` -> `xfce`).
-* **Namespace İzolasyonu:** Bubblewrap ile User, PID, UTS, IPC, Cgroup (`--unshare-cgroup-try`) ve isteğe bağlı Network namespace'leri ayrılır.
-* **Seccomp BPF Koruması:** Doğrudan Rust çekirdeği tarafından `x86_64` ve `aarch64` için üretilen klasik BPF filtresi (`seccomp.rs`) varsayılan olarak aktiftir; `unshare`, `setns`, `mount`, `bpf`, `userfaultfd`, `io_uring_*`, `kexec_load`, `keyctl` ve `ptrace` gibi tehlikeli çekirdek çağrılarını `-EPERM` ile, `clone` ad alanı bayraklarını `-EPERM` ile, `clone3` çağrısını `-ENOSYS` ile ve mimari uyuşmazlıklarını `SECCOMP_RET_KILL_PROCESS` ile engeller.
-* **Sınırlandırılmış Kaynaklar:** Cgroup v2 (`systemd-run --user --scope`: `MemoryMax`, `MemorySwapMax=0`, `TasksMax=1536`, `CPUQuota`) ve `taskset` ile maksimum CPU ve RAM kullanım limiti fail-closed olarak uygulanır (`exit 107`).
-* **Oturumluk Xephyr Kimlik Doğrulama:** Her oturumda `0700` `runtime_dir` altında `0600` izinli geçici `Xauthority` (`MIT-MAGIC-COOKIE-1`) üretilir; `Xephyr -auth` ile başlatılır ve konuk içine `/run/user/1000/Xauthority` olarak salt-okunur bağlanır.
-* **Acil Durdurma Anahtarı (Emergency Kill Switch):** `safebox-core stop` ile `safebox-stop.lock` kilidi alınır, `/proc/<pid>` yürütülebilir adı, `starttime`, `cmdline` ve `safebox-app.scope` doğrulaması yapılarak çalışan sanal alan durdurulur (`SIGTERM` -> `SIGKILL`).
-* **Yanıt Vermeyen Sanal Alan Watchdog'u:** Motor ve Xephyr masaüstü kalp atışlarını ayrı izler (`15s` / `20s`), 2 adımlı histerezis ile takılmalarda kurtarma seçeneği sunar (veri kaybını önlemek için sessiz otomatik kapatma yapmaz).
-* **Tek Tıklamalı Güvenlik Profilleri:** Strict, Balanced ve Dev profilleriyle oturum bazlı güvenlik ayarlarını hızlıca seçin; Genel Bakış'ta etkin profili görün (izinler `settings.json` içine asla kaydedilmez).
-* **Canlı Kaynak İzleme:** Cgroup v2 `memory.current` ve `cpu.stat` üzerinden CPU/bellek kullanımını izleyin; telemetry kullanılamıyorsa açık `cgroup_error` hatası bildirilir.
-* **Dosya İçe Aktarma (`--import-file`):** En fazla `256 MiB` boyutlu tek bir düzenli dosyayı (`16 MiB` boş disk payı, `O_NOFOLLOW | O_NONBLOCK`, `(dev, ino)` ve boyut kayması TOCTOU denetimiyle) önce `0600` geçici aşamadan geçirip `0400` salt okunur hazırlayarak `/home/safebox/Imported/<dosya>` yoluna `--ro-bind` ile aktarır (sembolik bağlantılar ve FIFO'lar reddedilir).
+- Gömülü RootFS’in varsayılan ve tek masaüstü ortamı **XFCE**’dir; Cinnamon 2D kaldırılmıştır.
+- Eski yapılandırma veya `--desktop`/`SAFEBOX_DESKTOP` değerlerindeki `cinnamon` ve `cinnamon2d` adları geriye dönük uyumluluk için XFCE’ye yönlendirilir.
+- Host Read-Only modunda ana sistemde XFCE kurulu değilse **Openbox + `tint2`** yedeği açılır. Arayüz, başlatma öncesinde ana sistem uygulamalarının (`/usr/share/applications`) salt okunur görüneceği konusunda uyarır.
 
-### 🖥️ Kullanıcı Deneyimi (Python/GTK4 + Libadwaita + Bash)
-* **SafeBox Masaüstü (`safebox_gui.py`, `safebox_gui_state.py`, `safebox_diagnostics.py`):** GTK4 ve Libadwaita (`>= 1.4`) ile oluşturulmuş, Koyu/Açık/Sistem tema destekli Türkçe/İngilizce arayüzde RAM/CPU sınırlarını, Seccomp, ağ, ses ve paylaşım izinlerini yönetin; `safebox-core status --json` üzerinden engellemesiz (non-blocking) canlı durumu izleyin.
-* **Masaüstü Oturumu (`guest-init`):** Hafif Bash başlatıcısı izole D-Bus içinde seçilen masaüstünü veya otomatik olarak en hafif kurulu oturumu açar.
+### XFCE görünümü ve masaüstü uygulamaları
 
-### 📦 Standart İçerik (RootFS)
-* **Gömülü Debian Bookworm `rootfs.squashfs` (varsayılan, Snap'siz, `fuse3`/`squashfuse`):**
-  * **Tarayıcı:** Firefox ESR (saf `.deb`, Türkçe dil paketiyle)
-  * **Masaüstü ve Terminal:** XFCE 4.18 (alt görev çubuğu, Whisker Menu, koyu `Arc-Dark`/`Papirus-Dark` tema), XFCE Terminal (`xfce4-terminal`), Thunar
-  * **Günlük Araçlar:** Mousepad, XFCE Task Manager (`xfce4-taskmanager`), Ristretto, Xarchiver, qpdfview, Galculator
-* **İsteğe Bağlı Ubuntu RootFS (`safebox-setup`):**
-  * XFCE 4, Thunar, XFCE Terminal, Mousepad, XFCE Task Manager, Epiphany
+- Gömülü XFCE; `Arc-Dark` tema, `Papirus-Dark` ikonları, `DMZ-White` imleci ve `Noto Sans 10` yazı tipini kullanır. `xfwm4` kompozitörü kapalıdır (`use_compositing=false`).
+- Alt panel `48px`, panel başlatıcı ikonları `28px`, sistem tepsisi ikonları `24px` boyutundadır. Whisker Menu eklentisi varsa `whiskermenu`, yoksa yerleşik `applicationsmenu` kullanılır.
+- Arka plan görseli `safebox-wallpaper.png`’dir; görsel bulunmadığında masaüstü rengi `#1e222a` olur.
+- Yanıltıcı “Ağ yönetimi etkin değil” tepsisi uyarısını önlemek için `nm-applet` otomatik başlatması gizlenir. Ana makinenin saat dilimi doğrulanmış `TZ` değeriyle aktarılır; geçerli değer yoksa konuk saat diliminden güvenli bir yedek alınır.
+- XFCE masaüstü kısayolları için `gio` ile checksum tabanlı çalıştırma güveni ayarlanır.
+- Gömülü RootFS’teki uygulama kısayolları: Firefox ESR (`firefox-esr`), Mousepad (`mousepad`), Thunar (`thunar`), XFCE Task Manager (`xfce4-taskmanager`) ve XFCE Terminal (`xfce4-terminal`).
 
----
+### Güvenlik profilleri, ekran ve kaynaklar
 
-## 📋 Desteklenen Dağıtımlar ve Mimariler
+- Üç oturum profili vardır: **Sıkı (Strict)** — izole RootFS, ağ/ses/paylaşım kapalı; **Dengeli (Balanced)** — Host Read-Only, ağ/ses/paylaşım kapalı; **Geliştirici (Developer)** — izole RootFS, ağ ve yazılabilir paylaşım açık, ses kapalı. Üçünde de Seccomp açıktır.
+- Profil göstergesi etkin mod ve izinlerle eşzamanlı güncellenir; el ile farklı izinler seçilirse özel durum gösterilir. Boş profil yer tutucusu yoktur. İzin tercihleri kalıcı ayarlara kaydedilmez.
+- GUI çözünürlük seçenekleri: `800x600`, `1024x576`, `1024x768`, `1280x720`, `1366x768`, `1600x900`, `1920x1080`; varsayılan `1024x576`’dır. Seçim kullanılabilir çalışma alanını aşarsa arayüz boyutu uyarır ve uygun boyuta sığdırır. Xephyr yeniden boyutlandırılabilir (`-resizeable`).
+- Arayüzdeki bellek ayarı disk kotası değil **RAM sınırıdır**: Cgroup v2 `MemoryMax` uygular ve takas kullanımını `MemorySwapMax=0` ile kapatır. `/home/safebox` oturumluk geçici `tmpfs` alanıdır; oturum kapanınca içeriği kalıcı olmaz.
 
-| Hedef | Durum | Notlar |
-|-------|-------|--------|
-| **Ubuntu 24.04 LTS+** | Tam Destek | Tam çalışma zamanı, cgroup v2 ve GTK4/Libadwaita (`Adw >= 1.4`) arayüzü. Kaynaktan derleme için Rust `1.82+` gerekir (apt `rustc` `<= 1.75` ise `rustup` kullanın). |
-| **Ubuntu 22.04 LTS** | Çekirdek / CLI | `safebox-core`, `safebox-setup`, `bwrap` ve Seccomp tam çalışır; ancak sistem deposundaki `gir1.2-adw-1` (`1.1.7`), `SafeBoxGUI` için gereken `>= 1.4` API'lerini sağlamadığından yerel GUI sınırlıdır. |
-| **Debian 13 (Trixie)+** | Tam Destek | Yerel `rustc 1.85.1` (`>= 1.82` MSRV) ve `gir1.2-adw-1 1.7.6` (`>= 1.4`) ile tam derleme ve arayüz desteği. Debian 12 (Bookworm) yerel `rustc 1.63` ve `Adw 1.2.2` sürümleriyle uyumsuzdur. |
-| **Arch Linux (`x86_64`)** | Desteklenir | Resmi `[core]` / `[extra]` paketleriyle tam destek (`debootstrap` resmi `[extra]` deposundadır; `librsvg` ve `python-cairo` gerekir). Bkz. [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD). |
-| **ARM64 (`aarch64`)** | Yalnızca Statik Çapraz Derleme | `safebox-core` (Seccomp cBPF dahil) ve `safebox-setup` CI üzerinde `aarch64-unknown-linux-gnu` için statik olarak derlenir ve `clippy` denetiminden geçer; **canlı ARM64 çalışma zamanı henüz doğrulanmamıştır**. |
+### Güvenlik mimarisi ve tanılama
 
----
+- Bubblewrap; kullanıcı, PID, UTS, IPC ve Cgroup namespace’lerini ayırır, ağ namespace’i ise ağ izni kapalıyken ayrılır. Konuk hostname’i `safebox-sandbox`’tır.
+- Seccomp klasik BPF (cBPF) filtresi varsayılan olarak etkindir; `no_new_privs` uygulanır. Cgroup v2 ayrıca CPU, RAM, takas ve görev sınırlarını uygular.
+- Gömülü `rootfs.squashfs` salt okunur bağlanır. `/home/safebox`, `/tmp`, `/var` ve `/run` gibi oturum alanları geçici `tmpfs` olarak hazırlanır.
+- Xephyr için her oturumda `0600` izinli `Xauthority` çerezi oluşturulur ve konuk içine salt okunur bağlanır.
+- Çalışan oturum durumunu görmek için `safebox-core status --json` kullanın. GUI Konsolu’nda `developer` komutuyla geliştirici araçlarını açtıktan sonra `test ultra` tanılama testlerini çalıştırır.
 
-## 🚀 Derleme ve Kurulum
+## 📋 Desteklenen sistemler
 
-### Hazır `.deb` Paketi ile Kurulum (Önerilen)
+| Sistem | Durum |
+|---|---|
+| Ubuntu 24.04 LTS ve sonrası | GUI ve çalışma zamanı desteklenir; kaynak derlemesi için Rust 1.82+ gerekir. |
+| Debian 13 (Trixie) ve sonrası | GUI ve çalışma zamanı desteklenir. |
+| Ubuntu 22.04 LTS | Core/CLI desteklenir; depodaki Libadwaita sürümü GUI’nin `>= 1.4` gereksinimini karşılamaz. |
+| Arch Linux (`x86_64`) | `packaging/arch/PKGBUILD` ile paketleme desteklenir. |
+| ARM64 (`aarch64`) | CI çapraz derlemesi mevcut; canlı ARM64 çalışma zamanı doğrulanmış değildir. |
 
-Ubuntu 24.04+ / Debian 13 (Trixie)+ (`amd64`) için hazır `.deb` paketini doğrudan indirebilirsiniz:
+## 🚀 Kurulum, paketleme ve çalıştırma
 
-- **İndir:** [En güncel `.deb` paketi](https://github.com/winexee/safebox/releases/latest/download/safebox_latest_amd64.deb) · [`SHA256SUMS`](https://github.com/winexee/safebox/releases/latest/download/SHA256SUMS) · [Tüm sürümler](https://github.com/winexee/safebox/releases/latest)
+### Hazır `.deb` paketi (önerilen)
+
+Ubuntu 24.04+ / Debian 13+ (`amd64`) için son sürüm paketini ve checksum dosyasını indirin:
+
+- **İndir:** [Güncel `.deb` paketi](https://github.com/winexee/safebox/releases/latest/download/safebox_latest_amd64.deb) · [`SHA256SUMS`](https://github.com/winexee/safebox/releases/latest/download/SHA256SUMS) · [Tüm sürümler](https://github.com/winexee/safebox/releases/latest)
 
 ```bash
-# (İsteğe bağlı) İndirilen paketin SHA-256 bütünlük doğrulaması:
+curl -fLO https://github.com/winexee/safebox/releases/latest/download/safebox_latest_amd64.deb
+curl -fLO https://github.com/winexee/safebox/releases/latest/download/SHA256SUMS
 sha256sum -c SHA256SUMS
-
-# Kurulum (gerekli sistem bağımlılıklarını otomatik kurar):
 sudo apt install ./safebox_latest_amd64.deb
 ```
 
-### 1. Sistem Bağımlılıkları ve Rust Araç Zinciri (MSRV: Rust 1.82+)
+Paket, gömülü RootFS’in FUSE ile bağlanması için `fuse3` bağımlılığını ve `squashfuse`/`squashfs-tools` seçeneklerini tanımlar. Kurulumdan sonra uygulamayı `safebox` komutuyla başlatın.
 
-Ubuntu 24.04+ / Debian 13 (Trixie)+ üzerinde:
+### Kaynaktan derleme ve çalıştırma
+
+Ubuntu 24.04+ / Debian 13+ üzerinde Rust `1.82+` ve çalışma zamanı bağımlılıklarını kurduktan sonra:
+
+Ubuntu’nun depoladığı Rust sürümü `1.82`’den eskiyse derlemeden önce [rustup](https://rustup.rs/) ile güncel `stable` araç zincirini kurun.
 
 ```bash
 sudo apt update
-sudo apt install build-essential bubblewrap xserver-xephyr x11-utils dbus-x11 dbus-daemon openbox pkexec python3 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 librsvg2-common adwaita-icon-theme gsettings-desktop-schemas
+sudo apt install build-essential bubblewrap xserver-xephyr x11-utils x11-xserver-utils dbus-x11 dbus-daemon openbox tint2 pcmanfm xterm pkexec python3 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 librsvg2-common adwaita-icon-theme gsettings-desktop-schemas fuse3 squashfuse squashfs-tools systemd
 ```
-
-*(İsteğe bağlı: Yalnızca Tam İzole RootFS modu için `sudo apt install debootstrap` kurun; `.deb` paketinde `debootstrap` `Suggests` olarak yer alır ve `safebox-setup` eksikse otomatik kurar.)*
-
-> **Not (Rust 1.82+):** Debian 13 (`trixie`)+ üzerinde `cargo` ve `rustc` paketleri `1.82+` koşulunu karşılar. Ubuntu 22.04/24.04 üzerinde sistem `rustc` sürümü `1.75` olduğundan kaynaktan derleme için [rustup](https://rustup.rs/) kararlı (`stable`) araç zincirini kurun.
-
-### 2. Kaynaktan Derleme ve Kurulum
 
 ```bash
 git clone https://github.com/winexee/safebox.git
@@ -98,88 +93,59 @@ cargo build --release --offline --locked --workspace
 sudo install -D -m 0755 target/release/safebox-core /usr/bin/safebox-core
 sudo install -D -m 0755 target/release/safebox-setup /usr/bin/safebox-setup
 sudo install -D -m 0755 usr/bin/safebox /usr/bin/safebox
-sudo cp -r usr/share/safebox /usr/share/
-```
-
-### Arch Linux
-
-Arch Linux paket tarifi: [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD).
-
-### 3. İsteğe Bağlı: Tam İzole RootFS Hazırlanması
-
-Varsayılan Anında Ana Sistem modu RootFS indirmez. Tam İzole RootFS modu için GUI'deki **RootFS Kur** düğmesini kullanın veya:
-
-```bash
-sudo safebox-setup
-```
-*(Etkileşimsiz çalıştırma için `sudo safebox-setup --yes`. Bu işlem internet hızınıza bağlı olarak birkaç dakika sürebilir ve XFCE tabanlı minimal bir Ubuntu sistemini `/var/lib/safebox/rootfs` dizinine kurar.)*
-`--distro` yalnızca `noble` (Ubuntu 24.04) ve `jammy` (Ubuntu 22.04) değerlerini kabul eder; diğer kod adları ve kontrol karakterleri kurulmadan reddedilir.
-
-### RootFS Optimizasyonu ve Benchmark Altyapısı
-
-- **Minimal doğrudan XFCE paket listesi:** `xfce4` meta paketi yerine doğrudan çekirdek XFCE bileşenleri (`xfce4-session`, `xfce4-panel`, `xfwm4`, `xfdesktop4`, `xfce4-settings`, `xfce4-whiskermenu-plugin`, `thunar`, `xfce4-terminal`, `mousepad`, `xfce4-taskmanager`) kurulur. `Arc-Dark`/`Papirus-Dark`/`DMZ-White` temaları ve Türkçe (`tr_TR.UTF-8`, `C.UTF-8`) desteği korunurken Xephyr mimarisinde gerekmeyen `lightdm`, `xserver-xorg*`, `desktop-base`, `plymouth` ve `gnome-shell` bağımlılıkları dışlanır.
-- **Font ve yardımcı araç sadeleştirmesi:** `fonts-noto` yerine `fonts-liberation` + `fonts-dejavu-core` kullanılır ve kompozitör (`use_compositing = false`) ile pencere gölgeleri kapatılarak düşük RAM/CPU tüketimi sağlanır.
-- **`dpkg` `path-exclude` ve `apt` temizliği:** Kurulum öncesi `/etc/dpkg/dpkg.cfg.d/01-safebox-nodoc` yazılarak dokümantasyon/man/info/groff/lintian ve yabancı yereller (`tr*`, `en*`, `C*`, `locale.alias` ve `/usr/share/i18n` korunarak) dışlanır; Aşama 1 `debootstrap` `--components=main` ve `apt-get update -o Acquire::Languages=none` kullanır.
-- **Geçmiş benchmark notu:** v2.1.x dönemindeki Cinnamon 2D karşılaştırma ölçümleri ve 8 senaryoyu tekrarlamak için [`scripts/benchmark/README.md`](scripts/benchmark/README.md) dosyasına bakın.
-
----
-
-## 💻 Kullanım ve Test
-
-Uygulamayı başlatmak için terminale yazın:
-
-```bash
+sudo install -d /usr/share/safebox
+sudo cp -a usr/share/safebox/. /usr/share/safebox/
+sudo install -D -m 0644 usr/share/applications/safebox.desktop /usr/share/applications/safebox.desktop
 safebox
 ```
 
-### Kontrol Merkezi Ayarları
-
-| Ayar | Açıklama |
-|---------|----------|
-| **RAM Sınırı** | Cgroup v2 (`MemoryMax`) kullanılarak SafeBox süreçlerinin tüketebileceği maksimum RAM miktarı belirlenir. |
-| **CPU Sınırı** | Cgroup v2 (`CPUQuota`) ve `taskset` ile işlemci kullanım kotası belirlenir. |
-| **Seccomp BPF** | Varsayılan açıktır; yüksek riskli çekirdek, mount ve iç içe namespace sistem çağrılarını engeller. |
-| **İnternet ve Ağ** | Varsayılan kapalıdır. Açıldığında host ağını kullanır; kapalıyken ağ namespace'i izole edilir. |
-| **Ses** | Varsayılan kapalıdır. Açıldığında host PulseAudio/PipeWire soketine erişim verir. |
-| **Paylaşım** | Varsayılan kapalıdır. Yalnızca RootFS modunda açıldığında `~/SafeBox-Paylasim` sandbox içerisine çift yönlü bağlanır (Host RO modunda zorla kapalıdır). |
-
-### Sistem Testi (`test` / `test ultra` & Otomatik Testler)
-
-GUI içindeki Konsol sekmesinden `developer` ardından `test` veya `test ultra` çalıştırıldığında RootFS bütünlüğü, `safebox-core status --json` durumu, Cgroup v2 (`MemoryMax`, `CPUQuota`), CPU affinity, namespace izolasyonu, `mountinfo`, `/dev`, UTS hostname, `NoNewPrivs=1` ve `Seccomp=2` canlı olarak doğrulanır.
-
-Yerel geliştirme sırasında tüm Rust, ShellCheck ve Python testlerini çalıştırmak için:
+Kaynak ağacında gömülü Debian RootFS imajı yoksa uygulama Host Read-Only modunu kullanabilir. İmajı ayrıca oluşturmak için `mmdebstrap` veya `debootstrap` ve `squashfs-tools` kurup:
 
 ```bash
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-SAFEBOX_REQUIRE_SECCOMP_BWRAP=1 cargo test --workspace --offline --locked
-cargo build --release --offline --locked --workspace
-shellcheck --severity=style usr/bin/safebox usr/share/safebox/guest-init usr/share/safebox/safebox-guest-blocker scripts/build-rootfs.sh packaging/arch/update-checksum.sh
-shellcheck -s bash -e SC2034,SC2154,SC2164 packaging/arch/PKGBUILD
-python3 -m py_compile usr/share/safebox/safebox_gui.py usr/share/safebox/safebox_gui_state.py usr/share/safebox/safebox_diagnostics.py tests/test_safebox.py tests/test_sandbox_integration.py tests/check_version_consistency.py tests/gui_smoke.py
-python3 tests/check_version_consistency.py --tag v2.2.0
-env -u DISPLAY -u WAYLAND_DISPLAY python3 -m unittest discover -s tests -v
-NO_AT_BRIDGE=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- python3 tests/gui_smoke.py
+sudo ./scripts/build-rootfs.sh --comp zstd --output usr/share/safebox/rootfs.squashfs
 ```
 
-Ayrıntılı güvenlik modeli ve bildirimi için [`SECURITY.md`](SECURITY.md) dosyasına bakın.
+İsteğe bağlı Ubuntu RootFS’i kurmak için `sudo safebox-setup` komutunu kullanın; etkileşimsiz kurulum `sudo safebox-setup --yes` ile yapılabilir.
 
----
+### Arch Linux
 
-## 🛡️ Güvenlik Mimarisi ve İzolasyon Sınırları (Tavizler)
+Depoda bulunan `packaging/arch/PKGBUILD` tarifini kullanın:
 
-- **Çekirdek (Kernel) Paylaşımı:** Sistem ayrı bir çekirdek (VM) kullanmaz. `uname -r` host bilgisini gösterir. Host çekirdeğindeki zafiyetlere karşı VM düzeyinde koruma sağlamaz.
-- **Seccomp Filtrelemesi:** cBPF filtresi yüksek riskli çağrıları `-EPERM` ile engeller; `clone` çağrısında yalnızca namespace bayraklarını reddeder, böylece fork/thread çalışır. `clone3` için `ENOSYS` döndürerek libc'nin denetlenen `clone` yoluna geri dönmesini sağlar.
-- **Grafik / X11 Sınırı:** GPU aygıt düğümleri (`/dev/dri`, `/dev/nvidia*`) ve host `:0` X11 soketi aktarılmaz; `-nolisten tcp` ile başlatılan izole Xephyr sunucusu içinde yazılım tabanlı rendering kullanılır.
-- **Ses Soketleri:** Ses açıkken (`Audio=1`) PulseAudio veya PipeWire soketi doğrudan bağlanır; host mikrofona erişim/dinleme riski içerir.
-- **Günlük ve Çalışma Zamanı Dosyaları:** Konuk oturumundaki değişiklikler RAM'de tutulup çıkışta silinir. Motor günlük dizini (`~/.local/share/safebox`, `0700`) ve `safebox-engine.log` (`0600`, `O_NOFOLLOW`), çalışma zamanı dizini (`$XDG_RUNTIME_DIR/safebox`, `0700`; üst `$XDG_RUNTIME_DIR` dizinine dokunmadan) ve çalışma zamanı kilit/PID/durum/BPF/kalp atışı dosyaları (`0600`) sıkı sahip ve sembolik bağlantı reddiyle korunur; `--import-file` dosyaları `0600` geçici aşamadan `0400` salt okunur duruma geçirilir.
-- **İç İçe Sandbox (Nested):** `safebox-guest-blocker`, RootFS'te `bubblewrap` olmaması ve Seccomp BPF (`unshare`/`setns` engeli) ile iç içe sandbox oluşturma engellenmiştir.
+```bash
+cd packaging/arch
+makepkg -si
+```
 
----
+Tarif `x86_64` içindir. `debootstrap`, SquashFS bağlama veya açma araçları isteğe bağlı bağımlılıklardır.
 
-## 📞 Destek ve Lisans
+### Snap
 
-Bu proje **MIT Lisansı** altında yayınlanmıştır. Geliştirici: Mehmet Akif Şahin (winexee) — [GitHub Issues](https://github.com/winexee/safebox/issues)
+Depodaki `snap/snapcraft.yaml`, `core24` tabanlı ve `classic` confinement kullanan Snap paketini tanımlar. Snapcraft kurulu sistemde depo kökünde paketi oluşturup Store’dan kurabilirsiniz:
 
-### Snap Confinement Notu
-SafeBox Snap paketi olarak dağıtıldığında `confinement: classic` kullanır. Strict AppArmor/seccomp katmanı `bwrap` namespace ve `/var/lib/safebox/rootfs` erişimini engellediği için `classic` zorunludur. Gerçek izolasyon Bubblewrap, Cgroup v2 ve Seccomp BPF mimarisi tarafından sağlanır.
+```bash
+snapcraft
+sudo snap install safebox --classic
+```
+
+`classic` confinement, Bubblewrap namespace’leri, Cgroup ve RootFS kurulumunun çalışabilmesi için gereklidir.
+
+## ⚠️ Bilinen sınırlar
+
+- Sanal alanın içinde `sudo`, `apt install` ve `snap` ile paket kuramazsınız: RootFS salt okunurdur, çalışma alanları geçici `tmpfs`’tir ve `no_new_privs` yetki yükseltmeyi engeller.
+- SafeBox ana makinenin Linux çekirdeğini paylaşır; tam donanım/çekirdek yalıtımı sağlamaz. Ağır sistem değişiklikleri, Windows `.exe`/Wine kurulumu veya zararlı yazılım analizi için QEMU/KVM tabanlı tam sanal makine kullanın.
+- Ofis ve benzeri uygulamalar için kurulum gerektirmeyen taşınabilir `.AppImage` dosyalarını, paylaşım klasörü etkinse oradan `./uygulama.AppImage --appimage-extract-and-run` ile çalıştırabilirsiniz. Çıkarma geçici alanı RAM/tmpfs kullanabilir; bellek sınırını göz önünde bulundurun.
+- Host Read-Only modunda ana sistem uygulamaları görünür, ancak salt okunurdur. Yazılabilir paylaşım yalnızca isteğe bağlı olarak izole RootFS modunda açılabilir.
+
+## 🧪 Doğrulama
+
+Sürüm ve README başlıklarını doğrulamak için:
+
+```bash
+python3 tests/check_version_consistency.py
+```
+
+Rust, ShellCheck ve Python kontrolleri için proje CI iş akışına veya [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) içindeki geliştirme komutlarına bakın. Güvenlik modeli ve güvenlik açığı bildirimi [`SECURITY.md`](SECURITY.md) dosyasındadır.
+
+## 📞 Lisans ve destek
+
+SafeBox MIT Lisansı ile yayımlanır. Hata bildirimleri ve özellik istekleri için [GitHub Issues](https://github.com/winexee/safebox/issues) sayfasını kullanın. Güvenlik açıklarını herkese açık issue yerine [GitHub Security Advisories](https://github.com/winexee/safebox/security/advisories/new) üzerinden bildirin.
