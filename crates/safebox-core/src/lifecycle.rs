@@ -464,6 +464,7 @@ pub(crate) struct RuntimeGuard {
     xephyr_stderr_reader: Option<thread::JoinHandle<()>>,
     xephyr_stderr_capture: Arc<Mutex<StderrCapture>>,
     squashfuse_mount: Option<PathBuf>,
+    overlay_dir: Option<PathBuf>,
     pub(crate) session_started: bool,
     cleaned_up: bool,
     log: Option<EngineLog>,
@@ -479,6 +480,7 @@ impl RuntimeGuard {
             xephyr_stderr_reader: None,
             xephyr_stderr_capture: Arc::new(Mutex::new(StderrCapture::default())),
             squashfuse_mount: None,
+            overlay_dir: None,
             session_started: false,
             cleaned_up: false,
             log: None,
@@ -513,6 +515,9 @@ impl RuntimeGuard {
         if self.session_started {
             self.log_line("[BİLGİ] Oturum kapatılıyor...");
             stop_user_scope();
+        }
+        if let Some(overlay_dir) = self.overlay_dir.take() {
+            cleanup_overlay_dir(&overlay_dir);
         }
         if let Some(mount_dir) = self.squashfuse_mount.take() {
             unmount_squashfuse_dir(&mount_dir);
@@ -589,6 +594,7 @@ fn cleanup_runtime_artifacts(paths: &RuntimePaths) {
     ] {
         let _ = fs::remove_file(artifact);
     }
+    cleanup_overlay_dir(&paths.overlay_dir);
     unmount_squashfuse_dir(&paths.runtime_dir.join("rootfs-mnt"));
 }
 
@@ -1029,6 +1035,98 @@ fn parse_bwrap_version(output: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
+fn bwrap_help_supports_overlay(help_output: &str) -> bool {
+    help_output.contains("--overlay-src") && help_output.contains("--overlay ")
+}
+
+fn bwrap_supports_overlay(bwrap_bin: &Path) -> bool {
+    let Ok(out) = Command::new(bwrap_bin).arg("--help").output() else {
+        return false;
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    bwrap_help_supports_overlay(&stdout) || bwrap_help_supports_overlay(&stderr)
+}
+
+fn make_overlay_dirs_removable(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_dir()
+        || meta.uid() != sys::current_euid()
+    {
+        return;
+    }
+    if (meta.mode() & 0o700) != 0o700 {
+        let _ = fs::set_permissions(
+            dir,
+            fs::Permissions::from_mode((meta.mode() & 0o777) | 0o700),
+        );
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            match fs::read_dir(dir) {
+                Ok(rd) => rd,
+                Err(_) => return,
+            }
+        }
+    };
+    for entry in entries.flatten() {
+        let child = entry.path();
+        if let Ok(child_meta) = fs::symlink_metadata(&child) {
+            if !child_meta.file_type().is_symlink() && child_meta.file_type().is_dir() {
+                make_overlay_dirs_removable(&child);
+            }
+        }
+    }
+}
+
+fn remove_overlay_dir_checked(overlay_dir: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(overlay_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || !meta.file_type().is_dir()
+                || meta.uid() != sys::current_euid()
+            {
+                return Err(format!(
+                    "Güvensiz geçici OverlayFS dizini reddedildi: {}",
+                    overlay_dir.display()
+                ));
+            }
+            make_overlay_dirs_removable(overlay_dir);
+            fs::remove_dir_all(overlay_dir).map_err(|e| {
+                format!(
+                    "Önceki geçici OverlayFS dizini temizlenemedi ({}): {e}",
+                    overlay_dir.display()
+                )
+            })
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "Geçici OverlayFS dizini incelenemedi ({}): {err}",
+            overlay_dir.display()
+        )),
+    }
+}
+
+fn cleanup_overlay_dir(overlay_dir: &Path) {
+    let _ = remove_overlay_dir_checked(overlay_dir);
+}
+
+fn prepare_overlay_dirs(overlay_dir: &Path) -> Result<(), String> {
+    validate_cache_dir_no_symlink(overlay_dir, "overlay-session")?;
+    remove_overlay_dir_checked(overlay_dir)?;
+    sys::ensure_secure_dir(overlay_dir)?;
+    sys::ensure_secure_dir(&overlay_dir.join("upper"))?;
+    sys::ensure_secure_dir(&overlay_dir.join("work"))?;
+    Ok(())
+}
+
 fn validate_bwrap_binary(bwrap_bin: &Path, guard: &mut RuntimeGuard) -> Result<(), i32> {
     if let Ok(sym_meta) = fs::symlink_metadata(bwrap_bin) {
         if (sym_meta.mode() & 0o4000) != 0 {
@@ -1389,6 +1487,42 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
     };
     if let Err(code) = validate_bwrap_binary(&bwrap_bin, &mut guard) {
         return code;
+    }
+
+    if cfg.experimental_writable {
+        if cfg.mode != SandboxMode::Rootfs {
+            guard.log_line(
+                "[HATA] Deneysel yazılabilir sistem katmanı yalnızca Tam İzole RootFS modunda kullanılabilir.",
+            );
+            return sys::EXIT_INVALID_ARGS;
+        }
+        if !bwrap_supports_overlay(&bwrap_bin) {
+            guard.log_line(
+                "[HATA] Deneysel yazılabilir sistem katmanı reddedildi: bwrap ikilisi --overlay / --overlay-src desteklemiyor.",
+            );
+            return 1;
+        }
+        if let Err(err) = prepare_overlay_dirs(&paths.overlay_dir) {
+            guard.log_line(&format!(
+                "[HATA] Geçici OverlayFS dizinleri hazırlanamadı: {err}"
+            ));
+            return 1;
+        }
+        guard.overlay_dir = Some(paths.overlay_dir.clone());
+        guard.log_line(
+            "[UYARI] Geçici yazılabilir sistem katmanı (OverlayFS) etkin; oturum kapanınca tüm sistem değişiklikleri silinecek.",
+        );
+    }
+    if cfg.experimental_sudo {
+        if cfg.mode != SandboxMode::Rootfs {
+            guard.log_line(
+                "[HATA] Deneysel yükseltilmiş yetki (sudo) yalnızca Tam İzole RootFS modunda kullanılabilir.",
+            );
+            return sys::EXIT_INVALID_ARGS;
+        }
+        guard.log_line(
+            "[UYARI] Deneysel yükseltilmiş yetki (sudo / uid=0) etkin; ayrıcalıksız tek-UID kullanıcı ad alanında çok kullanıcılı chown/apt kısıtlı kalabilir.",
+        );
     }
 
     let Some(taskset_bin) = find_in_path("taskset") else {
@@ -2095,6 +2229,7 @@ fn stop_active_sandbox_with_proc(paths: &RuntimePaths, proc_root: &Path) -> i32 
             Err(err) => err.kind() != std::io::ErrorKind::NotFound,
         };
         let had_stale_files = rootfs_mnt_present
+            || fs::symlink_metadata(&paths.overlay_dir).is_ok()
             || [
                 &paths.state_json,
                 &paths.bwrap_json,
@@ -2828,6 +2963,52 @@ mod tests {
 
         cleanup_runtime_artifacts(&paths);
         assert!(!paths.xauthority.exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn overlay_dir_prepare_cleanup_and_bwrap_help_detection() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(bwrap_help_supports_overlay(
+            "  --overlay-src SRC\n  --overlay RWSRC WORKDIR DEST\n"
+        ));
+        assert!(!bwrap_help_supports_overlay("  --ro-bind SRC DEST\n"));
+
+        let tmp = env::temp_dir().join(format!("safebox_ovl_lifecycle_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let paths = RuntimePaths::for_test_base(&tmp);
+
+        prepare_overlay_dirs(&paths.overlay_dir).unwrap();
+        assert!(paths.overlay_dir.join("upper").is_dir());
+        assert!(paths.overlay_dir.join("work").is_dir());
+        assert_eq!(
+            fs::symlink_metadata(&paths.overlay_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        // Simulate kernel OverlayFS creating a 000-mode work/work directory.
+        let kernel_work = paths.overlay_dir.join("work/work");
+        fs::create_dir_all(&kernel_work).unwrap();
+        fs::write(kernel_work.join("marker"), b"ovl").unwrap();
+        fs::set_permissions(&kernel_work, fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Pre-start restart cleanup must succeed without Permission denied.
+        prepare_overlay_dirs(&paths.overlay_dir).unwrap();
+        assert!(paths.overlay_dir.join("upper").is_dir());
+        assert!(paths.overlay_dir.join("work").is_dir());
+        assert!(!kernel_work.exists());
+
+        // Shutdown / emergency stop cleanup must also remove a 000-mode work/work directory.
+        fs::create_dir_all(&kernel_work).unwrap();
+        fs::set_permissions(&kernel_work, fs::Permissions::from_mode(0o000)).unwrap();
+        cleanup_runtime_artifacts(&paths);
+        assert!(!paths.overlay_dir.exists());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

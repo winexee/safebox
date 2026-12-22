@@ -90,6 +90,8 @@ pub struct SandboxConfig {
     pub rootfs: PathBuf,
     pub share_dir: PathBuf,
     pub import_file: Option<PathBuf>,
+    pub experimental_writable: bool,
+    pub experimental_sudo: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +117,7 @@ pub struct RuntimePaths {
     pub proc_mock_dir: PathBuf,
     pub sys_mock_dir: PathBuf,
     pub etc_mock_dir: PathBuf,
+    pub overlay_dir: PathBuf,
     pub engine_log: PathBuf,
     pub runtime_dir: PathBuf,
     pub lock_file: PathBuf,
@@ -147,6 +150,7 @@ impl RuntimePaths {
         let proc_mock_dir = log_dir.join("mock_proc");
         let sys_mock_dir = log_dir.join("mock_sys");
         let etc_mock_dir = log_dir.join("mock_etc");
+        let overlay_dir = log_dir.join("overlay-session");
         let engine_log = log_dir.join("safebox-engine.log");
 
         let runtime_dir = match xdg_runtime_dir {
@@ -172,6 +176,7 @@ impl RuntimePaths {
             proc_mock_dir,
             sys_mock_dir,
             etc_mock_dir,
+            overlay_dir,
             engine_log,
             runtime_dir,
             lock_file,
@@ -197,6 +202,7 @@ impl RuntimePaths {
             proc_mock_dir: base.join("mock_proc"),
             sys_mock_dir: base.join("mock_sys"),
             etc_mock_dir: base.join("mock_etc"),
+            overlay_dir: base.join("overlay-session"),
             engine_log: base.join("engine.log"),
             lock_file: runtime_dir.join("safebox.lock"),
             stop_lock_file: runtime_dir.join("safebox-stop.lock"),
@@ -281,6 +287,24 @@ where
     let mut desktop = DesktopEnvironment::parse(&desktop_default)?;
     let mut share_dir_override: Option<PathBuf> = None;
     let mut import_file: Option<PathBuf> = None;
+    let mut experimental_writable = match env::var("SAFEBOX_WRITABLE_ROOTFS").ok().as_deref() {
+        None | Some("") | Some("0") => false,
+        Some("1") => true,
+        Some(other) => {
+            return Err(format!(
+                "[HATA] Geçersiz SAFEBOX_WRITABLE_ROOTFS değeri: {other} (0 veya 1 olmalı)"
+            ));
+        }
+    };
+    let mut experimental_sudo = match env::var("SAFEBOX_EXPERIMENTAL_SUDO").ok().as_deref() {
+        None | Some("") | Some("0") => false,
+        Some("1") => true,
+        Some(other) => {
+            return Err(format!(
+                "[HATA] Geçersiz SAFEBOX_EXPERIMENTAL_SUDO değeri: {other} (0 veya 1 olmalı)"
+            ));
+        }
+    };
     let mut positionals: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -326,6 +350,12 @@ where
                     return Err("[HATA] --rootfs parametresi boş olamaz.".into());
                 }
                 rootfs_override = Some(PathBuf::from(val));
+            }
+            "--experimental-writable" => {
+                experimental_writable = true;
+            }
+            "--experimental-sudo" => {
+                experimental_sudo = true;
             }
             "--share-dir" => {
                 i += 1;
@@ -398,6 +428,18 @@ where
     if !mode_explicit && find_bundled_squashfs(&share_dir).is_some() {
         mode = SandboxMode::Rootfs;
     }
+    if experimental_writable && mode != SandboxMode::Rootfs {
+        return Err(
+            "[HATA] --experimental-writable yalnızca --mode rootfs (Tam İzole RootFS) modunda kullanılabilir; host modunda reddedildi."
+                .into(),
+        );
+    }
+    if experimental_sudo && mode != SandboxMode::Rootfs {
+        return Err(
+            "[HATA] --experimental-sudo yalnızca --mode rootfs (Tam İzole RootFS) modunda kullanılabilir; host modunda reddedildi."
+                .into(),
+        );
+    }
 
     Ok(CliAction::Run(SandboxConfig {
         mode,
@@ -412,6 +454,8 @@ where
         rootfs,
         share_dir,
         import_file,
+        experimental_writable,
+        experimental_sudo,
     }))
 }
 
@@ -814,5 +858,57 @@ mod tests {
             None => env::remove_var("SNAP"),
         }
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn experimental_writable_defaults_off_and_rejects_host_mode() {
+        let act = parse_args(["--mode", "rootfs", "--share-dir=/tmp/nonexistent"]).unwrap();
+        let CliAction::Run(cfg) = act else {
+            panic!("expected Run");
+        };
+        assert!(!cfg.experimental_writable);
+
+        let act = parse_args([
+            "--mode",
+            "rootfs",
+            "--experimental-writable",
+            "--share-dir=/tmp/nonexistent",
+        ])
+        .unwrap();
+        let CliAction::Run(cfg) = act else {
+            panic!("expected Run");
+        };
+        assert!(cfg.experimental_writable);
+
+        let err = parse_args([
+            "--mode",
+            "host",
+            "--experimental-writable",
+            "--share-dir=/tmp/nonexistent",
+        ])
+        .unwrap_err();
+        assert!(err.contains("--experimental-writable"), "err={err}");
+
+        let act = parse_args([
+            "--mode",
+            "rootfs",
+            "--experimental-sudo",
+            "--share-dir=/tmp/nonexistent",
+        ])
+        .unwrap();
+        let CliAction::Run(cfg) = act else {
+            panic!("expected Run");
+        };
+        assert!(cfg.experimental_sudo);
+        assert!(!cfg.experimental_writable);
+
+        let err = parse_args([
+            "--mode",
+            "host",
+            "--experimental-sudo",
+            "--share-dir=/tmp/nonexistent",
+        ])
+        .unwrap_err();
+        assert!(err.contains("--experimental-sudo"), "err={err}");
     }
 }

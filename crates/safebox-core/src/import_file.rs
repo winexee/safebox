@@ -304,6 +304,8 @@ mod tests {
             rootfs: tmp.join("rootfs"),
             share_dir,
             import_file: Some(source.clone()),
+            experimental_writable: false,
+            experimental_sudo: false,
         };
         let mut log = None;
         let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();

@@ -2,6 +2,7 @@
 set -euo pipefail
 
 export NO_AT_BRIDGE=1
+export GSK_RENDERER="${GSK_RENDERER:-cairo}"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 
 can_import_gtk4_adw() {

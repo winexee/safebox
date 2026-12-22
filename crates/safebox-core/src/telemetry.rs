@@ -939,6 +939,8 @@ mod tests {
             rootfs: tmp.join("rootfs"),
             share_dir: tmp.join("share"),
             import_file: None,
+            experimental_writable: false,
+            experimental_sudo: false,
         };
         write_state_json(&paths.state_json, &cfg, 2, ":10", None).unwrap();
         assert_eq!(
