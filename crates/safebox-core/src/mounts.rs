@@ -289,6 +289,7 @@ pub(crate) fn build_bwrap_args(
     };
     let share_enabled = cfg.share_folder && cfg.mode == SandboxMode::Rootfs;
 
+    let mapped_id = if cfg.experimental_sudo { "0" } else { "1000" };
     let mut args: Vec<String> = vec![
         "--clearenv".into(),
         "--unshare-user".into(),
@@ -297,12 +298,29 @@ pub(crate) fn build_bwrap_args(
         "--unshare-uts".into(),
         "--unshare-cgroup-try".into(),
         "--uid".into(),
-        "1000".into(),
+        mapped_id.into(),
         "--gid".into(),
-        "1000".into(),
+        mapped_id.into(),
         "--hostname".into(),
         "safebox-sandbox".into(),
     ];
+
+    if cfg.experimental_writable || cfg.experimental_sudo {
+        if cfg.mode != SandboxMode::Rootfs {
+            return Err(
+                "Yazılabilir katman ve deneysel sudo yalnızca RootFS modunda kullanılabilir."
+                    .into(),
+            );
+        }
+        args.extend([
+            "--cap-add".into(),
+            "CAP_DAC_OVERRIDE".into(),
+            "--cap-add".into(),
+            "CAP_FOWNER".into(),
+            "--cap-add".into(),
+            "CAP_CHOWN".into(),
+        ]);
+    }
 
     match cfg.mode {
         SandboxMode::Rootfs => {
@@ -328,7 +346,20 @@ pub(crate) fn build_bwrap_args(
                 &cfg.rootfs.join("var/lib/dbus/machine-id"),
                 "/var/lib/dbus/machine-id",
             )?;
-            push_bind(&mut args, "--ro-bind", &cfg.rootfs, "/");
+            if cfg.experimental_writable {
+                let overlay_upper = paths.overlay_dir.join("upper");
+                let overlay_work = paths.overlay_dir.join("work");
+                args.extend([
+                    "--overlay-src".into(),
+                    cfg.rootfs.to_string_lossy().into_owned(),
+                    "--overlay".into(),
+                    overlay_upper.to_string_lossy().into_owned(),
+                    overlay_work.to_string_lossy().into_owned(),
+                    "/".into(),
+                ]);
+            } else {
+                push_bind(&mut args, "--ro-bind", &cfg.rootfs, "/");
+            }
             for f in [
                 "passwd",
                 "group",
@@ -448,16 +479,27 @@ pub(crate) fn build_bwrap_args(
         "/tmp".into(),
         "--dir".into(),
         "/tmp/.X11-unix".into(),
-        "--tmpfs".into(),
-        "/var".into(),
-        "--dir".into(),
-        "/var/tmp".into(),
-        "--dir".into(),
-        "/var/lib/dbus".into(),
-        "--symlink".into(),
-        "/run".into(),
-        "/var/run".into(),
     ]);
+    if cfg.experimental_writable {
+        args.extend([
+            "--dir".into(),
+            "/var/tmp".into(),
+            "--dir".into(),
+            "/var/lib/dbus".into(),
+        ]);
+    } else {
+        args.extend([
+            "--tmpfs".into(),
+            "/var".into(),
+            "--dir".into(),
+            "/var/tmp".into(),
+            "--dir".into(),
+            "/var/lib/dbus".into(),
+            "--symlink".into(),
+            "/run".into(),
+            "/var/run".into(),
+        ]);
+    }
     push_bind(
         &mut args,
         "--ro-bind",
@@ -507,6 +549,23 @@ pub(crate) fn build_bwrap_args(
         "--chdir".into(),
         "/home/safebox".into(),
     ]);
+    if cfg.experimental_writable {
+        args.extend([
+            "--setenv".into(),
+            "SAFEBOX_WRITABLE_ROOTFS".into(),
+            "1".into(),
+        ]);
+    }
+    if cfg.experimental_sudo {
+        args.extend([
+            "--setenv".into(),
+            "SAFEBOX_EXPERIMENTAL_SUDO".into(),
+            "1".into(),
+            "--setenv".into(),
+            "SHELL".into(),
+            "/bin/bash".into(),
+        ]);
+    }
 
     let forwarded_lang = resolve_guest_lang(
         env::var("SAFEBOX_LANG").ok().as_deref(),
@@ -909,6 +968,8 @@ mod tests {
             rootfs: tmp.join("rootfs"),
             share_dir,
             import_file: None,
+            experimental_writable: false,
+            experimental_sudo: false,
         };
         let mut log = None;
         let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();
@@ -972,6 +1033,8 @@ mod tests {
             rootfs: tmp.join("unused-rootfs"),
             share_dir: share_dir.clone(),
             import_file: None,
+            experimental_writable: false,
+            experimental_sudo: false,
         };
         let mut log = None;
         let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();
@@ -1326,6 +1389,8 @@ mod tests {
             rootfs,
             share_dir,
             import_file: None,
+            experimental_writable: false,
+            experimental_sudo: false,
         };
         let mut log = None;
         let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();
@@ -1406,6 +1471,8 @@ mod tests {
             rootfs: rootfs.clone(),
             share_dir,
             import_file: None,
+            experimental_writable: false,
+            experimental_sudo: false,
         };
         let mut log = None;
         let err = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap_err();
@@ -1507,6 +1574,8 @@ mod tests {
             rootfs: tmp.join("rootfs"),
             share_dir,
             import_file: None,
+            experimental_writable: false,
+            experimental_sudo: false,
         };
 
         let prev_home = env::var_os("HOME");
@@ -1519,6 +1588,88 @@ mod tests {
         }
         let err = res.unwrap_err();
         assert!(err.contains("Paylaşım klasörü güvenli değil"), "err={err}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn experimental_writable_uses_overlay_and_caps_only_when_enabled() {
+        let tmp = std::env::temp_dir().join(format!("safebox_ovl_args_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("rootfs/etc")).unwrap();
+        let share_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../usr/share/safebox")
+            .canonicalize()
+            .unwrap();
+        let paths = RuntimePaths::for_test_base(&tmp);
+
+        let default_cfg = SandboxConfig {
+            mode: SandboxMode::Rootfs,
+            desktop: DesktopEnvironment::Xfce,
+            ram_gb: 2,
+            cpu_cores: 2,
+            resolution: "1280x720".into(),
+            share_folder: false,
+            audio: false,
+            net: false,
+            seccomp: true,
+            rootfs: tmp.join("rootfs"),
+            share_dir: share_dir.clone(),
+            import_file: None,
+            experimental_writable: false,
+            experimental_sudo: false,
+        };
+        let mut log = None;
+        let default_args = build_bwrap_args(&default_cfg, &paths, ":10", &mut log).unwrap();
+        assert!(!default_args.iter().any(|a| a == "--overlay"));
+        assert!(!default_args.iter().any(|a| a == "--overlay-src"));
+        assert!(!default_args.iter().any(|a| a == "--cap-add"));
+        assert!(default_args.windows(2).any(|w| w == ["--tmpfs", "/var"]));
+
+        let mut writable_cfg = default_cfg.clone();
+        writable_cfg.experimental_writable = true;
+        let writable_args = build_bwrap_args(&writable_cfg, &paths, ":10", &mut log).unwrap();
+        assert!(writable_args
+            .windows(2)
+            .any(|w| w == ["--overlay-src", tmp.join("rootfs").to_str().unwrap()]));
+        assert!(writable_args.windows(4).any(|w| {
+            w == [
+                "--overlay",
+                paths.overlay_dir.join("upper").to_str().unwrap(),
+                paths.overlay_dir.join("work").to_str().unwrap(),
+                "/",
+            ]
+        }));
+        assert!(writable_args
+            .windows(2)
+            .any(|w| w == ["--cap-add", "CAP_DAC_OVERRIDE"]));
+        assert!(writable_args
+            .windows(2)
+            .any(|w| w == ["--cap-add", "CAP_FOWNER"]));
+        assert!(writable_args
+            .windows(2)
+            .any(|w| w == ["--cap-add", "CAP_CHOWN"]));
+        assert!(writable_args.windows(2).any(|w| w == ["--uid", "1000"]));
+        assert!(!writable_args.windows(2).any(|w| w == ["--tmpfs", "/var"]));
+
+        let mut host_writable_cfg = writable_cfg.clone();
+        host_writable_cfg.mode = SandboxMode::Host;
+        assert!(build_bwrap_args(&host_writable_cfg, &paths, ":10", &mut log).is_err());
+
+        let mut sudo_cfg = default_cfg;
+        sudo_cfg.experimental_sudo = true;
+        let sudo_args = build_bwrap_args(&sudo_cfg, &paths, ":10", &mut log).unwrap();
+        assert!(sudo_args.windows(2).any(|w| w == ["--uid", "0"]));
+        assert!(sudo_args.windows(2).any(|w| w == ["--gid", "0"]));
+        assert!(sudo_args
+            .windows(2)
+            .any(|w| w == ["--cap-add", "CAP_DAC_OVERRIDE"]));
+        assert!(sudo_args
+            .windows(3)
+            .any(|w| w == ["--setenv", "SHELL", "/bin/bash"]));
+
+        sudo_cfg.mode = SandboxMode::Host;
+        assert!(build_bwrap_args(&sudo_cfg, &paths, ":10", &mut log).is_err());
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

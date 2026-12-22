@@ -230,13 +230,18 @@ class TestSafeBoxUserSettings(unittest.TestCase):
         )
         self.assertEqual(
             safebox_gui_state.profile_index_for_state(
-                sandbox_mode="host", seccomp=True, network=False, audio=False, shared_folder=False
+                sandbox_mode="rootfs", seccomp=True, network=True, audio=True, shared_folder=False
             ),
             1,
         )
         self.assertEqual(
             safebox_gui_state.profile_index_for_state(
-                sandbox_mode="rootfs", seccomp=True, network=True, audio=False, shared_folder=True
+                sandbox_mode="rootfs",
+                seccomp=True,
+                network=True,
+                audio=True,
+                shared_folder=False,
+                overlayfs=True,
             ),
             2,
         )
@@ -248,9 +253,9 @@ class TestSafeBoxUserSettings(unittest.TestCase):
         )
         self.assertEqual(
             safebox_gui_state.profile_index_for_state(
-                sandbox_mode="host", seccomp=False, network=False, audio=False, shared_folder=False
+                sandbox_mode="host", seccomp=True, network=False, audio=False, shared_folder=False
             ),
-            1,
+            0,
         )
 
     def test_start_sandbox_never_sends_host_when_rootfs_selected(self):
@@ -294,6 +299,7 @@ class TestSafeBoxUserSettings(unittest.TestCase):
 
         gui = safebox_gui.SafeBoxGUI.__new__(safebox_gui.SafeBoxGUI)
         gui.language = "tr"
+        gui.selected_profile = "strict"
         gui._busy_starting = False
         gui._busy_importing = False
         gui._busy_installing = False
@@ -339,6 +345,95 @@ class TestSafeBoxUserSettings(unittest.TestCase):
         mode_idx = cmd.index("--mode")
         self.assertEqual(cmd[mode_idx + 1], "rootfs")
         self.assertEqual(cmd[mode_idx + 6], "1024x576")
+
+    def test_start_sandbox_requires_profile_selection_and_clipboard_bridge_modes(self):
+        # 1. Starting without a selected profile must block launch and warn.
+        logs = []
+        shown = []
+        gui = safebox_gui.SafeBoxGUI.__new__(safebox_gui.SafeBoxGUI)
+        gui.language = "tr"
+        gui.selected_profile = None
+        gui._busy_starting = False
+        gui._busy_installing = False
+        gui._busy_stopping = False
+        gui.append_log = lambda msg, is_error=False: logs.append((msg, is_error))
+        gui._show_profile_required_dialog = lambda: shown.append(True)
+        with mock.patch.object(safebox_gui.subprocess, "Popen") as popen_mock:
+            gui.on_start_sandbox(None)
+        popen_mock.assert_not_called()
+        self.assertTrue(shown)
+        self.assertTrue(any("profil" in msg.lower() for msg, _ in logs))
+
+        # 2. Clipboard tool detection and 4-mode directional text sync.
+        self.assertEqual(
+            safebox_gui_state.detect_clipboard_tool(which=lambda _t: None),
+            (None, None),
+        )
+        self.assertEqual(
+            safebox_gui_state.detect_clipboard_tool(
+                which=lambda t: "/usr/bin/xclip" if t == "xclip" else None
+            ),
+            ("xclip", "/usr/bin/xclip"),
+        )
+
+        boards = {":0": "host-initial", ":10": "guest-initial"}
+
+        def make_bridge(mode):
+            b = safebox_gui_state.TextClipboardBridge(
+                mode=mode,
+                guest_display=":10",
+                guest_xauthority=None,
+                host_display=":0",
+                host_xauthority=None,
+                tool_name="xclip",
+                tool_path="/usr/bin/xclip",
+            )
+            b._read_text = lambda disp, _xa: boards.get(disp)
+
+            def _write(disp, _xa, text):
+                boards[disp] = text
+                return True
+
+            b._write_text = _write
+            return b
+
+        # off: no transfer
+        off_b = make_bridge("off")
+        self.assertFalse(off_b.sync_once())
+        self.assertEqual(boards, {":0": "host-initial", ":10": "guest-initial"})
+
+        # host_to_guest: host -> guest only
+        h2g = make_bridge("host_to_guest")
+        h2g._last_host = boards[":0"]
+        boards[":0"] = "from-host"
+        self.assertTrue(h2g.sync_once())
+        self.assertEqual(boards[":10"], "from-host")
+        boards[":10"] = "from-guest-ignored"
+        self.assertFalse(h2g.sync_once())
+        self.assertEqual(boards[":0"], "from-host")
+
+        # guest_to_host: guest -> host only
+        g2h = make_bridge("guest_to_host")
+        g2h._last_guest = boards[":10"]
+        boards[":10"] = "from-guest"
+        self.assertTrue(g2h.sync_once())
+        self.assertEqual(boards[":0"], "from-guest")
+        boards[":0"] = "from-host-ignored"
+        self.assertFalse(g2h.sync_once())
+        self.assertEqual(boards[":10"], "from-guest")
+
+        # bidirectional: both ways without echo loop
+        bidi = make_bridge("bidirectional")
+        bidi._last_host = boards[":0"]
+        bidi._last_guest = boards[":10"]
+        boards[":0"] = "bidi-host"
+        self.assertTrue(bidi.sync_once())
+        self.assertEqual(boards[":10"], "bidi-host")
+        self.assertFalse(bidi.sync_once())
+        boards[":10"] = "bidi-guest"
+        self.assertTrue(bidi.sync_once())
+        self.assertEqual(boards[":0"], "bidi-guest")
+        self.assertFalse(bidi.sync_once())
 
     def test_host_mode_notice_visibility_and_copy(self):
         class _Notice:
@@ -524,17 +619,20 @@ class TestSafeBoxStatusHelpers(unittest.TestCase):
 
     def test_security_profiles_preserve_safe_audio_and_seccomp_defaults(self):
         expected = {
-            "strict": ("rootfs", False, False),
-            "balanced": ("host", False, False),
-            "dev": ("rootfs", True, True),
+            "strict": ("rootfs", False, False, False, False, False, "off"),
+            "balanced": ("rootfs", True, True, False, False, False, "off"),
+            "dev": ("rootfs", True, True, False, True, False, "off"),
         }
-        for profile, (mode, network, share) in expected.items():
+        for profile, (mode, network, audio, share, overlayfs, sudo, clip) in expected.items():
             with self.subTest(profile=profile):
                 settings = safebox_gui_state.security_profile_settings(profile)
                 self.assertEqual(settings["sandbox_mode"], mode)
                 self.assertEqual(settings["network"], network)
+                self.assertEqual(settings["audio"], audio)
                 self.assertEqual(settings["shared_folder"], share)
-                self.assertFalse(settings["audio"])
+                self.assertEqual(settings["overlayfs"], overlayfs)
+                self.assertEqual(settings["experimental_sudo"], sudo)
+                self.assertEqual(settings["clipboard_mode"], clip)
                 self.assertTrue(settings["seccomp"])
         with self.assertRaises(ValueError):
             safebox_gui_state.security_profile_settings("unknown")
@@ -550,10 +648,10 @@ class TestSafeBoxStatusHelpers(unittest.TestCase):
         )
         self.assertEqual(
             safebox_gui_state.detect_active_security_profile(
-                sandbox_mode="host",
+                sandbox_mode="rootfs",
                 seccomp=True,
-                network=False,
-                audio=False,
+                network=True,
+                audio=True,
                 shared_folder=False,
             ),
             "balanced",
@@ -563,15 +661,16 @@ class TestSafeBoxStatusHelpers(unittest.TestCase):
                 sandbox_mode="rootfs",
                 seccomp=True,
                 network=True,
-                audio=False,
-                shared_folder=True,
+                audio=True,
+                shared_folder=False,
+                overlayfs=True,
             ),
             "dev",
         )
         self.assertEqual(
             safebox_gui_state.detect_active_security_profile(
                 sandbox_mode="host",
-                seccomp=False,
+                seccomp=True,
                 network=False,
                 audio=False,
                 shared_folder=False,
@@ -1133,6 +1232,22 @@ class TestSafeBoxErrorDialogs(unittest.TestCase):
         self.assertLessEqual(len(dialog.kwargs["secondary_text"]), 1800)
         self.assertNotIn("\x1b", dialog.kwargs["secondary_text"])
         self.assertTrue(gui.btn_start.set_sensitive.called)
+
+    def test_user_stop_143_suppresses_error_dialog_and_resets_start_button(self):
+        dialogs = []
+        gui = self.make_gui(dialogs)
+        gui._stop_requested = True
+        gui.on_sandbox_finished(143)
+        self.assertEqual(dialogs, [])
+        self.assertFalse(gui._stop_requested)
+        self.assertFalse(gui._busy_starting)
+        gui.btn_start.set_sensitive.assert_called_with(True)
+        gui.btn_start.set_label.assert_called_with(
+            safebox_gui_state.translate("en", "start")
+        )
+        gui.append_log.assert_called_with(
+            safebox_gui_state.translate("en", "sandbox_stopped_by_user_log")
+        )
 
     def test_empty_engine_log_uses_safe_fallback_and_other_exit_code_still_pops_up(self):
         dialogs = []
@@ -1854,8 +1969,8 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
             "assert safebox_gui._cpu_list_count('2-3,6,8-9') == 5\n"
             "assert safebox_gui._cpu_list_count('bad') is None\n"
             "assert safebox_gui._allowed_cpu_count() >= 1\n"
-            "assert safebox_gui_state.translate('en', 'start') == 'Start Sandbox'\n"
-            "assert safebox_gui_state.translate('tr', 'start') == 'Sanal Alanı Başlat'\n"
+            "assert safebox_gui_state.translate('en', 'start') == 'Start'\n"
+            "assert safebox_gui_state.translate('tr', 'start') == 'Başlat'\n"
             "assert not safebox_gui_state.DEFAULT_PERMISSIONS.network\n"
             "assert not safebox_gui_state.DEFAULT_PERMISSIONS.audio\n"
             "assert not safebox_gui_state.DEFAULT_PERMISSIONS.shared_folder\n"
@@ -1864,12 +1979,25 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
         self.assertEqual(res.returncode, 0, f"stderr={res.stderr}")
 
     def test_gui_state_version_and_localization(self):
-        with mock.patch.dict(os.environ, {"SNAP": "", "SNAP_VERSION": ""}):
+        with mock.patch.dict(
+            os.environ, {"SNAP": "", "SNAP_NAME": "", "SNAP_VERSION": ""}
+        ):
             self.assertEqual(safebox_gui_state.get_app_version(), self._expected_package_version())
             self.assertEqual(
                 safebox_gui_state.get_app_version(metadata_paths=[]),
                 safebox_gui_state.FALLBACK_APP_VERSION,
             )
+        # Foreign Snap env (e.g. IDE/terminal Snap with SNAP_VERSION=2.41.2) must be ignored.
+        with mock.patch.dict(
+            os.environ, {"SNAP_NAME": "code", "SNAP_VERSION": "2.41.2"}
+        ):
+            self.assertEqual(
+                safebox_gui_state.get_app_version(), self._expected_package_version()
+            )
+        with mock.patch.dict(
+            os.environ, {"SNAP_NAME": "safebox", "SNAP_VERSION": "2.2.0"}
+        ):
+            self.assertEqual(safebox_gui_state.get_app_version(), "2.2.0")
         self.assertEqual(
             set(safebox_gui_state.TRANSLATIONS["en"]),
             set(safebox_gui_state.TRANSLATIONS["tr"]),

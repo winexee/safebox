@@ -7,7 +7,9 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
+import threading
 from dataclasses import dataclass
 
 
@@ -29,6 +31,8 @@ HOST_DESKTOP_BINARIES = {
     "xfce": ("startxfce4", "xfce4-session"),
 }
 SECURITY_PROFILES = ("strict", "balanced", "dev")
+CLIPBOARD_MODES = ("off", "host_to_guest", "guest_to_host", "bidirectional")
+MAX_CLIPBOARD_TEXT_BYTES = 256 * 1024
 WATCHDOG_STALE_SECONDS = 15
 WATCHDOG_DESKTOP_STALE_SECONDS = 20
 WATCHDOG_STRIKE_THRESHOLD = 2
@@ -46,6 +50,9 @@ class PermissionDefaults:
     audio: bool = False
     shared_folder: bool = False
     hardware_acceleration: bool = False
+    experimental_writable_rootfs: bool = False
+    experimental_sudo: bool = False
+    clipboard_mode: str = "off"
 
 
 DEFAULT_PERMISSIONS = PermissionDefaults()
@@ -70,9 +77,14 @@ TRANSLATIONS = {
         "rootfs_ready": "RootFS ready",
         "rootfs_missing": "RootFS not ready",
         "hero_description": "A disposable desktop isolated from your personal files.",
-        "start": "Start Sandbox",
+        "start": "Start",
+        "stop": "Stop",
         "starting": "Starting sandbox…",
+        "profile_required_title": "Select a security profile",
+        "profile_required_body": "Please select a security profile first (Settings → Security profile) before starting the sandbox.",
+        "profile_required_log": "[WARNING] Please select a security profile first before starting the sandbox.",
         "import_file": "Import File into Sandbox",
+        "import_file_description": "Copies a single regular file (up to 256 MiB) read-only into ~/Imported and starts a session.",
         "import_file_title": "Choose a file to import",
         "import_file_accept": "Import",
         "import_file_local_error": "Select a file stored on this device.",
@@ -93,23 +105,24 @@ TRANSLATIONS = {
         "watchdog": "Unresponsive session watchdog",
         "watchdog_description": "Detects a stalled SafeBox engine heartbeat and offers recovery.",
         "security_profile": "Security profile",
-        "security_profile_description": "Apply a session-only preset. Network, audio, and sharing are never saved.",
+        "security_profile_description": "Applies a starting preset on Isolated RootFS (XFCE); you can adjust any toggle afterward. Permissions are never saved.",
         "security_profile_custom_hint": "Custom permission overrides are active for this session; select a profile to reset.",
         "profile_strict": "Strict (Isolated RootFS)",
-        "profile_balanced": "Balanced (Instant Host)",
-        "profile_dev": "Dev (Network + Writable Share)",
+        "profile_balanced": "Balanced (Network + Audio)",
+        "profile_dev": "Dev (Network + Audio + OverlayFS)",
         "profile_custom": "Custom",
         "active_profile_badge": "Profile: {profile}",
         "active_profile_strict": "Strict",
         "active_profile_balanced": "Balanced",
         "active_profile_dev": "Dev",
         "active_profile_custom": "Custom",
+        "active_profile_none": "Not selected",
         "profile_applied": "Applied the {profile} profile. Permission choices are session-only.",
         "sandbox_mode": "Sandbox mode",
         "sandbox_mode_description": "Choose read-only host mode or a separate RootFS.",
-        "sandbox_mode_host_detail": "0 MB setup, read-only host apps (/usr/share/applications), /home isolated. Falls back to Openbox + tint2 if the selected desktop is not installed on the host.",
+        "sandbox_mode_host_detail": "0 MB setup, read-only host apps (/usr/share/applications), /home isolated. If XFCE is not installed on the host, a lightweight dark Openbox + tint2 session opens.",
         "sandbox_mode_rootfs_detail": "Separate Debian/Ubuntu RootFS, optional sharing.",
-        "sandbox_mode_host": "Instant Host (0 MB)",
+        "sandbox_mode_host": "Host (Fast Read-Only)",
         "sandbox_mode_rootfs": "Isolated RootFS",
         "desktop_environment": "Desktop environment",
         "desktop_environment_description": "Choose a session available inside the selected sandbox.",
@@ -119,7 +132,7 @@ TRANSLATIONS = {
         "desktop_xfce": "XFCE",
         "desktop_host_missing_hint": "{desktop} is not installed on this host — Instant Host will fall back to Openbox + tint2 and show host apps read-only.",
         "desktop_host_installed_hint": "{desktop} is installed on this host and ready for Instant Host mode (host apps remain visible read-only).",
-        "host_mode_overview_fallback_notice": "Instant Host mode: {desktop} is not installed on this host, so Openbox + tint2 will open as a fallback and host applications (/usr/share/applications) will be visible read-only.",
+        "host_mode_overview_fallback_notice": "Instant Host (Balanced): {desktop} is not installed on the host, so a lightweight dark Openbox + tint2 session will open with host applications (/usr/share/applications) mounted read-only.",
         "host_mode_overview_notice": "Instant Host mode: {desktop} will open using host applications (/usr/share/applications) mounted read-only; personal /home files stay isolated.",
         "host_mode_ready": "Instant Host ready",
         "host_mode_unavailable": "Instant Host unavailable",
@@ -149,6 +162,8 @@ TRANSLATIONS = {
         "resource_settings": "Resource limits",
         "cpu": "CPU limit (cores)",
         "memory": "Memory limit",
+        "memory_description": "RAM limit (cgroup MemoryMax), not disk space. /home/safebox uses temporary tmpfs memory and resets on exit.",
+        "memory_high_warning": "RAM limit, not disk space (/home/safebox is temporary tmpfs). Warning: {selected} GB is close to host RAM ({total} GB) and may slow down your system.",
         "live_monitor": "Live resource monitor",
         "cpu_usage": "Sandbox CPU usage",
         "memory_usage": "Sandbox memory usage",
@@ -168,7 +183,19 @@ TRANSLATIONS = {
         "audio_description": "Shares the host audio socket and may expose microphone access.",
         "shared_folder": "Writable shared folder",
         "shared_folder_description": "Mounts ~/SafeBox-Paylasim as a read/write folder.",
-        "shared_folder_host_disabled": "Writable sharing is available only in Isolated RootFS mode.",
+        "shared_folder_host_disabled": "This restriction applies only in Host (Fast Read-Only) mode; use Isolated RootFS for all options.",
+        "clipboard_sharing": "Clipboard sharing",
+        "clipboard_mode_off": "Off",
+        "clipboard_mode_host_to_guest": "Host to Sandbox",
+        "clipboard_mode_guest_to_host": "Sandbox to Host",
+        "clipboard_mode_bidirectional": "Bidirectional",
+        "clipboard_description_off": "Text-only clipboard bridge is off; host and sandbox clipboards stay isolated.",
+        "clipboard_description_host_to_guest": "Copies plain text one-way from host to sandbox only (no drag-and-drop).",
+        "clipboard_description_risky": "Warning: Sandbox can write to the host clipboard (password/token leak and clipboard command-injection risk; text-only).",
+        "clipboard_tool_missing": "[WARNING] Clipboard sharing unavailable: install xclip or xsel on the host (e.g. sudo apt install xclip).",
+        "clipboard_bridge_started": "[INFO] Text clipboard bridge active (Mode: {mode}, Tool: {tool}, Display: {display}).",
+        "clipboard_bridge_stopped": "[INFO] Text clipboard bridge stopped.",
+        "file_transfer_group": "One-time file import",
         "seccomp": "Seccomp system-call filter",
         "seccomp_description": "Blocks high-risk kernel and namespace system calls.",
         "seccomp_disabled_warning": "Warning: syscall filtering is disabled; kernel attack surface is significantly larger.",
@@ -193,6 +220,14 @@ TRANSLATIONS = {
         "appearance_setting": "Appearance",
         "appearance_setting_description": "Choose the launcher color scheme.",
         "launcher_preferences": "Launcher preferences",
+        "experimental_features": "Experimental Features",
+        "experimental_writable_rootfs": "Temporary writable system layer (OverlayFS)",
+        "experimental_writable_rootfs_description": "Allows modifying system files during the session; all changes are discarded on exit. The host kernel is shared; use a full VM (QEMU/KVM) for real malware analysis.",
+        "experimental_writable_rootfs_host_disabled": "This restriction applies only in Host (Fast Read-Only) mode; use Isolated RootFS for all options. The host kernel is shared; use a full VM (QEMU/KVM) for real malware analysis.",
+        "experimental_sudo": "sudo / Elevated privileges (Experimental)",
+        "experimental_sudo_description": "Starts the Isolated RootFS session directly as root (uid=0) with a sudo passthrough command (enable Temporary writable system layer / OverlayFS too to modify /etc, /usr, /var or run apt update). Single-UID user namespaces still restrict multi-UID chown/apt packages; the host kernel is shared, so use a full VM (QEMU/KVM) for real malware analysis.",
+        "experimental_sudo_host_disabled": "This restriction applies only in Host (Fast Read-Only) mode; use Isolated RootFS for all options. The host kernel is shared; use a full VM (QEMU/KVM) for real malware analysis.",
+        "experimental_badge": "Experimental",
         "language_turkish": "Türkçe",
         "language_english": "English",
         "appearance_system": "System",
@@ -244,6 +279,7 @@ TRANSLATIONS = {
         "resolution_adjusted": "Screen workarea limited the sandbox display from {requested} to {actual}.",
         "engine_launch_failed": "[ERROR] Could not start safebox-core: {error}",
         "sandbox_closed_log": "[CLOSED] Sandbox session terminated.",
+        "sandbox_stopped_by_user_log": "[INFO] Sandbox stopped by user.",
         "sandbox_already_running_log": "[WARN] SafeBox is already running. Concurrent sessions are not allowed.",
         "sandbox_rootfs_missing_log": "[ERROR] RootFS is missing. Setup is required.",
         "sandbox_squashfs_mount_failed_log": "[ERROR] Bundled RootFS image could not be mounted or extracted (SquashFS/FUSE error).",
@@ -275,9 +311,14 @@ TRANSLATIONS = {
         "rootfs_ready": "RootFS hazır",
         "rootfs_missing": "RootFS hazır değil",
         "hero_description": "Kişisel dosyalarınızdan yalıtılmış, geçici bir masaüstü.",
-        "start": "Sanal Alanı Başlat",
+        "start": "Başlat",
+        "stop": "Durdur",
         "starting": "Sanal alan başlatılıyor…",
+        "profile_required_title": "Güvenlik profili seçin",
+        "profile_required_body": "Lütfen önce bir güvenlik profili seçin (Ayarlar → Güvenlik profili).",
+        "profile_required_log": "[UYARI] Lütfen önce bir güvenlik profili seçin.",
         "import_file": "Dosyayı Sanal Alana Aktar",
+        "import_file_description": "Tek bir normal dosyayı (en fazla 256 MiB) ~/Imported altına salt okunur aktarır ve oturumu başlatır.",
         "import_file_title": "Aktarılacak dosyayı seçin",
         "import_file_accept": "Aktar",
         "import_file_local_error": "Bu cihazda kayıtlı bir dosya seçin.",
@@ -298,23 +339,24 @@ TRANSLATIONS = {
         "watchdog": "Yanıtsız oturum izleyicisi",
         "watchdog_description": "SafeBox motorunun takılı kalan kalp atışını algılar ve kurtarma seçeneği sunar.",
         "security_profile": "Güvenlik profili",
-        "security_profile_description": "Yalnızca bu oturum için hazır ayar uygular. Ağ, ses ve paylaşım kaydedilmez.",
+        "security_profile_description": "Tam İzole RootFS (XFCE) üzerinde çalışan başlangıç şablonu uygular; ardından izinleri dilediğiniz gibi değiştirebilirsiniz. İzinler kaydedilmez.",
         "security_profile_custom_hint": "Bu oturumda özel izin değişiklikleri etkin; sıfırlamak için bir profil seçin.",
         "profile_strict": "Sıkı (Tam İzole RootFS)",
-        "profile_balanced": "Dengeli (Anında Ana Sistem)",
-        "profile_dev": "Geliştirici (Ağ + Yazılabilir)",
+        "profile_balanced": "Dengeli (Ağ + Ses)",
+        "profile_dev": "Geliştirici (Ağ + Ses + OverlayFS)",
         "profile_custom": "Özel",
         "active_profile_badge": "Profil: {profile}",
         "active_profile_strict": "Sıkı",
         "active_profile_balanced": "Dengeli",
         "active_profile_dev": "Geliştirici",
         "active_profile_custom": "Özel",
+        "active_profile_none": "Seçilmedi",
         "profile_applied": "{profile} profili uygulandı. İzin tercihleri yalnızca bu oturum içindir.",
         "sandbox_mode": "Sanal alan modu",
         "sandbox_mode_description": "Salt okunur ana sistem veya ayrı RootFS seçin.",
-        "sandbox_mode_host_detail": "0 MB kurulum, ana sistem uygulamaları (/usr/share/applications) salt-okunur görünür, /home izole. Seçili masaüstü kurulu değilse Openbox + tint2 açılır.",
+        "sandbox_mode_host_detail": "0 MB kurulum, ana sistem uygulamaları (/usr/share/applications) salt-okunur görünür, /home izole. Ana sistemde XFCE kurulu değilse hafif koyu temalı Openbox + tint2 oturumu açılır.",
         "sandbox_mode_rootfs_detail": "Ayrı Debian/Ubuntu RootFS, isteğe bağlı paylaşım.",
-        "sandbox_mode_host": "Anında Başlat (0 MB)",
+        "sandbox_mode_host": "Ana Sistem (Hızlı Salt-Okunur)",
         "sandbox_mode_rootfs": "Tam İzole RootFS",
         "desktop_environment": "Masaüstü ortamı",
         "desktop_environment_description": "Seçili sanal alanda kullanılabilir oturumu seçin.",
@@ -324,7 +366,7 @@ TRANSLATIONS = {
         "desktop_xfce": "XFCE",
         "desktop_host_missing_hint": "{desktop} bu bilgisayarda kurulu değil — Openbox + tint2 yedek oturumu açılır ve ana sistem uygulamaları salt-okunur görünür.",
         "desktop_host_installed_hint": "{desktop} bu bilgisayarda kurulu ve Anında Başlat modu için hazır (ana sistem uygulamaları salt-okunur görünür).",
-        "host_mode_overview_fallback_notice": "Anında Ana Sistem modu: {desktop} bu bilgisayarda kurulu değil; Openbox + tint2 yedek oturumu açılacak ve ana sistem uygulamaları (/usr/share/applications) salt-okunur görünecek.",
+        "host_mode_overview_fallback_notice": "Anında Ana Sistem (Dengeli): Ana sistemde {desktop} kurulu olmadığı için hafif koyu temalı Openbox + tint2 oturumu açılır; ana sistem uygulamaları (/usr/share/applications) salt-okunur görünür.",
         "host_mode_overview_notice": "Anında Ana Sistem modu: {desktop} oturumunda ana sistem uygulamaları (/usr/share/applications) salt-okunur görünür; kişisel /home dosyalarınız izole kalır.",
         "host_mode_ready": "Anında Ana Sistem hazır",
         "host_mode_unavailable": "Anında Ana Sistem kullanılamıyor",
@@ -354,6 +396,8 @@ TRANSLATIONS = {
         "resource_settings": "Kaynak sınırları",
         "cpu": "CPU sınırı (çekirdek)",
         "memory": "Bellek sınırı",
+        "memory_description": "Disk değil RAM sınırıdır (cgroup MemoryMax). /home/safebox geçici tmpfs bellekte tutulur ve oturum kapanınca sıfırlanır.",
+        "memory_high_warning": "Disk değil RAM sınırıdır (/home/safebox geçici tmpfs). Uyarı: {selected} GB, ana makine RAM'ine ({total} GB) yakındır; sistemi yavaşlatabilir.",
         "live_monitor": "Canlı kaynak izleyici",
         "cpu_usage": "Sanal alan CPU kullanımı",
         "memory_usage": "Sanal alan bellek kullanımı",
@@ -373,7 +417,19 @@ TRANSLATIONS = {
         "audio_description": "Ana sistem ses soketini paylaşır ve mikrofon erişimi açabilir.",
         "shared_folder": "Yazılabilir paylaşılan klasör",
         "shared_folder_description": "~/SafeBox-Paylasim dizinini okuma/yazma ile bağlar.",
-        "shared_folder_host_disabled": "Yazılabilir paylaşım yalnızca Tam İzole RootFS modunda kullanılabilir.",
+        "shared_folder_host_disabled": "Bu kısıt yalnızca Ana Sistem (Host RO) modunda geçerlidir; tüm seçenekler için Tam İzole RootFS kullanın.",
+        "clipboard_sharing": "Pano paylaşımı",
+        "clipboard_mode_off": "Kapalı",
+        "clipboard_mode_host_to_guest": "Bilgisayardan Sanal Alana",
+        "clipboard_mode_guest_to_host": "Sanal Alandan Bilgisayara",
+        "clipboard_mode_bidirectional": "Çift Taraflı",
+        "clipboard_description_off": "Yalnızca metin pano köprüsü kapalıdır; ana sistem ve sanal alan panoları ayrı kalır.",
+        "clipboard_description_host_to_guest": "Yalnızca düz metin ana bilgisayardan sanal alana tek yönlü aktarılır (sürükle-bırak yok).",
+        "clipboard_description_risky": "Uyarı: Sanal alan ana sistem panosuna yazabilir; şifre/token sızıntısı ve pano üzerinden komut riski taşır (yalnızca metin).",
+        "clipboard_tool_missing": "[UYARI] Pano paylaşımı başlatılamadı: ana sistemde xclip veya xsel bulunamadı (ör. sudo apt install xclip).",
+        "clipboard_bridge_started": "[BİLGİ] Metin pano köprüsü etkin (Mod: {mode}, Araç: {tool}, Ekran: {display}).",
+        "clipboard_bridge_stopped": "[BİLGİ] Metin pano köprüsü durduruldu.",
+        "file_transfer_group": "Tek seferlik dosya aktarımı",
         "seccomp": "Seccomp sistem çağrısı filtresi",
         "seccomp_description": "Yüksek riskli çekirdek ve ad alanı çağrılarını engeller.",
         "seccomp_disabled_warning": "Uyarı: sistem çağrısı filtresi devre dışı; çekirdek saldırı yüzeyi önemli ölçüde genişler.",
@@ -398,6 +454,14 @@ TRANSLATIONS = {
         "appearance_setting": "Görünüm",
         "appearance_setting_description": "Başlatıcının renk düzenini seçin.",
         "launcher_preferences": "Başlatıcı tercihleri",
+        "experimental_features": "Deneysel Özellikler",
+        "experimental_writable_rootfs": "Geçici yazılabilir sistem katmanı (OverlayFS)",
+        "experimental_writable_rootfs_description": "Oturum içinde sistem dosyalarını değiştirmenize olanak tanır; kapanınca tüm değişiklikler silinir. Ana makine çekirdeği ortaktır; gerçek zararlı yazılım analizi için QEMU/KVM kullanın.",
+        "experimental_writable_rootfs_host_disabled": "Bu kısıt yalnızca Ana Sistem (Host RO) modunda geçerlidir; tüm seçenekler için Tam İzole RootFS kullanın. Ana makine çekirdeği ortaktır; gerçek zararlı yazılım analizi için QEMU/KVM kullanın.",
+        "experimental_sudo": "sudo / Yükseltilmiş yetki (Deneysel)",
+        "experimental_sudo_description": "Tam İzole RootFS oturumunu doğrudan root (uid=0) olarak başlatır ve terminalde sudo geçiş komutunu etkinleştirir (/etc, /usr, /var yazımı ve apt update için Geçici yazılabilir sistem katmanı / OverlayFS de açık olmalıdır). Tek-UID kullanıcı ad alanında çok kullanıcılı chown/apt paketleri kısıtlıdır; ana makine çekirdeği ortaktır, gerçek zararlı yazılım analizi için QEMU/KVM kullanın.",
+        "experimental_sudo_host_disabled": "Bu kısıt yalnızca Ana Sistem (Host RO) modunda geçerlidir; tüm seçenekler için Tam İzole RootFS kullanın. Ana makine çekirdeği ortaktır; gerçek zararlı yazılım analizi için QEMU/KVM kullanın.",
+        "experimental_badge": "Deneysel",
         "language_turkish": "Türkçe",
         "language_english": "English",
         "appearance_system": "Sistem",
@@ -449,6 +513,7 @@ TRANSLATIONS = {
         "resolution_adjusted": "Ekran çalışma alanı, sanal masaüstünü {requested} boyutundan {actual} boyutuna sınırladı.",
         "engine_launch_failed": "[HATA] Engine başlatılamadı: {error}",
         "sandbox_closed_log": "[KAPANDI] Sanal alan sonlandırıldı.",
+        "sandbox_stopped_by_user_log": "[BİLGİ] Sanal alan kullanıcı tarafından durduruldu.",
         "sandbox_already_running_log": "[UYARI] SafeBox zaten çalışıyor. Aynı anda birden fazla oturum açılamaz.",
         "sandbox_rootfs_missing_log": "[HATA] RootFS eksik. Kurulum gerekiyor.",
         "sandbox_squashfs_mount_failed_log": "[HATA] Gömülü RootFS imajı bağlanamadı veya açılamadı (SquashFS/FUSE hatası).",
@@ -616,6 +681,20 @@ def available_ram_limits(memory_bytes=None):
     return tuple(limit for limit in RAM_LIMITS if limit <= max_sandbox_gib)
 
 
+def ram_limit_exceeds_safe_headroom(selected_gib, memory_bytes=None):
+    """Return host total GiB when selected RAM leaves <=25% headroom on the host."""
+    if memory_bytes is None:
+        memory_bytes = total_memory_bytes()
+    if not isinstance(memory_bytes, int) or memory_bytes <= 0:
+        return None
+    total_gib = memory_bytes // (1024**3)
+    if total_gib <= 0:
+        return None
+    if selected_gib * 4 >= total_gib * 3 or selected_gib >= max(1, total_gib - 1):
+        return total_gib
+    return None
+
+
 def _settings_path(config_home=None):
     if config_home is None:
         config_home = os.environ.get("XDG_CONFIG_HOME")
@@ -670,7 +749,7 @@ def _validated_settings(settings):
 
 
 def security_profile_settings(profile):
-    """Return transient profile flags; permission values are never persisted."""
+    """Return transient RootFS starting preset flags; permission values are never persisted."""
     profiles = {
         "strict": {
             "sandbox_mode": "rootfs",
@@ -678,20 +757,29 @@ def security_profile_settings(profile):
             "network": False,
             "audio": False,
             "shared_folder": False,
+            "overlayfs": False,
+            "experimental_sudo": False,
+            "clipboard_mode": "off",
         },
         "balanced": {
-            "sandbox_mode": "host",
+            "sandbox_mode": "rootfs",
             "seccomp": True,
-            "network": False,
-            "audio": False,
+            "network": True,
+            "audio": True,
             "shared_folder": False,
+            "overlayfs": False,
+            "experimental_sudo": False,
+            "clipboard_mode": "off",
         },
         "dev": {
             "sandbox_mode": "rootfs",
             "seccomp": True,
             "network": True,
-            "audio": False,
-            "shared_folder": True,
+            "audio": True,
+            "shared_folder": False,
+            "overlayfs": True,
+            "experimental_sudo": False,
+            "clipboard_mode": "off",
         },
     }
     if profile not in profiles:
@@ -699,7 +787,17 @@ def security_profile_settings(profile):
     return profiles[profile].copy()
 
 
-def detect_active_security_profile(*, sandbox_mode, seccomp, network, audio, shared_folder):
+def detect_active_security_profile(
+    *,
+    sandbox_mode,
+    seccomp,
+    network,
+    audio,
+    shared_folder,
+    overlayfs=False,
+    experimental_sudo=False,
+    clipboard_mode="off",
+):
     """Identify whether current runtime toggles match Strict, Balanced, Dev, or Custom."""
     current = {
         "sandbox_mode": sandbox_mode,
@@ -707,6 +805,9 @@ def detect_active_security_profile(*, sandbox_mode, seccomp, network, audio, sha
         "network": bool(network),
         "audio": bool(audio),
         "shared_folder": bool(shared_folder),
+        "overlayfs": bool(overlayfs),
+        "experimental_sudo": bool(experimental_sudo),
+        "clipboard_mode": clipboard_mode if clipboard_mode in CLIPBOARD_MODES else "off",
     }
     for profile in SECURITY_PROFILES:
         if current == security_profile_settings(profile):
@@ -714,7 +815,17 @@ def detect_active_security_profile(*, sandbox_mode, seccomp, network, audio, sha
     return "custom"
 
 
-def profile_index_for_state(*, sandbox_mode, seccomp, network, audio, shared_folder):
+def profile_index_for_state(
+    *,
+    sandbox_mode,
+    seccomp,
+    network,
+    audio,
+    shared_folder,
+    overlayfs=False,
+    experimental_sudo=False,
+    clipboard_mode="off",
+):
     """Return the selected SECURITY_PROFILES index matching current mode and toggles."""
     profile = detect_active_security_profile(
         sandbox_mode=sandbox_mode,
@@ -722,13 +833,16 @@ def profile_index_for_state(*, sandbox_mode, seccomp, network, audio, shared_fol
         network=network,
         audio=audio,
         shared_folder=shared_folder,
+        overlayfs=overlayfs,
+        experimental_sudo=experimental_sudo,
+        clipboard_mode=clipboard_mode,
     )
     if profile in SECURITY_PROFILES:
         return SECURITY_PROFILES.index(profile)
-    if sandbox_mode == "host":
-        return SECURITY_PROFILES.index("balanced")
-    if network or shared_folder:
+    if overlayfs:
         return SECURITY_PROFILES.index("dev")
+    if network or audio or shared_folder:
+        return SECURITY_PROFILES.index("balanced")
     return SECURITY_PROFILES.index("strict")
 
 
@@ -968,7 +1082,7 @@ def allowed_cpu_count():
 def get_app_version(metadata_paths=None):
     """Read the installed/project version from package metadata, never a UI constant."""
     snap_version = os.environ.get("SNAP_VERSION")
-    if snap_version:
+    if snap_version and os.environ.get("SNAP_NAME") == "safebox":
         return snap_version
     if metadata_paths is None:
         source_root = os.path.abspath(
@@ -1135,3 +1249,151 @@ def should_skip_idle_poll(
     if previous_fingerprint is None or current_fingerprint is None:
         return False
     return previous_fingerprint == current_fingerprint
+
+
+def detect_clipboard_tool(which=shutil.which):
+    """Return ('xclip', path) or ('xsel', path) for X11 text clipboard bridging, or (None, None)."""
+    for tool in ("xclip", "xsel"):
+        resolved = which(tool)
+        if resolved:
+            return tool, resolved
+    return None, None
+
+
+class TextClipboardBridge:
+    """Lightweight text-only X11 clipboard bridge between host DISPLAY and Xephyr DISPLAY."""
+
+    def __init__(
+        self,
+        *,
+        mode,
+        guest_display,
+        guest_xauthority,
+        host_display=None,
+        host_xauthority=None,
+        tool_name=None,
+        tool_path=None,
+        poll_interval=0.5,
+        max_bytes=MAX_CLIPBOARD_TEXT_BYTES,
+    ):
+        self.mode = mode if mode in CLIPBOARD_MODES else "off"
+        self.guest_display = guest_display
+        self.guest_xauthority = guest_xauthority
+        self.host_display = host_display or os.environ.get("DISPLAY")
+        self.host_xauthority = host_xauthority or os.environ.get("XAUTHORITY")
+        if tool_name and tool_path:
+            self.tool_name, self.tool_path = tool_name, tool_path
+        else:
+            self.tool_name, self.tool_path = detect_clipboard_tool()
+        self.poll_interval = max(0.1, float(poll_interval))
+        self.max_bytes = max_bytes
+        self._stop_event = threading.Event()
+        self._thread = None
+        self._last_host = None
+        self._last_guest = None
+
+    def _build_env(self, display, xauthority):
+        env = os.environ.copy()
+        if display:
+            env["DISPLAY"] = display
+        if xauthority:
+            env["XAUTHORITY"] = xauthority
+        return env
+
+    def _read_text(self, display, xauthority):
+        if not display or not self.tool_path:
+            return None
+        cmd = (
+            [self.tool_path, "-selection", "clipboard", "-o"]
+            if self.tool_name == "xclip"
+            else [self.tool_path, "--clipboard", "--output"]
+        )
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=1.0,
+                check=False,
+                env=self._build_env(display, xauthority),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if res.returncode != 0:
+            return None
+        raw = res.stdout[: self.max_bytes]
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+
+    def _write_text(self, display, xauthority, text):
+        if not display or not self.tool_path or text is None:
+            return False
+        payload = text.encode("utf-8")[: self.max_bytes]
+        cmd = (
+            [self.tool_path, "-selection", "clipboard", "-i"]
+            if self.tool_name == "xclip"
+            else [self.tool_path, "--clipboard", "--input"]
+        )
+        try:
+            res = subprocess.run(
+                cmd,
+                input=payload,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+                check=False,
+                env=self._build_env(display, xauthority),
+            )
+            return res.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    def sync_once(self):
+        """Run one direction-aware text sync step; returns True if a transfer occurred."""
+        if self.mode == "off" or not self.tool_path:
+            return False
+        transferred = False
+        if self.mode in ("host_to_guest", "bidirectional"):
+            host_text = self._read_text(self.host_display, self.host_xauthority)
+            if host_text is not None and host_text != self._last_host:
+                self._last_host = host_text
+                if host_text != self._last_guest:
+                    if self._write_text(self.guest_display, self.guest_xauthority, host_text):
+                        self._last_guest = host_text
+                        transferred = True
+        if self.mode in ("guest_to_host", "bidirectional"):
+            guest_text = self._read_text(self.guest_display, self.guest_xauthority)
+            if guest_text is not None and guest_text != self._last_guest:
+                self._last_guest = guest_text
+                if guest_text != self._last_host:
+                    if self._write_text(self.host_display, self.host_xauthority, guest_text):
+                        self._last_host = guest_text
+                        transferred = True
+        return transferred
+
+    def _run_loop(self):
+        # Prime baseline so pre-existing clipboard contents are not pushed unexpectedly.
+        if self.mode in ("host_to_guest", "bidirectional"):
+            self._last_host = self._read_text(self.host_display, self.host_xauthority)
+        if self.mode in ("guest_to_host", "bidirectional"):
+            self._last_guest = self._read_text(self.guest_display, self.guest_xauthority)
+        while not self._stop_event.wait(self.poll_interval):
+            self.sync_once()
+
+    def start(self):
+        if self.mode == "off" or not self.tool_path or not self.host_display or not self.guest_display:
+            return False
+        if self._thread is not None and self._thread.is_alive():
+            return True
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._thread.start()
+        return True
+
+    def stop(self):
+        self._stop_event.set()
+        thread = self._thread
+        self._thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.5)

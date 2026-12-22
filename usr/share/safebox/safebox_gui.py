@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -16,8 +17,10 @@ from safebox_diagnostics import run_diagnostics
 from safebox_gui_state import (
     fit_resolution_to_workarea,
     ACTIVE_POLL_INTERVAL_SECONDS,
+    CLIPBOARD_MODES,
     available_ram_limits,
     available_resolutions,
+    detect_clipboard_tool,
     host_timezone_name,
     resolution_exceeds_workarea,
     DEFAULT_PERMISSIONS,
@@ -26,6 +29,7 @@ from safebox_gui_state import (
     RESOLUTIONS,
     SECURITY_PROFILES,
     SANDBOX_MODES,
+    TextClipboardBridge,
     allowed_cpu_count,
     assess_watchdog_health,
     cpu_list_count,
@@ -40,6 +44,7 @@ from safebox_gui_state import (
     parse_host_mode_status,
     poll_interval_seconds,
     profile_index_for_state,
+    ram_limit_exceeds_safe_headroom,
     resolve_bin,
     runtime_dir,
     security_profile_settings,
@@ -90,12 +95,29 @@ button.suggested-action { background-color: @accent_bg_color; color: @accent_fg_
 """
 
 
+def _make_tree_owner_rwx(root_dir):
+    """Ensure 0700 on owned non-symlink directories (e.g. kernel OverlayFS 000 work/work)."""
+    try:
+        st = os.lstat(root_dir)
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return
+    try:
+        os.chmod(root_dir, (st.st_mode & 0o777) | 0o700)
+        entries = os.listdir(root_dir)
+    except OSError:
+        return
+    for name in entries:
+        _make_tree_owner_rwx(os.path.join(root_dir, name))
+
+
 def _purge_safebox_cache(base_dir):
-    """Safely remove mock_* and extracted RootFS caches without following symlinks."""
+    """Safely remove mock_*, overlay-session, and extracted RootFS caches without following symlinks."""
     if os.path.islink(base_dir):
         raise OSError(f"Refusing to purge symlinked cache directory: {base_dir}")
     targets = list(glob.glob(os.path.join(base_dir, "mock_*")))
-    for extra in ("rootfs-extracted", ".rootfs-extracted.tmp"):
+    for extra in ("rootfs-extracted", ".rootfs-extracted.tmp", "overlay-session"):
         candidate = os.path.join(base_dir, extra)
         if os.path.lexists(candidate):
             targets.append(candidate)
@@ -103,6 +125,7 @@ def _purge_safebox_cache(base_dir):
         if os.path.islink(target):
             os.unlink(target)
         elif os.path.isdir(target):
+            _make_tree_owner_rwx(target)
             shutil.rmtree(target)
         else:
             os.remove(target)
@@ -167,6 +190,11 @@ class SafeBoxGUI:
         self._busy_importing = False
         self._busy_installing = False
         self._busy_stopping = False
+        self._stop_requested = False
+        self.selected_profile = None
+        self._sandbox_proc = None
+        self._clipboard_bridge = None
+        self._clipboard_missing_warned = False
         self.watchdog_enabled = self.user_settings["watchdog_enabled"]
         self._last_cpu_sample = None
         self._last_cpu_display = None
@@ -366,19 +394,8 @@ class SafeBoxGUI:
         self._bind(self.btn_start, "set_label", "start")
         self.btn_start.add_css_class("suggested-action")
         self.btn_start.set_halign(Gtk.Align.START)
-        self.btn_start.connect("clicked", self.on_start_sandbox)
+        self.btn_start.connect("clicked", self._on_primary_action_clicked)
         hero.append(self.btn_start)
-        self.btn_import_file = Gtk.Button()
-        self._bind(self.btn_import_file, "set_label", "import_file")
-        self.btn_import_file.set_halign(Gtk.Align.START)
-        self.btn_import_file.connect("clicked", self._choose_import_file)
-        hero.append(self.btn_import_file)
-        self.btn_stop = Gtk.Button()
-        self._bind(self.btn_stop, "set_label", "stop_sandbox")
-        self.btn_stop.set_halign(Gtk.Align.START)
-        self.btn_stop.set_visible(False)
-        self.btn_stop.connect("clicked", self._stop_sandbox)
-        hero.append(self.btn_stop)
         self.btn_install_rootfs = Gtk.Button()
         self._bind(self.btn_install_rootfs, "set_label", "install_rootfs")
         self.btn_install_rootfs.set_halign(Gtk.Align.START)
@@ -435,6 +452,7 @@ class SafeBoxGUI:
             self.ram_limits.index(self.user_settings["ram_limit"]),
         )
         self.ram_combo.connect("notify::selected", self._on_resource_setting_changed)
+        self._update_memory_hint()
         self.resolutions = available_resolutions(
             *self.screen_workarea, monitor_size=getattr(self, "screen_monitor_size", None)
         )
@@ -521,8 +539,49 @@ class SafeBoxGUI:
             group, "chk_share", "shared_folder", "shared_folder_description",
             DEFAULT_PERMISSIONS.shared_folder, True,
         )
-        for row in (self.chk_seccomp, self.chk_net, self.chk_audio, self.chk_share):
+        self.chk_experimental_writable = self._permission_row(
+            group,
+            "chk_experimental_writable",
+            "experimental_writable_rootfs",
+            "experimental_writable_rootfs_description",
+            DEFAULT_PERMISSIONS.experimental_writable_rootfs,
+            False,
+        )
+        self.clipboard_combo = self._combo_row(
+            group,
+            "clipboard_sharing",
+            [
+                translate(self.language, f"clipboard_mode_{mode}")
+                for mode in CLIPBOARD_MODES
+            ],
+            CLIPBOARD_MODES.index(DEFAULT_PERMISSIONS.clipboard_mode),
+        )
+        self.clipboard_warning_badge = self.Gtk.Label()
+        self.clipboard_warning_badge.add_css_class("permission-warning-pill")
+        self.clipboard_warning_badge.set_valign(self.Gtk.Align.CENTER)
+        self._bind(self.clipboard_warning_badge, "set_text", "high_impact")
+        self.clipboard_warning_badge.set_visible(False)
+        self.clipboard_combo.add_suffix(self.clipboard_warning_badge)
+        self.clipboard_combo.connect("notify::selected", self._on_clipboard_mode_changed)
+        for row in (
+            self.chk_seccomp,
+            self.chk_net,
+            self.chk_audio,
+            self.chk_share,
+            self.chk_experimental_writable,
+        ):
             row.connect("notify::active", self._on_permission_toggled)
+
+        transfer_group = self._preferences_group(page, "file_transfer_group")
+        import_row = self.Adw.ActionRow()
+        self._bind(import_row, "set_title", "import_file")
+        self._bind(import_row, "set_subtitle", "import_file_description")
+        self.btn_import_file = self.Gtk.Button()
+        self._bind(self.btn_import_file, "set_label", "import_file")
+        self.btn_import_file.set_valign(self.Gtk.Align.CENTER)
+        self.btn_import_file.connect("clicked", self._choose_import_file)
+        import_row.add_suffix(self.btn_import_file)
+        transfer_group.add(import_row)
         self._add_scrolled_page(page, "permissions")
 
     def _build_console(self):
@@ -661,16 +720,13 @@ class SafeBoxGUI:
             preferences,
             "security_profile",
             [
-                translate(self.language, f"profile_{profile}")
-                for profile in SECURITY_PROFILES
+                "—",
+                *[
+                    translate(self.language, f"profile_{profile}")
+                    for profile in SECURITY_PROFILES
+                ],
             ],
-            profile_index_for_state(
-                sandbox_mode=self.user_settings["sandbox_mode"],
-                seccomp=DEFAULT_PERMISSIONS.seccomp,
-                network=DEFAULT_PERMISSIONS.network,
-                audio=DEFAULT_PERMISSIONS.audio,
-                shared_folder=DEFAULT_PERMISSIONS.shared_folder,
-            ),
+            0,
         )
         self._bind(
             self.profile_combo,
@@ -689,6 +745,32 @@ class SafeBoxGUI:
         self.watchdog_switch.set_active(self.watchdog_enabled)
         self.watchdog_switch.connect("notify::active", self._on_watchdog_changed)
         preferences.add(self.watchdog_switch)
+
+        experimental = self._preferences_group(page, "experimental_features")
+        self.chk_experimental_sudo = self.Adw.SwitchRow()
+        self._bind(
+            self.chk_experimental_sudo,
+            "set_title",
+            "experimental_sudo",
+        )
+        self._bind(
+            self.chk_experimental_sudo,
+            "set_subtitle",
+            "experimental_sudo_description",
+        )
+        self.chk_experimental_sudo.set_active(
+            DEFAULT_PERMISSIONS.experimental_sudo
+        )
+        self.experimental_badge = self.Gtk.Label()
+        self.experimental_badge.add_css_class("permission-warning-pill")
+        self.experimental_badge.set_valign(self.Gtk.Align.CENTER)
+        self._bind(self.experimental_badge, "set_text", "experimental_badge")
+        self.chk_experimental_sudo.add_suffix(self.experimental_badge)
+        self.chk_experimental_sudo.connect(
+            "notify::active", self._on_permission_toggled
+        )
+        experimental.add(self.chk_experimental_sudo)
+
         self._update_permission_availability()
         self._refresh_settings_choices()
         self._add_scrolled_page(page, "settings")
@@ -772,20 +854,48 @@ class SafeBoxGUI:
             )
             profile_model = self.Gtk.StringList.new(
                 [
-                    translate(self.language, f"profile_{profile}")
-                    for profile in SECURITY_PROFILES
+                    "—",
+                    *[
+                        translate(self.language, f"profile_{profile}")
+                        for profile in SECURITY_PROFILES
+                    ],
                 ]
             )
             self.profile_combo.set_model(profile_model)
-            self.profile_combo.set_selected(
-                profile_index_for_state(
-                    sandbox_mode=SANDBOX_MODES[self.sandbox_mode_combo.get_selected()],
-                    seccomp=self.chk_seccomp.get_active(),
-                    network=self.chk_net.get_active(),
-                    audio=self.chk_audio.get_active(),
-                    shared_folder=self.chk_share.get_active(),
+            if getattr(self, "selected_profile", None) is None:
+                self.profile_combo.set_selected(0)
+            else:
+                self.profile_combo.set_selected(
+                    profile_index_for_state(
+                        sandbox_mode=SANDBOX_MODES[self.sandbox_mode_combo.get_selected()],
+                        seccomp=self.chk_seccomp.get_active(),
+                        network=self.chk_net.get_active(),
+                        audio=self.chk_audio.get_active(),
+                        shared_folder=self.chk_share.get_active(),
+                        overlayfs=(
+                            hasattr(self, "chk_experimental_writable")
+                            and self.chk_experimental_writable.get_active()
+                        ),
+                        experimental_sudo=(
+                            hasattr(self, "chk_experimental_sudo")
+                            and self.chk_experimental_sudo.get_active()
+                        ),
+                        clipboard_mode=self._current_clipboard_mode(),
+                    )
+                    + 1
                 )
-            )
+            if hasattr(self, "clipboard_combo"):
+                selected_clip = self.clipboard_combo.get_selected()
+                if selected_clip < 0 or selected_clip >= len(CLIPBOARD_MODES):
+                    selected_clip = 0
+                clipboard_model = self.Gtk.StringList.new(
+                    [
+                        translate(self.language, f"clipboard_mode_{mode}")
+                        for mode in CLIPBOARD_MODES
+                    ]
+                )
+                self.clipboard_combo.set_model(clipboard_model)
+                self.clipboard_combo.set_selected(selected_clip)
         finally:
             self._updating_settings = False
 
@@ -817,9 +927,14 @@ class SafeBoxGUI:
         if self._updating_settings:
             return
         selected = row.get_selected()
-        if selected < 0 or selected >= len(SECURITY_PROFILES):
+        if selected == 0:
+            self.selected_profile = None
+            self._update_active_profile_display()
             return
-        profile = SECURITY_PROFILES[selected]
+        if selected < 1 or selected > len(SECURITY_PROFILES):
+            return
+        profile = SECURITY_PROFILES[selected - 1]
+        self.selected_profile = profile
         profile_values = security_profile_settings(profile)
         self._updating_settings = True
         try:
@@ -830,6 +945,18 @@ class SafeBoxGUI:
             self.chk_net.set_active(profile_values["network"])
             self.chk_audio.set_active(profile_values["audio"])
             self.chk_share.set_active(profile_values["shared_folder"])
+            if hasattr(self, "chk_experimental_writable"):
+                self.chk_experimental_writable.set_active(
+                    profile_values["overlayfs"]
+                )
+            if hasattr(self, "chk_experimental_sudo"):
+                self.chk_experimental_sudo.set_active(
+                    profile_values["experimental_sudo"]
+                )
+            if hasattr(self, "clipboard_combo"):
+                self.clipboard_combo.set_selected(
+                    CLIPBOARD_MODES.index(profile_values["clipboard_mode"])
+                )
         finally:
             self._updating_settings = False
         self._update_permission_availability()
@@ -849,6 +976,7 @@ class SafeBoxGUI:
         self.watchdog_enabled = row.get_active()
         self._save_user_settings()
         self._advance_watchdog_state(self._status_data)
+        self._sync_clipboard_bridge(self._status_data)
         self._update_status_labels()
 
     def _on_permission_toggled(self, *_args):
@@ -856,20 +984,69 @@ class SafeBoxGUI:
             return
         self._update_permission_availability()
 
+    def _current_clipboard_mode(self):
+        combo = getattr(self, "clipboard_combo", None)
+        if combo is None:
+            return "off"
+        idx = combo.get_selected()
+        if 0 <= idx < len(CLIPBOARD_MODES):
+            return CLIPBOARD_MODES[idx]
+        return "off"
+
+    def _on_clipboard_mode_changed(self, *_args):
+        if self._updating_settings:
+            return
+        self._clipboard_missing_warned = False
+        self._update_permission_availability()
+        if bool(getattr(self, "_status_data", {}).get("running")):
+            self._sync_clipboard_bridge(self._status_data)
+
     def _update_active_profile_display(self):
         if not hasattr(self, "profile_badge"):
+            return
+        if getattr(self, "selected_profile", None) is None:
+            self.active_profile_name = None
+            profile_name = translate(self.language, "active_profile_none")
+            self.profile_badge.set_text(
+                translate(self.language, "active_profile_badge", profile=profile_name)
+            )
+            self.profile_badge.remove_css_class("status-pill")
+            self.profile_badge.add_css_class("warning-pill")
+            if hasattr(self, "profile_combo"):
+                prev_updating = self._updating_settings
+                self._updating_settings = True
+                try:
+                    if self.profile_combo.get_selected() != 0:
+                        self.profile_combo.set_selected(0)
+                finally:
+                    self._updating_settings = prev_updating
+                self.profile_combo.set_subtitle(
+                    translate(self.language, "security_profile_description")
+                )
             return
         mode = SANDBOX_MODES[self.sandbox_mode_combo.get_selected()]
         seccomp = self.chk_seccomp.get_active()
         network = self.chk_net.get_active()
         audio = self.chk_audio.get_active()
         shared_folder = self.chk_share.get_active()
+        overlayfs = (
+            hasattr(self, "chk_experimental_writable")
+            and self.chk_experimental_writable.get_active()
+        )
+        experimental_sudo = (
+            hasattr(self, "chk_experimental_sudo")
+            and self.chk_experimental_sudo.get_active()
+        )
+        clipboard_mode = self._current_clipboard_mode()
         profile = detect_active_security_profile(
             sandbox_mode=mode,
             seccomp=seccomp,
             network=network,
             audio=audio,
             shared_folder=shared_folder,
+            overlayfs=overlayfs,
+            experimental_sudo=experimental_sudo,
+            clipboard_mode=clipboard_mode,
         )
         profile_name = translate(self.language, f"active_profile_{profile}")
         self.profile_badge.set_text(
@@ -877,12 +1054,18 @@ class SafeBoxGUI:
         )
         self.active_profile_name = profile
         if hasattr(self, "profile_combo"):
-            target_idx = profile_index_for_state(
-                sandbox_mode=mode,
-                seccomp=seccomp,
-                network=network,
-                audio=audio,
-                shared_folder=shared_folder,
+            target_idx = (
+                profile_index_for_state(
+                    sandbox_mode=mode,
+                    seccomp=seccomp,
+                    network=network,
+                    audio=audio,
+                    shared_folder=shared_folder,
+                    overlayfs=overlayfs,
+                    experimental_sudo=experimental_sudo,
+                    clipboard_mode=clipboard_mode,
+                )
+                + 1
             )
             prev_updating = self._updating_settings
             self._updating_settings = True
@@ -899,7 +1082,19 @@ class SafeBoxGUI:
                     else "security_profile_description",
                 )
             )
-        elevated_risk = (not seccomp) or network or audio or shared_folder
+        clipboard_risky = clipboard_mode in (
+            "guest_to_host",
+            "bidirectional",
+        )
+        elevated_risk = (
+            (not seccomp)
+            or network
+            or audio
+            or shared_folder
+            or overlayfs
+            or experimental_sudo
+            or clipboard_risky
+        )
         if elevated_risk:
             self.profile_badge.remove_css_class("status-pill")
             self.profile_badge.add_css_class("warning-pill")
@@ -913,6 +1108,18 @@ class SafeBoxGUI:
         try:
             if host_mode and self.chk_share.get_active():
                 self.chk_share.set_active(False)
+            if (
+                host_mode
+                and hasattr(self, "chk_experimental_writable")
+                and self.chk_experimental_writable.get_active()
+            ):
+                self.chk_experimental_writable.set_active(False)
+            if (
+                host_mode
+                and hasattr(self, "chk_experimental_sudo")
+                and self.chk_experimental_sudo.get_active()
+            ):
+                self.chk_experimental_sudo.set_active(False)
         finally:
             self._updating_settings = False
         self.chk_share.set_sensitive(not host_mode)
@@ -924,6 +1131,38 @@ class SafeBoxGUI:
                 else "shared_folder_description",
             )
         )
+        if hasattr(self, "chk_experimental_writable"):
+            self.chk_experimental_writable.set_sensitive(not host_mode)
+            self.chk_experimental_writable.set_subtitle(
+                translate(
+                    self.language,
+                    "experimental_writable_rootfs_host_disabled"
+                    if host_mode
+                    else "experimental_writable_rootfs_description",
+                )
+            )
+        if hasattr(self, "chk_experimental_sudo"):
+            self.chk_experimental_sudo.set_sensitive(not host_mode)
+            self.chk_experimental_sudo.set_subtitle(
+                translate(
+                    self.language,
+                    "experimental_sudo_host_disabled"
+                    if host_mode
+                    else "experimental_sudo_description",
+                )
+            )
+        if hasattr(self, "clipboard_combo"):
+            clip_mode = self._current_clipboard_mode()
+            clip_risky = clip_mode in ("guest_to_host", "bidirectional")
+            if clip_mode == "off":
+                clip_desc_key = "clipboard_description_off"
+            elif clip_mode == "host_to_guest":
+                clip_desc_key = "clipboard_description_host_to_guest"
+            else:
+                clip_desc_key = "clipboard_description_risky"
+            self.clipboard_combo.set_subtitle(translate(self.language, clip_desc_key))
+            if hasattr(self, "clipboard_warning_badge"):
+                self.clipboard_warning_badge.set_visible(clip_risky)
         self.sandbox_mode_combo.set_subtitle(
             translate(
                 self.language,
@@ -999,7 +1238,36 @@ class SafeBoxGUI:
         else:
             combo.set_subtitle("")
 
+    def _update_memory_hint(self):
+        combo = getattr(self, "ram_combo", None)
+        if combo is None:
+            return
+        ram_text = self._combo_value(combo)
+        selected_gib = None
+        if ram_text:
+            try:
+                selected_gib = int(ram_text.split()[0])
+            except (ValueError, IndexError):
+                selected_gib = None
+        total_gib = (
+            ram_limit_exceeds_safe_headroom(selected_gib)
+            if selected_gib is not None
+            else None
+        )
+        if total_gib is not None and selected_gib is not None:
+            combo.set_subtitle(
+                translate(
+                    self.language,
+                    "memory_high_warning",
+                    selected=selected_gib,
+                    total=total_gib,
+                )
+            )
+        else:
+            combo.set_subtitle(translate(self.language, "memory_description"))
+
     def _on_resource_setting_changed(self, *_args):
+        self._update_memory_hint()
         self._update_resolution_hint()
         if not self._updating_settings:
             self._save_user_settings()
@@ -1036,6 +1304,8 @@ class SafeBoxGUI:
             child = self.pages.get_child_by_name(key)
             self.pages.get_page(child).set_title(translate(self.language, key))
         self._refresh_settings_choices()
+        self._update_memory_hint()
+        self._update_resolution_hint()
         self._update_permission_availability()
         self._update_status_labels()
         self._update_resource_monitor(self._status_data, resample_cpu=False)
@@ -1144,16 +1414,6 @@ class SafeBoxGUI:
             or self._busy_installing
             or self._busy_stopping
         )
-        self.btn_stop.set_visible(running)
-        self.btn_stop.set_sensitive(running and not self._busy_stopping)
-        self.btn_stop.set_label(
-            translate(
-                self.language,
-                "stopping_sandbox"
-                if self._busy_stopping
-                else ("recover_sandbox" if unresponsive else "stop_sandbox"),
-            )
-        )
         self.btn_install_rootfs.set_visible(not host_mode and not rootfs_ready)
         self.btn_install_rootfs.set_sensitive(
             not busy and not status.get("running") and not host_mode
@@ -1165,23 +1425,30 @@ class SafeBoxGUI:
             )
         )
         if self._busy_installing:
+            self.btn_start.remove_css_class("destructive-action")
+            self.btn_start.add_css_class("suggested-action")
             self.btn_start.set_sensitive(False)
             self.btn_start.set_label(translate(self.language, "installing_rootfs"))
-        elif status.get("running"):
-            self.btn_start.set_sensitive(False)
-            self.btn_start.set_label(translate(self.language, "status_running"))
-        elif self._busy_starting:
-            self.btn_start.set_sensitive(False)
-            self.btn_start.set_label(translate(self.language, "starting"))
+        elif running or self._busy_starting:
+            self.btn_start.remove_css_class("suggested-action")
+            self.btn_start.add_css_class("destructive-action")
+            self.btn_start.set_sensitive(not self._busy_stopping)
+            self.btn_start.set_label(translate(self.language, "stop"))
         elif self._busy_stopping:
+            self.btn_start.remove_css_class("suggested-action")
+            self.btn_start.add_css_class("destructive-action")
             self.btn_start.set_sensitive(False)
-            self.btn_start.set_label(translate(self.language, "stopping_sandbox"))
+            self.btn_start.set_label(translate(self.language, "stop"))
         elif (host_mode and not host_mode_ready) or (
             not host_mode and not rootfs_ready
         ):
+            self.btn_start.remove_css_class("destructive-action")
+            self.btn_start.add_css_class("suggested-action")
             self.btn_start.set_sensitive(False)
             self.btn_start.set_label(translate(self.language, "start"))
         else:
+            self.btn_start.remove_css_class("destructive-action")
+            self.btn_start.add_css_class("suggested-action")
             self.btn_start.set_sensitive(True)
             self.btn_start.set_label(translate(self.language, "start"))
         self.btn_import_file.set_label(
@@ -1265,9 +1532,72 @@ class SafeBoxGUI:
         else:
             self.cpu_usage_value.set_text(translate(self.language, "resource_sampling"))
 
+    def _on_primary_action_clicked(self, widget):
+        running = bool(getattr(self, "_status_data", {}).get("running"))
+        if running or self._busy_starting:
+            self._stop_sandbox(widget)
+        else:
+            self.on_start_sandbox(widget)
+
+    def _stop_clipboard_bridge(self, log_stop=False):
+        bridge = getattr(self, "_clipboard_bridge", None)
+        self._clipboard_bridge = None
+        if bridge is not None:
+            bridge.stop()
+            if log_stop:
+                self.append_log(translate(self.language, "clipboard_bridge_stopped"))
+
+    def _sync_clipboard_bridge(self, status):
+        running = isinstance(status, dict) and status.get("running") is True
+        mode = self._current_clipboard_mode()
+        if not running or mode == "off":
+            self._stop_clipboard_bridge(log_stop=getattr(self, "_clipboard_bridge", None) is not None)
+            return
+        guest_display = status.get("display")
+        if not guest_display:
+            return
+        current = getattr(self, "_clipboard_bridge", None)
+        if (
+            current is not None
+            and current.mode == mode
+            and current.guest_display == guest_display
+        ):
+            return
+        self._stop_clipboard_bridge()
+        tool_name, tool_path = detect_clipboard_tool()
+        if not tool_name or not tool_path:
+            if not getattr(self, "_clipboard_missing_warned", False):
+                self._clipboard_missing_warned = True
+                self.append_log(
+                    translate(self.language, "clipboard_tool_missing"),
+                    is_error=True,
+                )
+            return
+        guest_xauth = os.path.join(get_runtime_dir(), "Xauthority")
+        bridge = TextClipboardBridge(
+            mode=mode,
+            guest_display=guest_display,
+            guest_xauthority=guest_xauth if os.path.isfile(guest_xauth) else None,
+            tool_name=tool_name,
+            tool_path=tool_path,
+        )
+        if bridge.start():
+            self._clipboard_bridge = bridge
+            self.append_log(
+                translate(
+                    self.language,
+                    "clipboard_bridge_started",
+                    mode=translate(self.language, f"clipboard_mode_{mode}"),
+                    tool=tool_name,
+                    display=guest_display,
+                )
+            )
+
     def _stop_sandbox(self, *_args):
         if self._busy_stopping:
             return
+        self._stop_requested = True
+        self._stop_clipboard_bridge(log_stop=getattr(self, "_clipboard_bridge", None) is not None)
         core_bin = resolve_bin("safebox-core")
         if not os.path.isfile(core_bin) or not os.access(core_bin, os.X_OK):
             self.append_log(translate(self.language, "core_binary_missing"), is_error=True)
@@ -1277,6 +1607,7 @@ class SafeBoxGUI:
         self._update_status_labels()
         self._schedule_status_poll(ACTIVE_POLL_INTERVAL_SECONDS)
         self.append_log(translate(self.language, "stopping_sandbox"))
+        pending_proc = getattr(self, "_sandbox_proc", None)
 
         def stop_thread():
             rc, out, err = 1, "", ""
@@ -1289,6 +1620,11 @@ class SafeBoxGUI:
                     check=False,
                 )
                 rc, out, err = result.returncode, result.stdout, result.stderr
+                if pending_proc is not None and pending_proc.poll() is None:
+                    try:
+                        pending_proc.terminate()
+                    except OSError:
+                        pass
             except Exception as error:
                 err = str(error)
             finally:
@@ -1299,6 +1635,9 @@ class SafeBoxGUI:
     def _finish_stop_sandbox(self, exit_code, stdout, stderr):
         self._busy_stopping = False
         if exit_code == 0:
+            self._busy_starting = False
+            self._busy_importing = False
+            self._sandbox_proc = None
             message = (
                 "sandbox_already_stopped"
                 if "No active SafeBox session." in stdout
@@ -1414,6 +1753,7 @@ class SafeBoxGUI:
     def _on_window_close_request(self, *_args):
         self._closing = True
         self._cancel_status_poll()
+        self._stop_clipboard_bridge()
         return False
 
     def _schedule_status_poll(self, interval_secs=None):
@@ -1458,6 +1798,7 @@ class SafeBoxGUI:
         self._status_data = status or {}
         self._status_diagnostic = diagnostic
         self._advance_watchdog_state(self._status_data)
+        self._sync_clipboard_bridge(self._status_data)
         self._update_status_labels()
         self._update_resource_monitor(self._status_data)
         if (
@@ -1908,8 +2249,43 @@ class SafeBoxGUI:
             parse_cpu_list_fn=_cpu_list_count,
         )
 
+    def _show_profile_required_dialog(self):
+        title = translate(self.language, "profile_required_title")
+        body = translate(self.language, "profile_required_body")
+        if hasattr(self, "Adw") and hasattr(self.Adw, "AlertDialog"):
+            dialog = self.Adw.AlertDialog.new(title, body)
+            dialog.add_response("close", translate(self.language, "close"))
+            dialog.set_default_response("close")
+            dialog.set_close_response("close")
+            dialog.present(self.window)
+            return
+        if hasattr(self, "Adw") and hasattr(self.Adw, "MessageDialog"):
+            dialog = self.Adw.MessageDialog.new(self.window, title, body)
+            dialog.add_response("close", translate(self.language, "close"))
+            dialog.set_default_response("close")
+            dialog.set_close_response("close")
+            dialog.present()
+            return
+        if hasattr(self, "Gtk") and hasattr(self.Gtk, "MessageDialog"):
+            dialog = self.Gtk.MessageDialog(
+                transient_for=getattr(self, "window", None),
+                modal=True,
+                message_type=self.Gtk.MessageType.WARNING,
+                buttons=self.Gtk.ButtonsType.CLOSE,
+                text=title,
+                secondary_text=body,
+            )
+            dialog.connect("response", lambda d, _r: d.destroy())
+            dialog.present()
+
     def on_start_sandbox(self, widget, import_file=None):
         if self._busy_starting or self._busy_installing or self._busy_stopping:
+            return
+        if getattr(self, "selected_profile", None) is None:
+            self.append_log(
+                translate(self.language, "profile_required_log"), is_error=True
+            )
+            self._show_profile_required_dialog()
             return
         ram_text = self._combo_value(self.ram_combo)
         cpu_text = str(int(self.cpu_combo.get_value()))
@@ -1938,14 +2314,33 @@ class SafeBoxGUI:
         desktop_environment = DESKTOP_ENVIRONMENTS[
             self.desktop_environment_combo.get_selected()
         ]
+        experimental_writable = (
+            sandbox_mode == "rootfs"
+            and hasattr(self, "chk_experimental_writable")
+            and self.chk_experimental_writable.get_active()
+        )
+        experimental_sudo = (
+            sandbox_mode == "rootfs"
+            and hasattr(self, "chk_experimental_sudo")
+            and self.chk_experimental_sudo.get_active()
+        )
 
-        self.btn_start.set_sensitive(False)
         self.btn_import_file.set_sensitive(False)
+        self._stop_requested = False
         self._busy_starting = True
         self._busy_importing = bool(import_file)
+        self._clipboard_missing_warned = False
         self._last_idle_fingerprint = None
         self._update_status_labels()
         self._schedule_status_poll(ACTIVE_POLL_INTERVAL_SECONDS)
+        if self._current_clipboard_mode() != "off":
+            tool_name, _tool_path = detect_clipboard_tool()
+            if not tool_name:
+                self._clipboard_missing_warned = True
+                self.append_log(
+                    translate(self.language, "clipboard_tool_missing"),
+                    is_error=True,
+                )
         self.append_log(
             translate(
                 self.language,
@@ -1969,14 +2364,22 @@ class SafeBoxGUI:
                 sandbox_mode,
                 "--desktop",
                 desktop_environment,
-                ram,
-                cpu,
-                res,
-                share,
-                audio,
-                net,
-                seccomp,
             ]
+            if experimental_writable:
+                cmd.append("--experimental-writable")
+            if experimental_sudo:
+                cmd.append("--experimental-sudo")
+            cmd.extend(
+                [
+                    ram,
+                    cpu,
+                    res,
+                    share,
+                    audio,
+                    net,
+                    seccomp,
+                ]
+            )
             if import_file:
                 cmd.extend(["--import-file", import_file])
 
@@ -2004,6 +2407,7 @@ class SafeBoxGUI:
                     bufsize=1,
                     env=launch_env,
                 )
+                self._sandbox_proc = proc
                 readers = [
                     threading.Thread(
                         target=forward_output,
@@ -2034,9 +2438,26 @@ class SafeBoxGUI:
         threading.Thread(target=run_thread, daemon=True).start()
 
     def on_sandbox_finished(self, returncode):
+        self._sandbox_proc = None
+        self._stop_clipboard_bridge(
+            log_stop=getattr(self, "_clipboard_bridge", None) is not None
+        )
+        stop_requested = bool(getattr(self, "_stop_requested", False))
+        self._stop_requested = False
+        if stop_requested and returncode in (0, 143, -15, 130):
+            self._busy_starting = False
+            self._busy_importing = False
+            self._busy_stopping = False
+            self.btn_start.set_sensitive(True)
+            self.btn_start.set_label(translate(self.language, "start"))
+            self._update_status_labels()
+            self.append_log(translate(self.language, "sandbox_stopped_by_user_log"))
+            self.refresh_status()
+            return
         if returncode == 0:
             self._busy_starting = False
             self._busy_importing = False
+            self._busy_stopping = False
             self.btn_start.set_sensitive(True)
             self.btn_start.set_label(translate(self.language, "start"))
             self.append_log(translate(self.language, "sandbox_closed_log"))
@@ -2046,6 +2467,7 @@ class SafeBoxGUI:
         if returncode == 106:
             self._busy_starting = False
             self._busy_importing = False
+            self._busy_stopping = False
             self.btn_start.set_sensitive(True)
             self.btn_start.set_label(translate(self.language, "start"))
             self.append_log(translate(self.language, "sandbox_already_running_log"))
@@ -2055,6 +2477,7 @@ class SafeBoxGUI:
         if returncode == 105:
             self._busy_starting = False
             self._busy_importing = False
+            self._busy_stopping = False
             if not has_bundled_rootfs_squashfs():
                 self._update_status_labels()
                 self.append_log(
@@ -2351,6 +2774,8 @@ class SafeBoxGUI:
 
 def main():
     global _GTK, GLib
+    os.environ.setdefault("NO_AT_BRIDGE", "1")
+    os.environ.setdefault("GSK_RENDERER", "cairo")
     import gi
 
     gi.require_version("Gtk", "4.0")

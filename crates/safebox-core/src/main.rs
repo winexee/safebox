@@ -29,6 +29,8 @@ fn print_help() {
          \x20 --mode <host|rootfs> Varsayılan host modu veya izole RootFS modu\n\
          \x20 --desktop <ad>      auto, openbox, icewm veya xfce (varsayılan: xfce)\n\
          \x20 --import-file <yol> Tek bir dosyanın salt okunur, geçici kopyasını aktar (en fazla 256 MiB)\n\
+         \x20 --experimental-writable Geçici yazılabilir sistem katmanı (OverlayFS, yalnızca rootfs modu, kapanınca sıfırlanır)\n\
+         \x20 --experimental-sudo Deneysel yükseltilmiş yetki / uid=0 (yalnızca rootfs modu)\n\
          \x20 --rootfs <YOL>      Varsayılan /var/lib/safebox/rootfs yerine özel RootFS yolu kullan (test amaçlı)\n\
          \x20 --share-dir <YOL>   Varsayılan paylaşım/varlık dizini yerine özel dizin kullan\n\
          \x20 -h, --help          Yardım metnini göster\n\

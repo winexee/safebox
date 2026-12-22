@@ -187,52 +187,109 @@ def main():
                 gui.language_combo.set_selected(0)
                 assert gui.language == "tr"
                 assert gui.btn_start.get_label() == safebox_gui_state.translate("tr", "start")
-                assert gui.active_profile_name == expected_profile
+                # At startup, no security profile is pre-selected until the user chooses one.
+                assert gui.selected_profile is None
+                assert gui.active_profile_name is None
                 assert (
-                    safebox_gui_state.translate("tr", f"active_profile_{expected_profile}")
+                    safebox_gui_state.translate("tr", "active_profile_none")
                     in gui.profile_badge.get_text()
                 )
+                assert gui.profile_combo.get_selected() == 0
+                assert gui.profile_combo.get_model().get_string(0) == "—"
                 # Verify injected persisted permissions were discarded (session-only defaults).
                 assert not gui.chk_net.get_active()
                 assert not gui.chk_audio.get_active()
                 assert not gui.chk_share.get_active()
+                assert not gui.chk_experimental_writable.get_active()
+                assert not gui.chk_experimental_sudo.get_active()
                 assert gui.chk_seccomp.get_active()
+                assert gui.clipboard_combo.get_selected() == 0
+                assert not gui.clipboard_warning_badge.get_visible()
+                assert "RAM" in (gui.ram_combo.get_subtitle() or "")
+                assert "tmpfs" in (gui.ram_combo.get_subtitle() or "")
 
-                # Verify profile_combo has exactly 3 real profiles (no placeholder) and stays synced.
+                # Verify 4-mode clipboard sharing dropdown and risky-mode warning badge.
+                clip_model = gui.clipboard_combo.get_model()
+                assert clip_model.get_n_items() == 4, clip_model.get_n_items()
+                gui.clipboard_combo.set_selected(2)
+                assert gui.clipboard_warning_badge.get_visible()
+                gui.clipboard_combo.set_selected(3)
+                assert gui.clipboard_warning_badge.get_visible()
+                gui.clipboard_combo.set_selected(1)
+                assert not gui.clipboard_warning_badge.get_visible()
+                gui.clipboard_combo.set_selected(0)
+                assert not gui.clipboard_warning_badge.get_visible()
+
+                # Verify profile_combo has unselected sentinel before choice, no verbose placeholder.
                 profile_model = gui.profile_combo.get_model()
-                assert profile_model.get_n_items() == 3, profile_model.get_n_items()
-                profile_labels = [profile_model.get_string(i) for i in range(3)]
+                assert profile_model.get_n_items() == 4, profile_model.get_n_items()
+                profile_labels = [profile_model.get_string(i) for i in range(4)]
                 for forbidden in ("Profil seçin", "Choose a profile"):
                     assert all(forbidden not in label for label in profile_labels), profile_labels
-                assert (
-                    gui.profile_combo.get_selected()
-                    == safebox_gui_state.SECURITY_PROFILES.index(expected_profile)
-                )
                 desktop_model = gui.desktop_environment_combo.get_model()
                 assert desktop_model.get_n_items() == 1, desktop_model.get_n_items()
                 assert desktop_model.get_string(0) == "XFCE", desktop_model.get_string(0)
                 assert gui.desktop_environment_combo.get_selected() == 0
                 assert gui.host_mode_notice.get_visible() == (expected_mode == "host")
 
-                # Verify profile switching via profile_combo and custom seccomp warning badge.
-                gui.profile_combo.set_selected(0)
-                assert gui.active_profile_name == "strict", gui.active_profile_name
-                assert gui.profile_combo.get_selected() == 0
-                assert not gui.host_mode_notice.get_visible()
-                gui.profile_combo.set_selected(2)
+                # Verify profile transitions None -> Geliştirici (3) -> Sıkı (1) -> Dengeli (2) on RootFS without GObject re-entrancy.
+                gui.clipboard_combo.set_selected(2)
+                gui.profile_combo.set_selected(3)
+                assert gui.selected_profile == "dev"
                 assert gui.active_profile_name == "dev", gui.active_profile_name
-                assert gui.profile_combo.get_selected() == 2
+                assert gui.profile_combo.get_model().get_n_items() == 4
+                assert gui.profile_combo.get_selected() == 3
+                assert gui.sandbox_mode_combo.get_selected() == 1
+                assert gui.chk_net.get_active()
+                assert gui.chk_audio.get_active()
+                assert gui.chk_experimental_writable.get_active()
+                assert not gui.chk_share.get_active()
+                assert not gui.chk_experimental_sudo.get_active()
+                assert gui.clipboard_combo.get_selected() == 0
+
                 gui.profile_combo.set_selected(1)
-                assert gui.active_profile_name == "balanced", gui.active_profile_name
+                assert gui.selected_profile == "strict"
+                assert gui.active_profile_name == "strict", gui.active_profile_name
                 assert gui.profile_combo.get_selected() == 1
-                assert gui.host_mode_notice.get_visible()
+                assert gui.sandbox_mode_combo.get_selected() == 1
+                assert not gui.chk_net.get_active()
+                assert not gui.chk_audio.get_active()
+                assert not gui.chk_share.get_active()
+                assert gui.clipboard_combo.get_selected() == 0
+                assert not gui.chk_experimental_writable.get_active()
+                assert not gui.chk_experimental_sudo.get_active()
+                assert not gui.host_mode_notice.get_visible()
+
+                gui.profile_combo.set_selected(2)
+                assert gui.selected_profile == "balanced"
+                assert gui.active_profile_name == "balanced", gui.active_profile_name
+                assert gui.profile_combo.get_selected() == 2
+                assert gui.sandbox_mode_combo.get_selected() == 1
+                assert gui.chk_net.get_active()
+                assert gui.chk_audio.get_active()
+                assert not gui.chk_share.get_active()
+                assert not gui.chk_experimental_writable.get_active()
+                assert not gui.chk_experimental_sudo.get_active()
+                assert gui.chk_share.get_sensitive()
+                assert gui.chk_experimental_writable.get_sensitive()
+                assert gui.chk_experimental_sudo.get_sensitive()
+                assert not gui.host_mode_notice.get_visible()
                 gui.chk_seccomp.set_active(False)
                 assert gui.active_profile_name == "custom"
                 assert gui.seccomp_warning_badge.get_visible()
                 gui.chk_seccomp.set_active(True)
                 assert not gui.seccomp_warning_badge.get_visible()
                 assert gui.active_profile_name == "balanced"
-                assert gui.profile_combo.get_selected() == 1
+                assert gui.profile_combo.get_selected() == 2
+
+                # Manual switch to Host (Fast Read-Only) mode must still lock share/OverlayFS/sudo fail-closed.
+                gui.sandbox_mode_combo.set_selected(0)
+                assert gui.host_mode_notice.get_visible()
+                assert not gui.chk_share.get_sensitive()
+                assert not gui.chk_experimental_writable.get_sensitive()
+                assert not gui.chk_experimental_sudo.get_sensitive()
+                gui.sandbox_mode_combo.set_selected(1)
+                assert not gui.host_mode_notice.get_visible()
 
                 # Verify RAM/CPU resource monitor updates (live values and fail-closed cgroup_error).
                 gui._update_resource_monitor(
@@ -260,19 +317,20 @@ def main():
                 assert gui.cpu_usage_value.get_text() == cgroup_unavail
                 gui._update_resource_monitor({"running": False})
 
-                # Verify start/stop button states across idle, busy, and running.
+                # Verify single dynamic Start/Stop button states across idle, starting, and running.
                 gui._status_data = {"running": True, "host_mode_ok": True, "rootfs_ok": True}
                 gui._update_status_labels()
-                assert gui.btn_stop.get_visible()
-                assert gui.btn_stop.get_sensitive()
+                assert gui.btn_start.get_sensitive()
+                assert gui.btn_start.get_label() == safebox_gui_state.translate("tr", "stop")
                 gui._status_data = {"running": False, "host_mode_ok": True, "rootfs_ok": True}
                 gui._busy_starting = True
                 gui._update_status_labels()
-                assert not gui.btn_start.get_sensitive()
-                assert not gui.btn_stop.get_visible()
+                assert gui.btn_start.get_sensitive()
+                assert gui.btn_start.get_label() == safebox_gui_state.translate("tr", "stop")
                 gui._busy_starting = False
                 gui._update_status_labels()
                 assert gui.btn_start.get_sensitive()
+                assert gui.btn_start.get_label() == safebox_gui_state.translate("tr", "start")
 
                 # Verify exit 107 error visibility in console buffer.
                 gui.on_sandbox_finished(107)
