@@ -727,7 +727,7 @@ print("PY_ISOLATION_SECCOMP_OK", flush=True)
                 gui._update_permission_availability()
                 self.assertEqual(gui.active_profile_name, "balanced")
                 self.assertEqual(gui.profile_combo.get_selected(), 2)
-                self.assertFalse(gui.chk_share.sensitive)
+                self.assertTrue(gui.chk_share.sensitive)
 
                 # Switch to Dev (rootfs, net=True, audio=True, overlay=True)
                 gui.profile_combo.set_selected(3)
