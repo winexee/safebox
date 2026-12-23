@@ -410,6 +410,7 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
     let xephyr_args = fs::read_to_string(trace_dir.join("xephyr_args")).unwrap();
     assert!(xephyr_args.contains("-nolisten tcp"));
     assert!(xephyr_args.contains("-noreset"));
+    assert!(xephyr_args.contains("-tst"));
     assert!(xephyr_args.contains("-resizeable"));
     assert!(
         xephyr_args.contains("-auth "),
@@ -425,8 +426,28 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
         "systemd_args={systemd_args}"
     );
     let bwrap_args = fs::read_to_string(trace_dir.join("bwrap_args")).unwrap();
-    assert!(bwrap_args.contains("--unshare-cgroup-try"));
-    assert!(bwrap_args.contains("--unshare-net"));
+    // Single-UID path uses --unshare-all (which implies user/ipc/pid/net/uts/cgroup-try)
+    // plus explicit --unshare-user and --cap-drop ALL, and must NOT emit --share-net when NET=0.
+    assert!(
+        bwrap_args.contains("--unshare-all"),
+        "single-UID NET=0 must use --unshare-all: {bwrap_args}"
+    );
+    assert!(
+        bwrap_args.contains("--unshare-user"),
+        "single-UID must pass --unshare-user: {bwrap_args}"
+    );
+    assert!(
+        bwrap_args.contains("--cap-drop ALL"),
+        "single-UID must drop all capabilities: {bwrap_args}"
+    );
+    assert!(
+        !bwrap_args.contains("--share-net"),
+        "NET=0 must not share network namespace: {bwrap_args}"
+    );
+    assert!(
+        !bwrap_args.contains("SAFEBOX_MULTI_UID"),
+        "normal single-UID run must not mix in multi-UID env: {bwrap_args}"
+    );
     assert!(bwrap_args.contains("--seccomp 7"));
     assert!(bwrap_args.contains("--info-fd 8"));
     assert!(
@@ -436,6 +457,25 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
     assert!(!xdg.join("safebox/safebox-core.pid").exists());
     assert!(!xdg.join("safebox/safebox-seccomp.bpf").exists());
     assert!(!xdg.join("safebox/Xauthority").exists());
+
+    // 1b. Verify NET=1 uses --unshare-all + --share-net (not --unshare-net)
+    let net_cmd = format!(
+        "\"{}\" --mode rootfs --rootfs \"{}\" --share-dir \"{}\" 2 2 1280x720 0 0 1 1",
+        bin.display(),
+        rootfs.display(),
+        share.display()
+    );
+    let out_net = run_in_bwrap(&[], &net_cmd);
+    assert_eq!(out_net.status.code(), Some(0));
+    let bwrap_net_args = fs::read_to_string(trace_dir.join("bwrap_args")).unwrap();
+    assert!(
+        bwrap_net_args.contains("--unshare-all") && bwrap_net_args.contains("--share-net"),
+        "NET=1 must use --unshare-all + --share-net: {bwrap_net_args}"
+    );
+    assert!(
+        !bwrap_net_args.contains("--unshare-net"),
+        "NET=1 must not emit --unshare-net: {bwrap_net_args}"
+    );
 
     // 2. Child bwrap stderr is forwarded live to safebox-core stderr.
     let out_bwrap_error = run_in_bwrap(&[("MOCK_BWRAP_FAIL", "1")], &base_cmd);
@@ -2417,5 +2457,363 @@ echo "WATCHDOG_NO_AUTOKILL_RECOVERY_OK"
         out.status.success() && stdout.contains("WATCHDOG_NO_AUTOKILL_RECOVERY_OK"),
         "watchdog recovery test failed ({:?}): stdout={stdout}\nstderr={stderr}",
         out.status.code()
+    );
+}
+
+#[test]
+fn multi_uid_bridge_fallback_and_fail_closed_matrix() {
+    let bin = bin_path();
+    let tmp = std::env::temp_dir().join(format!("safebox_multi_uid_mat_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let rt = tmp.join("rt");
+    let mock_bin = tmp.join("mock_bin");
+    fs::create_dir_all(&rt).unwrap();
+    fs::set_permissions(&rt, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(&mock_bin).unwrap();
+
+    let bwrap_json = rt.join("bwrap.json");
+    let fb_marker = tmp.join("fallback_ran");
+    let primary_marker = tmp.join("primary_ran");
+    let fb_script = tmp.join("fb.sh");
+    let primary_script = tmp.join("primary.sh");
+    make_executable(
+        &fb_script,
+        &format!(
+            "#!/bin/sh\necho FALLBACK_OK > \"{}\"\nexit 0\n",
+            fb_marker.display()
+        ),
+    );
+    make_executable(
+        &primary_script,
+        &format!(
+            "#!/bin/sh\necho PRIMARY_RAN > \"{}\"\nexit 42\n",
+            primary_marker.display()
+        ),
+    );
+
+    // Case A: Missing newuidmap/newgidmap -> SetupFallback invokes fallback command cleanly.
+    let _ = fs::remove_file(&fb_marker);
+    let out_missing = Command::new(&bin)
+        .args([
+            "--exec-bwrap",
+            bwrap_json.to_str().unwrap(),
+            "--multi-uid",
+            "100000:65536:100000:65536",
+            "--",
+            primary_script.to_str().unwrap(),
+            "--safebox-fallback",
+            fb_script.to_str().unwrap(),
+        ])
+        .env("SAFEBOX_ALLOW_PATH_OVERRIDE", "1")
+        .env("PATH", &mock_bin)
+        .output()
+        .unwrap();
+    // Note: if host has /usr/bin/newuidmap, SAFEBOX_ALLOW_PATH_OVERRIDE=1 checks PATH first,
+    // then falls back to /usr/bin. Only assert missing-tool text when /usr/bin/newuidmap is absent.
+    if !Path::new("/usr/bin/newuidmap").is_file() {
+        assert_eq!(out_missing.status.code(), Some(0));
+        assert!(
+            fb_marker.is_file(),
+            "fallback must run when newuidmap is missing"
+        );
+        let stderr = String::from_utf8_lossy(&out_missing.stderr);
+        assert!(stderr.contains("[UYARI]"), "stderr={stderr}");
+    }
+
+    // Case B: Failing newuidmap -> SetupFallback invokes fallback command and reaps child.
+    let _ = fs::remove_file(&fb_marker);
+    make_executable(
+        &mock_bin.join("newuidmap"),
+        "#!/bin/sh\necho 'uidmap denied' >&2\nexit 1\n",
+    );
+    make_executable(&mock_bin.join("newgidmap"), "#!/bin/sh\nexit 0\n");
+    let out_uid_fail = Command::new(&bin)
+        .args([
+            "--exec-bwrap",
+            bwrap_json.to_str().unwrap(),
+            "--multi-uid",
+            "100000:65536:100000:65536",
+            "--",
+            primary_script.to_str().unwrap(),
+            "--safebox-fallback",
+            fb_script.to_str().unwrap(),
+        ])
+        .env("SAFEBOX_ALLOW_PATH_OVERRIDE", "1")
+        .env("PATH", format!("{}:/usr/bin:/bin", mock_bin.display()))
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_uid_fail.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_uid_fail.stderr)
+    );
+    assert!(
+        fb_marker.is_file(),
+        "fallback must run when newuidmap or unshare fails"
+    );
+
+    // Case C: Failing newgidmap -> SetupFallback invokes fallback command.
+    let _ = fs::remove_file(&fb_marker);
+    make_executable(&mock_bin.join("newuidmap"), "#!/bin/sh\nexit 0\n");
+    make_executable(
+        &mock_bin.join("newgidmap"),
+        "#!/bin/sh\necho 'gidmap denied' >&2\nexit 1\n",
+    );
+    let out_gid_fail = Command::new(&bin)
+        .args([
+            "--exec-bwrap",
+            bwrap_json.to_str().unwrap(),
+            "--multi-uid",
+            "100000:65536:100000:65536",
+            "--",
+            primary_script.to_str().unwrap(),
+            "--safebox-fallback",
+            fb_script.to_str().unwrap(),
+        ])
+        .env("SAFEBOX_ALLOW_PATH_OVERRIDE", "1")
+        .env("PATH", format!("{}:/usr/bin:/bin", mock_bin.display()))
+        .output()
+        .unwrap();
+    assert_eq!(out_gid_fail.status.code(), Some(0));
+    assert!(
+        fb_marker.is_file(),
+        "fallback must run when newgidmap or unshare fails"
+    );
+
+    // Case D: Security violation (symlinked bwrap_json) -> FatalNoFallback; fallback MUST NOT run!
+    let _ = fs::remove_file(&fb_marker);
+    let _ = fs::remove_file(&bwrap_json);
+    let victim = tmp.join("victim.json");
+    fs::write(&victim, b"KEEP_INTACT").unwrap();
+    std::os::unix::fs::symlink(&victim, &bwrap_json).unwrap();
+    let out_sym = Command::new(&bin)
+        .args([
+            "--exec-bwrap",
+            bwrap_json.to_str().unwrap(),
+            "--multi-uid",
+            "100000:65536:100000:65536",
+            "--",
+            primary_script.to_str().unwrap(),
+            "--safebox-fallback",
+            fb_script.to_str().unwrap(),
+        ])
+        .env("SAFEBOX_ALLOW_PATH_OVERRIDE", "1")
+        .env("PATH", format!("{}:/usr/bin:/bin", mock_bin.display()))
+        .output()
+        .unwrap();
+    assert_eq!(out_sym.status.code(), Some(1));
+    assert!(
+        !fb_marker.is_file(),
+        "security violation (symlinked bwrap_json) must NOT fall back"
+    );
+    assert_eq!(fs::read(&victim).unwrap(), b"KEEP_INTACT");
+
+    // Case E: Security violation (0644 loose seccomp_bpf) -> FatalNoFallback; fallback MUST NOT run!
+    let _ = fs::remove_file(&bwrap_json);
+    let _ = fs::remove_file(&fb_marker);
+    let loose_bpf = rt.join("loose.bpf");
+    fs::write(&loose_bpf, b"dummy").unwrap();
+    fs::set_permissions(&loose_bpf, fs::Permissions::from_mode(0o644)).unwrap();
+    let out_loose = Command::new(&bin)
+        .args([
+            "--exec-bwrap",
+            bwrap_json.to_str().unwrap(),
+            "--seccomp-bpf",
+            loose_bpf.to_str().unwrap(),
+            "--multi-uid",
+            "100000:65536:100000:65536",
+            "--",
+            primary_script.to_str().unwrap(),
+            "--safebox-fallback",
+            fb_script.to_str().unwrap(),
+        ])
+        .env("SAFEBOX_ALLOW_PATH_OVERRIDE", "1")
+        .env("PATH", format!("{}:/usr/bin:/bin", mock_bin.display()))
+        .output()
+        .unwrap();
+    assert_eq!(out_loose.status.code(), Some(1));
+    assert!(
+        !fb_marker.is_file(),
+        "security violation (0644 seccomp_bpf) must NOT fall back"
+    );
+
+    // Case F: Live multi-UID userns + real bwrap failure propagation (must NOT trigger fallback)
+    // when host actually provides newuidmap/newgidmap + /etc/subuid + /etc/subgid.
+    let has_real_uidmap =
+        Path::new("/usr/bin/newuidmap").is_file() && Path::new("/usr/bin/newgidmap").is_file();
+    if has_real_uidmap {
+        let _ = fs::remove_file(&fb_marker);
+        let _ = fs::remove_file(&primary_marker);
+        let out_live = Command::new(&bin)
+            .args([
+                "--exec-bwrap",
+                bwrap_json.to_str().unwrap(),
+                "--multi-uid",
+                "100000:65536:100000:65536",
+                "--",
+                primary_script.to_str().unwrap(),
+                "--safebox-fallback",
+                fb_script.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        if primary_marker.is_file() {
+            assert_eq!(
+                out_live.status.code(),
+                Some(42),
+                "real child exit code must propagate without fallback"
+            );
+            assert!(
+                !fb_marker.is_file(),
+                "real child failure must NOT trigger single-UID fallback"
+            );
+        } else {
+            eprintln!(
+                "SKIPPED: live multi-UID execution fell back (likely subuid/AppArmor restriction): {}",
+                String::from_utf8_lossy(&out_live.stderr)
+            );
+        }
+    } else {
+        eprintln!("SKIPPED: live newuidmap/newgidmap test (uidmap package not installed on host)");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn real_bwrap_namespaces_cgroup_net_and_socket_domains() {
+    let require_bwrap = std::env::var_os("SAFEBOX_REQUIRE_SECCOMP_BWRAP").is_some();
+    let bwrap = find_in_host_path("bwrap").unwrap_or_else(|| PathBuf::from("/usr/bin/bwrap"));
+    let probe = Command::new(&bwrap)
+        .args([
+            "--unshare-all",
+            "--unshare-user",
+            "--cap-drop",
+            "ALL",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "/bin/true",
+        ])
+        .output();
+    match probe {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            eprintln!(
+                "SKIPPED: single-level bwrap probe unavailable: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!require_bwrap, "CI requires working bwrap --unshare-all");
+            return;
+        }
+        Err(_) => {
+            eprintln!("SKIPPED: bwrap binary unavailable");
+            assert!(!require_bwrap, "CI requires bwrap");
+            return;
+        }
+    }
+
+    let host_net_ns = fs::read_link("/proc/self/ns/net").unwrap();
+    let host_pid_ns = fs::read_link("/proc/self/ns/pid").unwrap();
+    let host_cgroup_ns = fs::read_link("/proc/self/ns/cgroup").ok();
+
+    let inspect_py = concat!(
+        "import os, socket\n",
+        "st = dict(line.split(':', 1) for line in open('/proc/self/status') if ':' in line)\n",
+        "print('NET_NS=' + os.readlink('/proc/self/ns/net'))\n",
+        "print('PID_NS=' + os.readlink('/proc/self/ns/pid'))\n",
+        "print('CGROUP_NS=' + (os.readlink('/proc/self/ns/cgroup') if os.path.exists('/proc/self/ns/cgroup') else 'NONE'))\n",
+        "print('CAPEFF=' + st['CapEff'].strip())\n",
+        "for fam in (socket.AF_UNIX, socket.AF_INET, socket.AF_INET6, socket.AF_NETLINK):\n",
+        "    s = socket.socket(fam, socket.SOCK_DGRAM)\n",
+        "    s.close()\n",
+        "print('SOCKETS_OK=1')\n",
+    );
+
+    // 1. NET=0: --unshare-all --unshare-user --cap-drop ALL isolates net, pid, and cgroup namespaces.
+    let out_net_off = Command::new(&bwrap)
+        .args([
+            "--unshare-all",
+            "--unshare-user",
+            "--cap-drop",
+            "ALL",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "python3",
+            "-c",
+            inspect_py,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_net_off.status.success(),
+        "bwrap NET=0 failed: {}",
+        String::from_utf8_lossy(&out_net_off.stderr)
+    );
+    let net_off_str = String::from_utf8_lossy(&out_net_off.stdout);
+    assert!(
+        net_off_str.contains("CAPEFF=0000000000000000"),
+        "{net_off_str}"
+    );
+    assert!(net_off_str.contains("SOCKETS_OK=1"), "{net_off_str}");
+    assert!(
+        !net_off_str.contains(&format!("NET_NS={}", host_net_ns.display())),
+        "NET=0 must isolate network namespace: {net_off_str}"
+    );
+    assert!(
+        !net_off_str.contains(&format!("PID_NS={}", host_pid_ns.display())),
+        "PID namespace must be isolated: {net_off_str}"
+    );
+    if let Some(host_cg) = &host_cgroup_ns {
+        assert!(
+            !net_off_str.contains(&format!("CGROUP_NS={}", host_cg.display())),
+            "--unshare-all must isolate cgroup namespace when supported: {net_off_str}"
+        );
+    }
+
+    // 2. NET=1: --unshare-all --unshare-user --share-net shares host net ns while still isolating pid/cgroup.
+    let out_net_on = Command::new(&bwrap)
+        .args([
+            "--unshare-all",
+            "--unshare-user",
+            "--share-net",
+            "--cap-drop",
+            "ALL",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "python3",
+            "-c",
+            inspect_py,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_net_on.status.success(),
+        "bwrap NET=1 failed: {}",
+        String::from_utf8_lossy(&out_net_on.stderr)
+    );
+    let net_on_str = String::from_utf8_lossy(&out_net_on.stdout);
+    assert!(
+        net_on_str.contains(&format!("NET_NS={}", host_net_ns.display())),
+        "NET=1 (--share-net) must share host network namespace: {net_on_str}"
+    );
+    assert!(
+        !net_on_str.contains(&format!("PID_NS={}", host_pid_ns.display())),
+        "PID namespace must remain isolated under NET=1: {net_on_str}"
     );
 }

@@ -726,6 +726,56 @@ fn exec_bwrap_direct(bwrap_json: &Path, seccomp_bpf: Option<&Path>, cmd: &[Strin
     1
 }
 
+const IDMAP_HELPER_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum MultiUidExecError {
+    /// Setup-phase failure (missing uidmap, AppArmor userns denial, newuidmap/newgidmap
+    /// failure/timeout, or setresuid/setresgid failure) where falling back to single-UID is safe.
+    SetupFallback(String),
+    /// Security/runtime validation failure (e.g. symlinked bwrap_json or loose seccomp_bpf)
+    /// that must fail closed and never silently fall back.
+    FatalNoFallback(String),
+}
+
+fn validate_bridge_inputs(bwrap_json: &Path, seccomp_bpf: Option<&Path>) -> Result<(), String> {
+    if let Some(parent) = bwrap_json.parent().filter(|p| !p.as_os_str().is_empty()) {
+        sys::ensure_secure_dir(parent).map_err(|e| {
+            format!(
+                "bwrap çalışma zamanı dizini güvenli değil ({}): {e}",
+                parent.display()
+            )
+        })?;
+    }
+    let _json_check = sys::open_secure_write_truncate(bwrap_json).map_err(|e| {
+        format!(
+            "bwrap json dosyası açılamadı ({}): {e}",
+            bwrap_json.display()
+        )
+    })?;
+    if let Some(bpf_path) = seccomp_bpf {
+        if let Some(parent) = bpf_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            sys::validate_existing_dir_for_read_for_uid(parent, sys::current_euid())
+                .map_err(|e| format!("Seccomp dizini güvenli değil ({}): {e}", parent.display()))?;
+        }
+        match sys::open_secure_read_for_uid(bpf_path, sys::current_euid(), Some(0o600)) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(format!(
+                    "Seccomp BPF dosyası bulunamadı ({})",
+                    bpf_path.display()
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Seccomp BPF dosyası güvenli biçimde açılamadı ({}): {e}",
+                    bpf_path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_idmap_helper(
     tool: &Path,
     child_pid: i32,
@@ -733,7 +783,7 @@ fn run_idmap_helper(
     sub_start: u32,
     count: u32,
 ) -> Result<(), String> {
-    let out = Command::new(tool)
+    let mut child = Command::new(tool)
         .args([
             child_pid.to_string(),
             "0".to_string(),
@@ -745,8 +795,22 @@ fn run_idmap_helper(
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .map_err(|e| format!("{} çalıştırılamadı: {e}", tool.display()))?;
+
+    if !wait_child_briefly(&mut child, IDMAP_HELPER_TIMEOUT) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "{} zaman aşımına uğradı ({}s)",
+            tool.display(),
+            IDMAP_HELPER_TIMEOUT.as_secs()
+        ));
+    }
+
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("{} sonucu okunamadı: {e}", tool.display()))?;
     if out.status.success() {
         Ok(())
     } else {
@@ -760,102 +824,142 @@ fn run_idmap_helper(
     }
 }
 
+fn terminate_and_reap_child(pid: i32) {
+    if pid > 0 {
+        sys::send_sigkill(pid as u32);
+        let _ = sys::wait_child_exit_code(pid);
+    }
+}
+
 fn try_exec_multi_uid_bwrap(
     spec: MultiUidSpec,
     bwrap_json: &Path,
     seccomp_bpf: Option<&Path>,
     cmd: &[String],
-) -> Result<i32, String> {
-    let newuidmap =
-        find_in_path("newuidmap").ok_or_else(|| "newuidmap ikilisi bulunamadı".to_string())?;
-    let newgidmap =
-        find_in_path("newgidmap").ok_or_else(|| "newgidmap ikilisi bulunamadı".to_string())?;
+) -> Result<i32, MultiUidExecError> {
+    // Fail closed on symlink/FIFO/permission tampering BEFORE attempting multi-UID or fallback.
+    validate_bridge_inputs(bwrap_json, seccomp_bpf).map_err(MultiUidExecError::FatalNoFallback)?;
+
+    let newuidmap = find_in_path("newuidmap")
+        .ok_or_else(|| MultiUidExecError::SetupFallback("newuidmap ikilisi bulunamadı".into()))?;
+    let newgidmap = find_in_path("newgidmap")
+        .ok_or_else(|| MultiUidExecError::SetupFallback("newgidmap ikilisi bulunamadı".into()))?;
     let count = spec.mapped_count();
     let host_uid = sys::current_uid();
     let host_gid = sys::current_gid();
+    let parent_pid = process::id() as i32;
 
-    let (ready_r, ready_w) =
-        sys::create_cloexec_pipe().map_err(|e| format!("ready pipe oluşturulamadı: {e}"))?;
-    let (done_r, done_w) = match sys::create_cloexec_pipe() {
-        Ok(fds) => fds,
-        Err(e) => {
-            sys::close_fd(ready_r);
-            sys::close_fd(ready_w);
-            return Err(format!("done pipe oluşturulamadı: {e}"));
-        }
-    };
+    let (ready_r_raw, ready_w_raw) = sys::create_cloexec_pipe()
+        .map_err(|e| MultiUidExecError::SetupFallback(format!("ready pipe oluşturulamadı: {e}")))?;
+    let ready_r = sys::OwnedFd::new(ready_r_raw);
+    let ready_w = sys::OwnedFd::new(ready_w_raw);
 
-    let pid = match sys::fork_process() {
-        Ok(p) => p,
-        Err(e) => {
-            sys::close_fd(ready_r);
-            sys::close_fd(ready_w);
-            sys::close_fd(done_r);
-            sys::close_fd(done_w);
-            return Err(format!("fork başarısız: {e}"));
-        }
-    };
+    let (done_r_raw, done_w_raw) = sys::create_cloexec_pipe()
+        .map_err(|e| MultiUidExecError::SetupFallback(format!("done pipe oluşturulamadı: {e}")))?;
+    let done_r = sys::OwnedFd::new(done_r_raw);
+    let done_w = sys::OwnedFd::new(done_w_raw);
+
+    let (post_r_raw, post_w_raw) = sys::create_cloexec_pipe()
+        .map_err(|e| MultiUidExecError::SetupFallback(format!("post pipe oluşturulamadı: {e}")))?;
+    let post_r = sys::OwnedFd::new(post_r_raw);
+    let post_w = sys::OwnedFd::new(post_w_raw);
+
+    let pid = sys::fork_process()
+        .map_err(|e| MultiUidExecError::SetupFallback(format!("fork başarısız: {e}")))?;
 
     if pid == 0 {
-        sys::close_fd(ready_r);
-        sys::close_fd(done_w);
+        drop(ready_r);
+        drop(done_w);
+        drop(post_r);
+        if sys::set_pdeathsig_sigkill(parent_pid).is_err() {
+            process::exit(1);
+        }
         if sys::unshare_userns().is_err() {
-            let _ = sys::write_fd_byte(ready_w, b'E');
-            sys::close_fd(ready_w);
-            sys::close_fd(done_r);
+            let _ = sys::write_fd_byte(ready_w.raw(), b'E');
+            drop(ready_w);
+            drop(done_r);
+            drop(post_w);
             process::exit(1);
         }
-        if sys::write_fd_byte(ready_w, b'R').is_err() {
-            sys::close_fd(ready_w);
-            sys::close_fd(done_r);
+        if sys::write_fd_byte(ready_w.raw(), b'R').is_err() {
+            drop(ready_w);
+            drop(done_r);
+            drop(post_w);
             process::exit(1);
         }
-        sys::close_fd(ready_w);
-        let ack = sys::read_fd_byte(done_r).ok().flatten();
-        sys::close_fd(done_r);
+        drop(ready_w);
+        let ack = sys::read_fd_byte(done_r.raw()).ok().flatten();
+        drop(done_r);
         if ack != Some(b'O') {
+            drop(post_w);
             process::exit(1);
         }
         if sys::set_res_uid_gid_root().is_err() {
+            let _ = sys::write_fd_byte(post_w.raw(), b'U');
+            drop(post_w);
             process::exit(1);
         }
+        let _ = sys::write_fd_byte(post_w.raw(), b'K');
+        drop(post_w);
         let code = exec_bwrap_direct(bwrap_json, seccomp_bpf, cmd);
         process::exit(code);
     }
 
-    sys::close_fd(ready_w);
-    sys::close_fd(done_r);
-    let ready = sys::read_fd_byte(ready_r).ok().flatten();
-    sys::close_fd(ready_r);
+    drop(ready_w);
+    drop(done_r);
+    drop(post_w);
+
+    let ready = sys::read_fd_byte(ready_r.raw()).ok().flatten();
+    drop(ready_r);
 
     if ready != Some(b'R') {
-        let _ = sys::write_fd_byte(done_w, b'F');
-        sys::close_fd(done_w);
-        let _ = sys::wait_child_exit_code(pid);
-        return Err(
+        let _ = sys::write_fd_byte(done_w.raw(), b'F');
+        drop(done_w);
+        drop(post_r);
+        terminate_and_reap_child(pid);
+        return Err(MultiUidExecError::SetupFallback(
             "unshare(CLONE_NEWUSER) reddedildi (AppArmor userns kısıtı olabilir)".to_string(),
-        );
+        ));
     }
 
     if let Err(err) = run_idmap_helper(&newuidmap, pid, host_uid, spec.subuid_start, count)
         .and_then(|()| run_idmap_helper(&newgidmap, pid, host_gid, spec.subgid_start, count))
     {
-        let _ = sys::write_fd_byte(done_w, b'F');
-        sys::close_fd(done_w);
-        let _ = sys::wait_child_exit_code(pid);
-        return Err(err);
+        let _ = sys::write_fd_byte(done_w.raw(), b'F');
+        drop(done_w);
+        drop(post_r);
+        terminate_and_reap_child(pid);
+        return Err(MultiUidExecError::SetupFallback(err));
     }
 
-    if let Err(e) = sys::write_fd_byte(done_w, b'O') {
-        sys::close_fd(done_w);
-        let _ = sys::wait_child_exit_code(pid);
-        return Err(format!(
+    if let Err(e) = sys::write_fd_byte(done_w.raw(), b'O') {
+        drop(done_w);
+        drop(post_r);
+        terminate_and_reap_child(pid);
+        return Err(MultiUidExecError::SetupFallback(format!(
             "multi-UID senkronizasyon sinyali gönderilemedi: {e}"
+        )));
+    }
+    drop(done_w);
+
+    let post = sys::read_fd_byte(post_r.raw()).ok().flatten();
+    drop(post_r);
+    if post != Some(b'K') {
+        terminate_and_reap_child(pid);
+        return Err(MultiUidExecError::SetupFallback(
+            "multi-UID userns içinde setresuid/setresgid(0) başarısız oldu".to_string(),
         ));
     }
-    sys::close_fd(done_w);
 
-    sys::wait_child_exit_code(pid).map_err(|e| format!("multi-UID çocuk süreç beklenemedi: {e}"))
+    eprintln!(
+        "[BİLGİ] Multi-UID kullanıcı ad alanı etkinleştirildi (uid/gid 0 -> host, 1..{count} -> subuid/subgid)."
+    );
+
+    // Past this point bwrap is running inside the configured multi-UID userns;
+    // any non-zero exit code is a real sandbox/mount/app failure and must NOT trigger fallback.
+    sys::wait_child_exit_code(pid).map_err(|e| {
+        MultiUidExecError::FatalNoFallback(format!("multi-UID çocuk süreç beklenemedi: {e}"))
+    })
 }
 
 pub(crate) fn exec_bwrap_bridge(
@@ -868,7 +972,7 @@ pub(crate) fn exec_bwrap_bridge(
     if let Some(spec) = multi_uid {
         match try_exec_multi_uid_bwrap(spec, bwrap_json, seccomp_bpf, cmd) {
             Ok(code) => return code,
-            Err(reason) => {
+            Err(MultiUidExecError::SetupFallback(reason)) => {
                 if let Some(fb) = fallback_cmd {
                     eprintln!(
                         "[UYARI] Multi-UID kurulumu başarısız ({reason}); güvenli tek-UID sarmalayıcısına düşülüyor."
@@ -876,6 +980,10 @@ pub(crate) fn exec_bwrap_bridge(
                     return exec_bwrap_direct(bwrap_json, seccomp_bpf, fb);
                 }
                 eprintln!("[HATA] Multi-UID kurulumu başarısız ({reason}).");
+                return 1;
+            }
+            Err(MultiUidExecError::FatalNoFallback(reason)) => {
+                eprintln!("[HATA] {reason}");
                 return 1;
             }
         }

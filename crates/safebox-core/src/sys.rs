@@ -34,6 +34,7 @@ const FD_CLOEXEC: i32 = 1;
 const SIGINT_NUM: i32 = 2;
 const SIGKILL_NUM: i32 = 9;
 const SIGTERM_NUM: i32 = 15;
+const PR_SET_PDEATHSIG: i32 = 1;
 const SIG_ERR: usize = usize::MAX;
 pub const O_NONBLOCK: i32 = 0o4000;
 pub const O_CLOEXEC: i32 = 0o2000000;
@@ -99,6 +100,8 @@ extern "C" {
     fn setresuid(ruid: u32, euid: u32, suid: u32) -> i32;
     fn setresgid(rgid: u32, egid: u32, sgid: u32) -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+    fn getppid() -> i32;
     fn signal(signum: i32, handler: usize) -> usize;
     fn time(tloc: *mut isize) -> isize;
     fn localtime_r(timep: *const isize, result: *mut Tm) -> *mut Tm;
@@ -253,6 +256,44 @@ pub fn close_fd(fd: RawFd) {
             let _ = close(fd);
         }
     }
+}
+
+/// RAII wrapper ensuring raw pipe file descriptors are closed on every exit path.
+pub struct OwnedFd {
+    fd: RawFd,
+}
+
+impl OwnedFd {
+    pub fn new(fd: RawFd) -> Self {
+        Self { fd }
+    }
+
+    pub fn raw(&self) -> RawFd {
+        self.fd
+    }
+}
+
+impl Drop for OwnedFd {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            close_fd(self.fd);
+            self.fd = -1;
+        }
+    }
+}
+
+pub fn set_pdeathsig_sigkill(expected_ppid: i32) -> io::Result<()> {
+    if unsafe { prctl(PR_SET_PDEATHSIG, SIGKILL_NUM as usize, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Close the race window where the parent already exited before prctl ran.
+    if unsafe { getppid() } != expected_ppid {
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "parent exited before PR_SET_PDEATHSIG",
+        ));
+    }
+    Ok(())
 }
 
 pub fn write_fd_byte(fd: RawFd, byte: u8) -> io::Result<()> {

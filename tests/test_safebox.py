@@ -1625,10 +1625,27 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
                 shutil.copyfile(os.path.join(REPO_ROOT, rel), dst)
             with open(os.path.join(td, "CHANGELOG.md"), "w", encoding="utf-8") as fh:
                 fh.write("## Unreleased\n\n- draft\n\n# SafeBox v2.2.0\n")
-            errors = check_version_consistency._collect_auxiliary_checks(td, "2.2.0")
+            # Development branch allows '# Unreleased' above the matching release header,
+            # while release tag validation (require_release_top=True) must reject it.
+            dev_errors = check_version_consistency._collect_auxiliary_checks(
+                td, "2.2.0", require_release_top=False
+            )
+            self.assertEqual(dev_errors, [], f"Unexpected dev-branch errors: {dev_errors}")
+            rel_errors = check_version_consistency._collect_auxiliary_checks(
+                td, "2.2.0", require_release_top=True
+            )
             self.assertTrue(
-                any("top heading" in e for e in errors),
-                f"Expected top heading error, got: {errors}",
+                any("top heading" in e for e in rel_errors),
+                f"Expected release top heading error, got: {rel_errors}",
+            )
+            with open(os.path.join(td, "CHANGELOG.md"), "w", encoding="utf-8") as fh:
+                fh.write("## Random Draft\n\n- bad\n\n# SafeBox v2.2.0\n")
+            bad_errors = check_version_consistency._collect_auxiliary_checks(
+                td, "2.2.0", require_release_top=False
+            )
+            self.assertTrue(
+                any("top heading" in e for e in bad_errors),
+                f"Expected malformed top heading error, got: {bad_errors}",
             )
 
     def test_bash_scripts_shellcheck_and_snap_launcher_env(self):

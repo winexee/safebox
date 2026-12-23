@@ -1,3 +1,23 @@
+# Unreleased
+
+> **Not / Note:** Aşağıdaki değişiklikler `main` dalındaki henüz yayımlanmamış geliştirmelerdir (son yayımlanan sürüm: `v2.2.0`).
+
+## Türkçe
+
+- **Tek Masaüstü (XFCE):** Gömülü RootFS ve GUI masaüstü seçimi yalnızca **XFCE** olacak şekilde sadeleştirildi; Cinnamon 2D kaldırıldı (eski `cinnamon`/`cinnamon2d` ayarları geriye dönük uyumluluk için XFCE'ye yönlendirilir).
+- **Multi-UID Kullanıcı Ad Alanı ve Güvenli Tek-UID Fallback (`--experimental-sudo`):** RootFS modunda `newuidmap`/`newgidmap` ve `/etc/subuid`–`/etc/subgid` varsa gerçek Multi-UID (`uid=0` + `1..65535` eşlemesi, `chown`, `apt install`, `sudo -u`) etkinleşir; yazılabilir katman (`--experimental-writable`) ile birlikte host diskte subuid artığı bırakmayan bellek içi `--tmp-overlay` kullanılır. Araçlar, aralıklar veya AppArmor `userns` izni yoksa otomatik olarak güvenli tek-UID sarmalayıcısına düşer.
+- **İzolasyon Sertleştirmesi:** Tüm modlarda koşulsuz `--cap-drop ALL`, tek-UID modunda `--unshare-all --unshare-user` (+ `NET=1` için `--share-net`) ve destekleyen Bubblewrap sürümlerinde `--disable-userns --assert-userns-disabled` eklendi. Seccomp BPF denylist'i genişletildi (`personality`, `pidfd_getfd`, `process_madvise`, `process_mrelease`, `kcmp`, saat/NUMA/hostname çağrıları) ve `socket()` adres aileleri `AF_UNIX`/`AF_INET`/`AF_INET6`/`AF_NETLINK` ile sınırlandırıldı.
+- **Xephyr, Xauthority ve Pano Güvenliği:** Xephyr `-tst` ile başlatılır; konuk `Xauthority` dosyasından ana makine hostname'i kaldırıldı; metin pano köprüsünde (`TextClipboardBridge`) `guest_to_host` yönünde ANSI/OSC kaçış, NUL ve BiDi override karakterleri temizlenir ve `XAUTHORITY` sızıntısı / `xclip` süreç birikimi önlenir.
+- **İsteğe Bağlı AppArmor Uyumluluk Taslağı:** Ubuntu 24.04+ `apparmor_restrict_unprivileged_userns=1` sistemleri için kaynak deposuna isteğe bağlı `debian/apparmor/safebox-core` profil taslağı ve CI sözdizimi doğrulaması eklendi.
+
+## English
+
+- **Single Desktop (XFCE):** Streamlined the embedded RootFS and GUI desktop selection to **XFCE** only and removed Cinnamon 2D (legacy `cinnamon`/`cinnamon2d` values map to XFCE for backward compatibility).
+- **Multi-UID User Namespaces with Safe Single-UID Fallback (`--experimental-sudo`):** Uses `newuidmap`/`newgidmap` and `/etc/subuid`–`/etc/subgid` in RootFS mode when available for real multi-UID `chown`, `apt install`, and `sudo -u`, paired with in-memory `--tmp-overlay` when `--experimental-writable` is enabled so no subuid-owned files remain on host disk; falls back cleanly to the single-UID wrapper when unavailable or blocked by AppArmor.
+- **Isolation Hardening:** Added unconditional `--cap-drop ALL`, single-UID `--unshare-all --unshare-user` (with `--share-net` when `NET=1`), and `--disable-userns --assert-userns-disabled` when supported by `bwrap`. Expanded the Seccomp cBPF denylist (`personality`, `pidfd_getfd`, `process_madvise`, `process_mrelease`, `kcmp`, clock/NUMA/hostname syscalls) and restricted `socket()` domains to `AF_UNIX`, `AF_INET`, `AF_INET6`, and `AF_NETLINK`.
+- **Xephyr, Xauthority & Clipboard Hardening:** Added `-tst` to Xephyr, removed the real host hostname from guest-readable `Xauthority`, and hardened `TextClipboardBridge` (`XAUTHORITY` env clearing, ANSI/OSC/NUL/BiDi sanitization on `guest_to_host`, and `xclip` writer process cleanup).
+- **Optional AppArmor Compatibility Draft:** Added an optional source-repo `debian/apparmor/safebox-core` profile draft for Ubuntu 24.04+ `apparmor_restrict_unprivileged_userns=1` hosts with CI `apparmor_parser` validation.
+
 # SafeBox v2.2.0
 
 ## Türkçe

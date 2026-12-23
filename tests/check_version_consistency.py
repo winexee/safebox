@@ -194,7 +194,7 @@ def collect_versions(repo_root):
     return versions
 
 
-def _collect_auxiliary_checks(repo_root, expected_version):
+def _collect_auxiliary_checks(repo_root, expected_version, *, require_release_top=False):
     """Validate CHANGELOG.md, README release summaries/links, and packaging details."""
     errors = []
 
@@ -205,10 +205,16 @@ def _collect_auxiliary_checks(repo_root, expected_version):
         errors.append("Missing release header (e.g. '# SafeBox vX.Y.Z') in CHANGELOG.md")
     else:
         first_heading = first_heading_match.group(1)
+        is_unreleased = bool(re.match(r"^#{1,2}\s+Unreleased\b", first_heading, flags=re.IGNORECASE))
         first_ver_match = CHANGELOG_HEADER_RE.match(first_heading)
-        if not first_ver_match:
+        if is_unreleased:
+            if require_release_top:
+                errors.append(
+                    f"CHANGELOG.md top heading must be a versioned release header for a release tag, got {first_heading!r}"
+                )
+        elif not first_ver_match:
             errors.append(
-                f"CHANGELOG.md top heading must be a versioned release header, got {first_heading!r}"
+                f"CHANGELOG.md top heading must be a versioned release header (or '# Unreleased' on main), got {first_heading!r}"
             )
         elif expected_version and first_ver_match.group(1) != expected_version:
             errors.append(
@@ -298,7 +304,11 @@ def check_versions(repo_root, expected_tag=None):
             )
 
     target_version = unique_versions[0] if len(unique_versions) == 1 else normalized_tag
-    errors.extend(_collect_auxiliary_checks(repo_root, target_version))
+    errors.extend(
+        _collect_auxiliary_checks(
+            repo_root, target_version, require_release_top=bool(expected_tag)
+        )
+    )
 
     if errors:
         raise ValueError("; ".join(errors))

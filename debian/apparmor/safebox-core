@@ -1,11 +1,19 @@
-# Optional AppArmor profile draft for Ubuntu 24.04+ systems with
-# kernel.apparmor_restrict_unprivileged_userns=1.
+# Optional AppArmor compatibility profile draft for Ubuntu 24.04+ hosts where
+# kernel.apparmor_restrict_unprivileged_userns=1 is enabled.
 #
-# Allows /usr/bin/safebox-core to create an unprivileged user namespace
-# for multi-UID (--experimental-sudo with newuidmap/newgidmap) while
-# preserving SafeBox's automatic single-UID fallback if not installed.
+# Scope & security semantics:
+# - Kept in the source repository as an OPTIONAL manual compatibility draft
+#   (NOT installed automatically by the .deb package).
+# - Uses `flags=(unconfined)` with `userns,`: this does NOT confine safebox-core
+#   under a mandatory AppArmor MAC policy. Its sole purpose is to allow
+#   /usr/bin/safebox-core to call unshare(CLONE_NEWUSER) for Multi-UID
+#   (--experimental-sudo with newuidmap/newgidmap).
+# - Sandbox isolation is still enforced by Bubblewrap namespaces, --cap-drop ALL,
+#   NoNewPrivs, Seccomp BPF, Xephyr -auth/-tst, and systemd-run cgroup v2 limits.
+# - If this profile is NOT installed, SafeBox automatically falls back to its
+#   single-UID Bubblewrap wrapper cleanly.
 #
-# Manual installation (optional):
+# Optional manual installation:
 #   sudo install -m 0644 debian/apparmor/safebox-core /etc/apparmor.d/safebox-core
 #   sudo apparmor_parser -r /etc/apparmor.d/safebox-core
 

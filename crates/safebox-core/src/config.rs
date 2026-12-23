@@ -144,9 +144,11 @@ impl MultiUidSpec {
             || subgid_start == 0
             || subuid_count < Self::MIN_SUBID_COUNT
             || subgid_count < Self::MIN_SUBID_COUNT
+            || subuid_start.checked_add(subuid_count).is_none()
+            || subgid_start.checked_add(subgid_count).is_none()
         {
             return Err(format!(
-                "[HATA] Geçersiz --multi-uid aralığı: {raw} (start > 0 ve count >= {} olmalı)",
+                "[HATA] Geçersiz --multi-uid aralığı: {raw} (start > 0, taşmasız ve count >= {} olmalı)",
                 Self::MIN_SUBID_COUNT
             ));
         }
@@ -159,6 +161,13 @@ impl MultiUidSpec {
     }
 }
 
+/// Parses `/etc/subuid` or `/etc/subgid` contents for `username` or numeric `uid`.
+///
+/// Malformed lines (wrong field count, non-numeric values, zero start, `start + count`
+/// overflow, or range smaller than `MultiUidSpec::MIN_SUBID_COUNT`) are skipped so a
+/// single invalid entry never prevents matching a later valid record. When multiple
+/// valid records exist for the same user, the first valid matching range is returned
+/// (matching standard `newuidmap`/`newgidmap` precedence).
 pub fn parse_subid_range(contents: &str, username: Option<&str>, uid: u32) -> Option<SubIdRange> {
     let uid_str = uid.to_string();
     for line in contents.lines() {
@@ -167,40 +176,73 @@ pub fn parse_subid_range(contents: &str, username: Option<&str>, uid: u32) -> Op
             continue;
         }
         let mut parts = trimmed.split(':');
-        let owner = parts.next()?.trim();
-        let start = parts.next()?.trim().parse::<u32>().ok()?;
-        let count = parts.next()?.trim().parse::<u32>().ok()?;
-        if parts.next().is_some() {
+        let (Some(owner_raw), Some(start_raw), Some(count_raw), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let owner = owner_raw.trim();
+        let Ok(start) = start_raw.trim().parse::<u32>() else {
+            continue;
+        };
+        let Ok(count) = count_raw.trim().parse::<u32>() else {
+            continue;
+        };
+        if start == 0 || count < MultiUidSpec::MIN_SUBID_COUNT || start.checked_add(count).is_none()
+        {
             continue;
         }
-        let owner_matches = username.is_some_and(|u| owner == u) || owner == uid_str;
-        if owner_matches && start > 0 && count >= MultiUidSpec::MIN_SUBID_COUNT {
+        let owner_matches =
+            username.is_some_and(|u| !u.is_empty() && owner == u) || owner == uid_str;
+        if owner_matches {
             return Some(SubIdRange { start, count });
         }
     }
     None
 }
 
-pub fn detect_multi_uid_support() -> Result<MultiUidSpec, String> {
+pub fn detect_multi_uid_support_at(
+    subuid_path: &Path,
+    subgid_path: &Path,
+    username: Option<&str>,
+    uid: u32,
+) -> Result<MultiUidSpec, String> {
     if find_in_path("newuidmap").is_none() || find_in_path("newgidmap").is_none() {
         return Err("newuidmap veya newgidmap bulunamadı (uidmap paketi eksik)".into());
     }
-    let username = sys::current_username();
-    let uid = sys::current_uid();
-    let subuid_raw = std::fs::read_to_string("/etc/subuid")
-        .map_err(|e| format!("/etc/subuid okunamadı: {e}"))?;
-    let subgid_raw = std::fs::read_to_string("/etc/subgid")
-        .map_err(|e| format!("/etc/subgid okunamadı: {e}"))?;
-    let subuid = parse_subid_range(&subuid_raw, username.as_deref(), uid)
-        .ok_or_else(|| "/etc/subuid içinde kullanıcı için geçerli aralık bulunamadı".to_string())?;
-    let subgid = parse_subid_range(&subgid_raw, username.as_deref(), uid)
-        .ok_or_else(|| "/etc/subgid içinde kullanıcı için geçerli aralık bulunamadı".to_string())?;
+    let subuid_raw = std::fs::read_to_string(subuid_path)
+        .map_err(|e| format!("{} okunamadı: {e}", subuid_path.display()))?;
+    let subgid_raw = std::fs::read_to_string(subgid_path)
+        .map_err(|e| format!("{} okunamadı: {e}", subgid_path.display()))?;
+    let subuid = parse_subid_range(&subuid_raw, username, uid).ok_or_else(|| {
+        format!(
+            "{} içinde kullanıcı için geçerli aralık bulunamadı",
+            subuid_path.display()
+        )
+    })?;
+    let subgid = parse_subid_range(&subgid_raw, username, uid).ok_or_else(|| {
+        format!(
+            "{} içinde kullanıcı için geçerli aralık bulunamadı",
+            subgid_path.display()
+        )
+    })?;
     Ok(MultiUidSpec {
         subuid_start: subuid.start,
         subuid_count: subuid.count,
         subgid_start: subgid.start,
         subgid_count: subgid.count,
     })
+}
+
+pub fn detect_multi_uid_support() -> Result<MultiUidSpec, String> {
+    let username = sys::current_username();
+    let uid = sys::current_uid();
+    detect_multi_uid_support_at(
+        Path::new("/etc/subuid"),
+        Path::new("/etc/subgid"),
+        username.as_deref(),
+        uid,
+    )
 }
 
 pub const FALLBACK_CMD_SENTINEL: &str = "--safebox-fallback";
@@ -972,24 +1014,93 @@ mod tests {
     }
 
     #[test]
-    fn subid_range_parser_matches_username_and_uid_and_rejects_small_ranges() {
-        let sample = "# comment\nalice:100000:65536\n1001:200000:65536\ntiny:300000:100\n";
+    fn subid_range_parser_handles_all_valid_and_malformed_cases() {
+        // Empty file and comments only
+        assert_eq!(parse_subid_range("", Some("alice"), 1000), None);
         assert_eq!(
-            parse_subid_range(sample, Some("alice"), 1000),
+            parse_subid_range("# comment\n   \n# another\n", Some("alice"), 1000),
+            None
+        );
+
+        // Normal valid record (username match)
+        assert_eq!(
+            parse_subid_range("alice:100000:65536\n", Some("alice"), 1000),
             Some(SubIdRange {
                 start: 100000,
                 count: 65536
             })
         );
+
+        // Numeric UID match
         assert_eq!(
-            parse_subid_range(sample, Some("bob"), 1001),
+            parse_subid_range("1001:200000:65536\n", Some("bob"), 1001),
             Some(SubIdRange {
                 start: 200000,
                 count: 65536
             })
         );
-        assert_eq!(parse_subid_range(sample, Some("tiny"), 1002), None);
-        assert_eq!(parse_subid_range(sample, Some("missing"), 9999), None);
+
+        // Malformed lines BEFORE a valid user record must be skipped, not abort parsing
+        let mixed = concat!(
+            "# header comment\n",
+            "corrupted_no_colons\n",
+            "missing_count:100000\n",
+            "extra:100000:65536:bonus\n",
+            "non_numeric_start:abc:65536\n",
+            "non_numeric_count:100000:xyz\n",
+            "alice:notanumber:65536\n",
+            "alice:100000:bad\n",
+            "alice:0:65536\n",
+            "alice:100000:999\n",
+            "alice:4294967000:65536\n",
+            "otheruser:300000:65536\n",
+            "alice:165536:65536\n",
+            "alice:231072:65536\n",
+        );
+        // First valid matching record is returned when multiple valid records exist
+        assert_eq!(
+            parse_subid_range(mixed, Some("alice"), 1000),
+            Some(SubIdRange {
+                start: 165536,
+                count: 65536
+            })
+        );
+
+        // Individual rejection cases
+        assert_eq!(
+            parse_subid_range("alice:0:65536\n", Some("alice"), 1000),
+            None
+        );
+        assert_eq!(
+            parse_subid_range("alice:100000:500\n", Some("alice"), 1000),
+            None
+        );
+        assert_eq!(
+            parse_subid_range("alice:4294967200:1000\n", Some("alice"), 1000),
+            None
+        );
+        assert_eq!(
+            parse_subid_range("alice:100000:65536:extra\n", Some("alice"), 1000),
+            None
+        );
+        assert_eq!(
+            parse_subid_range("alice:100000\n", Some("alice"), 1000),
+            None
+        );
+        assert_eq!(
+            parse_subid_range("bob:100000:65536\n", Some("alice"), 1000),
+            None
+        );
+    }
+
+    #[test]
+    fn multi_uid_spec_parse_rejects_overflow_zero_and_small_ranges() {
+        assert!(MultiUidSpec::parse("0:65536:100000:65536").is_err());
+        assert!(MultiUidSpec::parse("100000:100:100000:65536").is_err());
+        assert!(MultiUidSpec::parse("4294967000:65536:100000:65536").is_err());
+        assert!(MultiUidSpec::parse("100000:65536:4294967000:65536").is_err());
+        let ok = MultiUidSpec::parse("100000:65536:200000:65536").unwrap();
+        assert_eq!(ok.mapped_count(), 65535);
     }
 
     #[test]

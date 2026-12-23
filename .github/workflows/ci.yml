@@ -103,6 +103,18 @@ jobs:
           print(f"GTK {Gtk.get_major_version()}.{Gtk.get_minor_version()}, Adw {Adw.get_major_version()}.{Adw.get_minor_version()}")
           PY
 
+      - name: Validate optional AppArmor userns profile syntax
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+        run: |
+          if [ "$MATRIX_OS" = "ubuntu-24.04" ]; then
+            apparmor_parser --preprocess debian/apparmor/safebox-core >/dev/null
+            apparmor_parser -Q -K debian/apparmor/safebox-core
+            echo "AppArmor profile syntax check passed (ABI 4.0)"
+          else
+            echo "SKIPPED: debian/apparmor/safebox-core targets AppArmor ABI 4.0 (Ubuntu 24.04+)."
+          fi
+
       - name: Run shellcheck
         run: |
           for script in \
@@ -293,6 +305,18 @@ jobs:
           print(f"GTK {Gtk.get_major_version()}.{Gtk.get_minor_version()}, Adw {ver[0]}.{ver[1]}")
           PY
 
+      - name: Validate optional AppArmor userns profile syntax
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+        run: |
+          if [ "$MATRIX_OS" = "ubuntu-24.04" ]; then
+            apparmor_parser --preprocess debian/apparmor/safebox-core >/dev/null
+            apparmor_parser -Q -K debian/apparmor/safebox-core
+            echo "AppArmor profile syntax check passed (ABI 4.0)"
+          else
+            echo "SKIPPED: debian/apparmor/safebox-core targets AppArmor ABI 4.0 (Ubuntu 24.04+)."
+          fi
+
       - name: Run shellcheck
         run: |
           for script in \
@@ -439,6 +463,18 @@ jobs:
           assert ver >= (1, 4), f"Expected Adw >= 1.4, got {ver}"
           print(f"GTK {Gtk.get_major_version()}.{Gtk.get_minor_version()}, Adw {ver[0]}.{ver[1]}")
           PY
+
+      - name: Validate optional AppArmor userns profile syntax
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+        run: |
+          if [ "$MATRIX_OS" = "ubuntu-24.04" ]; then
+            apparmor_parser --preprocess debian/apparmor/safebox-core >/dev/null
+            apparmor_parser -Q -K debian/apparmor/safebox-core
+            echo "AppArmor profile syntax check passed (ABI 4.0)"
+          else
+            echo "SKIPPED: debian/apparmor/safebox-core targets AppArmor ABI 4.0 (Ubuntu 24.04+)."
+          fi
 
       - name: Run shellcheck and PKGBUILD syntax check
         run: |
