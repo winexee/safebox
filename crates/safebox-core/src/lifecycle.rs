@@ -13,12 +13,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::{
-    find_bundled_squashfs, find_in_path, is_squashfs_image, validate_rootfs_dir,
-    validate_rootfs_with_share, RuntimePaths, SandboxConfig, SandboxMode, VERSION,
+    detect_multi_uid_support, find_bundled_squashfs, find_in_path, is_squashfs_image,
+    validate_rootfs_dir, validate_rootfs_with_share, MultiUidSpec, RuntimePaths, SandboxConfig,
+    SandboxMode, FALLBACK_CMD_SENTINEL, VERSION,
 };
 use crate::import_file::{clear_import_files, stage_import_file};
 use crate::mock;
-use crate::mounts::{build_bwrap_args, resolve_cpu_affinity};
+use crate::mounts::{build_bwrap_args_with_features, resolve_cpu_affinity, BwrapFeatures};
 use crate::seccomp;
 use crate::sys;
 use crate::telemetry::{
@@ -636,11 +637,7 @@ pub(crate) fn ensure_runtime_dirs(paths: &RuntimePaths) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn exec_bwrap_bridge(
-    bwrap_json: &Path,
-    seccomp_bpf: Option<&Path>,
-    cmd: &[String],
-) -> i32 {
+fn exec_bwrap_direct(bwrap_json: &Path, seccomp_bpf: Option<&Path>, cmd: &[String]) -> i32 {
     if let Some(parent) = bwrap_json.parent().filter(|p| !p.as_os_str().is_empty()) {
         if let Err(e) = sys::ensure_secure_dir(parent) {
             eprintln!(
@@ -729,6 +726,163 @@ pub(crate) fn exec_bwrap_bridge(
     1
 }
 
+fn run_idmap_helper(
+    tool: &Path,
+    child_pid: i32,
+    host_id: u32,
+    sub_start: u32,
+    count: u32,
+) -> Result<(), String> {
+    let out = Command::new(tool)
+        .args([
+            child_pid.to_string(),
+            "0".to_string(),
+            host_id.to_string(),
+            "1".to_string(),
+            "1".to_string(),
+            sub_start.to_string(),
+            count.to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("{} çalıştırılamadı: {e}", tool.display()))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        Err(format!(
+            "{} başarısız ({}): {}",
+            tool.display(),
+            out.status,
+            stderr.trim()
+        ))
+    }
+}
+
+fn try_exec_multi_uid_bwrap(
+    spec: MultiUidSpec,
+    bwrap_json: &Path,
+    seccomp_bpf: Option<&Path>,
+    cmd: &[String],
+) -> Result<i32, String> {
+    let newuidmap =
+        find_in_path("newuidmap").ok_or_else(|| "newuidmap ikilisi bulunamadı".to_string())?;
+    let newgidmap =
+        find_in_path("newgidmap").ok_or_else(|| "newgidmap ikilisi bulunamadı".to_string())?;
+    let count = spec.mapped_count();
+    let host_uid = sys::current_uid();
+    let host_gid = sys::current_gid();
+
+    let (ready_r, ready_w) =
+        sys::create_cloexec_pipe().map_err(|e| format!("ready pipe oluşturulamadı: {e}"))?;
+    let (done_r, done_w) = match sys::create_cloexec_pipe() {
+        Ok(fds) => fds,
+        Err(e) => {
+            sys::close_fd(ready_r);
+            sys::close_fd(ready_w);
+            return Err(format!("done pipe oluşturulamadı: {e}"));
+        }
+    };
+
+    let pid = match sys::fork_process() {
+        Ok(p) => p,
+        Err(e) => {
+            sys::close_fd(ready_r);
+            sys::close_fd(ready_w);
+            sys::close_fd(done_r);
+            sys::close_fd(done_w);
+            return Err(format!("fork başarısız: {e}"));
+        }
+    };
+
+    if pid == 0 {
+        sys::close_fd(ready_r);
+        sys::close_fd(done_w);
+        if sys::unshare_userns().is_err() {
+            let _ = sys::write_fd_byte(ready_w, b'E');
+            sys::close_fd(ready_w);
+            sys::close_fd(done_r);
+            process::exit(1);
+        }
+        if sys::write_fd_byte(ready_w, b'R').is_err() {
+            sys::close_fd(ready_w);
+            sys::close_fd(done_r);
+            process::exit(1);
+        }
+        sys::close_fd(ready_w);
+        let ack = sys::read_fd_byte(done_r).ok().flatten();
+        sys::close_fd(done_r);
+        if ack != Some(b'O') {
+            process::exit(1);
+        }
+        if sys::set_res_uid_gid_root().is_err() {
+            process::exit(1);
+        }
+        let code = exec_bwrap_direct(bwrap_json, seccomp_bpf, cmd);
+        process::exit(code);
+    }
+
+    sys::close_fd(ready_w);
+    sys::close_fd(done_r);
+    let ready = sys::read_fd_byte(ready_r).ok().flatten();
+    sys::close_fd(ready_r);
+
+    if ready != Some(b'R') {
+        let _ = sys::write_fd_byte(done_w, b'F');
+        sys::close_fd(done_w);
+        let _ = sys::wait_child_exit_code(pid);
+        return Err(
+            "unshare(CLONE_NEWUSER) reddedildi (AppArmor userns kısıtı olabilir)".to_string(),
+        );
+    }
+
+    if let Err(err) = run_idmap_helper(&newuidmap, pid, host_uid, spec.subuid_start, count)
+        .and_then(|()| run_idmap_helper(&newgidmap, pid, host_gid, spec.subgid_start, count))
+    {
+        let _ = sys::write_fd_byte(done_w, b'F');
+        sys::close_fd(done_w);
+        let _ = sys::wait_child_exit_code(pid);
+        return Err(err);
+    }
+
+    if let Err(e) = sys::write_fd_byte(done_w, b'O') {
+        sys::close_fd(done_w);
+        let _ = sys::wait_child_exit_code(pid);
+        return Err(format!(
+            "multi-UID senkronizasyon sinyali gönderilemedi: {e}"
+        ));
+    }
+    sys::close_fd(done_w);
+
+    sys::wait_child_exit_code(pid).map_err(|e| format!("multi-UID çocuk süreç beklenemedi: {e}"))
+}
+
+pub(crate) fn exec_bwrap_bridge(
+    bwrap_json: &Path,
+    seccomp_bpf: Option<&Path>,
+    multi_uid: Option<MultiUidSpec>,
+    cmd: &[String],
+    fallback_cmd: Option<&[String]>,
+) -> i32 {
+    if let Some(spec) = multi_uid {
+        match try_exec_multi_uid_bwrap(spec, bwrap_json, seccomp_bpf, cmd) {
+            Ok(code) => return code,
+            Err(reason) => {
+                if let Some(fb) = fallback_cmd {
+                    eprintln!(
+                        "[UYARI] Multi-UID kurulumu başarısız ({reason}); güvenli tek-UID sarmalayıcısına düşülüyor."
+                    );
+                    return exec_bwrap_direct(bwrap_json, seccomp_bpf, fb);
+                }
+                eprintln!("[HATA] Multi-UID kurulumu başarısız ({reason}).");
+                return 1;
+            }
+        }
+    }
+    exec_bwrap_direct(bwrap_json, seccomp_bpf, cmd)
+}
+
 const XAUTH_FAMILY_LOCAL: u16 = 256;
 const XAUTH_FAMILY_WILD: u16 = 65535;
 const XAUTH_PROTO_NAME: &[u8] = b"MIT-MAGIC-COOKIE-1";
@@ -753,21 +907,11 @@ fn append_xauth_record(
     append_xauth_counted(buf, cookie);
 }
 
-fn read_host_hostname() -> Option<String> {
-    for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
-        if let Ok(raw) = fs::read_to_string(path) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn build_xauthority_bytes(disp: &str, cookie: &[u8; 16], host_hostname: Option<&str>) -> Vec<u8> {
+fn build_xauthority_bytes(disp: &str, cookie: &[u8; 16]) -> Vec<u8> {
     let disp_num = disp.strip_prefix(':').unwrap_or(disp).as_bytes();
-    let mut buf = Vec::with_capacity(192);
+    let mut buf = Vec::with_capacity(128);
+    // Never embed the real host hostname in the guest-readable Xauthority file;
+    // FamilyWild covers host-side probes (xlsclients) while FamilyLocal covers safebox-sandbox.
     append_xauth_record(
         &mut buf,
         XAUTH_FAMILY_LOCAL,
@@ -775,15 +919,6 @@ fn build_xauthority_bytes(disp: &str, cookie: &[u8; 16], host_hostname: Option<&
         disp_num,
         cookie,
     );
-    if let Some(host) = host_hostname.filter(|h| !h.is_empty() && *h != "safebox-sandbox") {
-        append_xauth_record(
-            &mut buf,
-            XAUTH_FAMILY_LOCAL,
-            host.as_bytes(),
-            disp_num,
-            cookie,
-        );
-    }
     append_xauth_record(&mut buf, XAUTH_FAMILY_WILD, b"", disp_num, cookie);
     buf
 }
@@ -795,8 +930,7 @@ fn write_session_xauthority(path: &Path, disp: &str) -> Result<(), String> {
     urandom
         .read_exact(&mut cookie)
         .map_err(|e| format!("/dev/urandom okunamadı: {e}"))?;
-    let host_hostname = read_host_hostname();
-    let bytes = build_xauthority_bytes(disp, &cookie, host_hostname.as_deref());
+    let bytes = build_xauthority_bytes(disp, &cookie);
     sys::write_secure_file(path, &bytes)
 }
 
@@ -843,6 +977,7 @@ fn launch_and_wait_xephyr(guard: &mut RuntimeGuard, disp: &str, resolution: &str
         "-nolisten",
         "tcp",
         "-noreset",
+        "-tst",
         "-resizeable",
         "-screen",
         resolution,
@@ -1039,13 +1174,30 @@ fn bwrap_help_supports_overlay(help_output: &str) -> bool {
     help_output.contains("--overlay-src") && help_output.contains("--overlay ")
 }
 
-fn bwrap_supports_overlay(bwrap_bin: &Path) -> bool {
+fn bwrap_help_features(help_output: &str) -> BwrapFeatures {
+    BwrapFeatures {
+        disable_userns: help_output.contains("--disable-userns"),
+        assert_userns_disabled: help_output.contains("--assert-userns-disabled"),
+        tmp_overlay: help_output.contains("--overlay-src") && help_output.contains("--tmp-overlay"),
+        multi_uid: false,
+    }
+}
+
+fn read_bwrap_help(bwrap_bin: &Path) -> String {
     let Ok(out) = Command::new(bwrap_bin).arg("--help").output() else {
-        return false;
+        return String::new();
     };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    bwrap_help_supports_overlay(&stdout) || bwrap_help_supports_overlay(&stderr)
+    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+    combined.push_str(&String::from_utf8_lossy(&out.stderr));
+    combined
+}
+
+fn bwrap_supports_overlay(bwrap_bin: &Path) -> bool {
+    bwrap_help_supports_overlay(&read_bwrap_help(bwrap_bin))
+}
+
+fn probe_bwrap_features(bwrap_bin: &Path) -> BwrapFeatures {
+    bwrap_help_features(&read_bwrap_help(bwrap_bin))
 }
 
 fn make_overlay_dirs_removable(dir: &Path) {
@@ -1513,6 +1665,8 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
             "[UYARI] Geçici yazılabilir sistem katmanı (OverlayFS) etkin; oturum kapanınca tüm sistem değişiklikleri silinecek.",
         );
     }
+    let bwrap_features = probe_bwrap_features(&bwrap_bin);
+    let mut multi_uid_spec: Option<MultiUidSpec> = None;
     if cfg.experimental_sudo {
         if cfg.mode != SandboxMode::Rootfs {
             guard.log_line(
@@ -1520,9 +1674,25 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
             );
             return sys::EXIT_INVALID_ARGS;
         }
-        guard.log_line(
-            "[UYARI] Deneysel yükseltilmiş yetki (sudo / uid=0) etkin; ayrıcalıksız tek-UID kullanıcı ad alanında çok kullanıcılı chown/apt kısıtlı kalabilir.",
-        );
+        match detect_multi_uid_support() {
+            Ok(spec) => {
+                guard.log_line(&format!(
+                    "[BİLGİ] Multi-UID kullanıcı ad alanı etkinleştiriliyor (newuidmap/newgidmap, subuid={}:{}, subgid={}:{}).",
+                    spec.subuid_start, spec.subuid_count, spec.subgid_start, spec.subgid_count
+                ));
+                if cfg.experimental_writable && bwrap_features.tmp_overlay {
+                    guard.log_line(
+                        "[BİLGİ] Multi-UID yazılabilir katman bellek içi --tmp-overlay ile başlatılıyor.",
+                    );
+                }
+                multi_uid_spec = Some(spec);
+            }
+            Err(reason) => {
+                guard.log_line(&format!(
+                    "[UYARI] Multi-UID kullanıcı ad alanı kullanılamıyor ({reason}); güvenli tek-UID sarmalayıcısına düşülüyor."
+                ));
+            }
+        }
     }
 
     let Some(taskset_bin) = find_in_path("taskset") else {
@@ -1588,14 +1758,64 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
         guard.log_line("[UYARI] Seccomp BPF filtresi kullanıcı tercihiyle devre dışı bırakıldı.");
     }
 
-    let bwrap_args = match build_bwrap_args(&cfg, &paths, &disp, &mut guard.log) {
-        Ok(args) => args,
-        Err(error) => {
-            guard.log_line(&format!(
-                "[HATA] Sandbox mount layout oluşturulamadı: {error}"
-            ));
-            return 1;
-        }
+    let single_uid_features = BwrapFeatures {
+        multi_uid: false,
+        ..bwrap_features
+    };
+    let (bwrap_args, fallback_bwrap_args) = if multi_uid_spec.is_some() {
+        let multi_features = BwrapFeatures {
+            multi_uid: true,
+            ..bwrap_features
+        };
+        let primary = match build_bwrap_args_with_features(
+            &cfg,
+            &paths,
+            &disp,
+            multi_features,
+            &mut guard.log,
+        ) {
+            Ok(args) => args,
+            Err(error) => {
+                guard.log_line(&format!(
+                    "[HATA] Sandbox mount layout oluşturulamadı: {error}"
+                ));
+                return 1;
+            }
+        };
+        let mut no_log = None;
+        let fallback = match build_bwrap_args_with_features(
+            &cfg,
+            &paths,
+            &disp,
+            single_uid_features,
+            &mut no_log,
+        ) {
+            Ok(args) => args,
+            Err(error) => {
+                guard.log_line(&format!(
+                    "[HATA] Sandbox yedek mount layout oluşturulamadı: {error}"
+                ));
+                return 1;
+            }
+        };
+        (primary, Some(fallback))
+    } else {
+        let primary = match build_bwrap_args_with_features(
+            &cfg,
+            &paths,
+            &disp,
+            single_uid_features,
+            &mut guard.log,
+        ) {
+            Ok(args) => args,
+            Err(error) => {
+                guard.log_line(&format!(
+                    "[HATA] Sandbox mount layout oluşturulamadı: {error}"
+                ));
+                return 1;
+            }
+        };
+        (primary, None)
     };
 
     let self_exe = match env::current_exe() {
@@ -1648,9 +1868,18 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
         cmd.arg("--seccomp-bpf");
         cmd.arg(&paths.seccomp_bpf);
     }
+    if let Some(spec) = multi_uid_spec {
+        cmd.arg("--multi-uid");
+        cmd.arg(spec.to_arg());
+    }
     cmd.arg("--");
     cmd.arg("bwrap");
     cmd.args(&bwrap_args);
+    if let Some(fb_args) = fallback_bwrap_args.as_ref() {
+        cmd.arg(FALLBACK_CMD_SENTINEL);
+        cmd.arg("bwrap");
+        cmd.args(fb_args);
+    }
 
     if let Some(log_file) = guard.log.as_ref().and_then(EngineLog::try_clone_file) {
         cmd.stdout(Stdio::from(log_file));
@@ -2564,7 +2793,7 @@ mod tests {
 
         // Symlinked bwrap_json fails closed without overwriting target
         symlink(&victim, &bwrap_json).unwrap();
-        assert_eq!(exec_bwrap_bridge(&bwrap_json, None, &cmd), 1);
+        assert_eq!(exec_bwrap_bridge(&bwrap_json, None, None, &cmd, None), 1);
         assert_eq!(fs::read(&victim).unwrap(), b"preserve");
 
         // FIFO bwrap_json fails closed without blocking
@@ -2574,14 +2803,17 @@ mod tests {
             .status()
             .expect("mkfifo runs");
         assert!(st.success());
-        assert_eq!(exec_bwrap_bridge(&bwrap_json, None, &cmd), 1);
+        assert_eq!(exec_bwrap_bridge(&bwrap_json, None, None, &cmd, None), 1);
         fs::remove_file(&bwrap_json).unwrap();
 
         // Valid bwrap_json + loose (0644) or symlinked seccomp_bpf fails closed
         let bpf = rt.join("safebox-seccomp.bpf");
         fs::write(&bpf, b"bpf").unwrap();
         fs::set_permissions(&bpf, fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(exec_bwrap_bridge(&bwrap_json, Some(&bpf), &cmd), 1);
+        assert_eq!(
+            exec_bwrap_bridge(&bwrap_json, Some(&bpf), None, &cmd, None),
+            1
+        );
         assert_eq!(
             fs::symlink_metadata(&bwrap_json)
                 .unwrap()
@@ -2593,7 +2825,10 @@ mod tests {
 
         fs::remove_file(&bpf).unwrap();
         symlink(&victim, &bpf).unwrap();
-        assert_eq!(exec_bwrap_bridge(&bwrap_json, Some(&bpf), &cmd), 1);
+        assert_eq!(
+            exec_bwrap_bridge(&bwrap_json, Some(&bpf), None, &cmd, None),
+            1
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -2923,9 +3158,10 @@ mod tests {
         assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
         let first = fs::read(&paths.xauthority).unwrap();
 
-        // Parse binary Xauth records and verify FamilyLocal + FamilyWild and cookie fields.
+        // Parse binary Xauth records and verify FamilyLocal ("safebox-sandbox" only, no host hostname leak) + FamilyWild.
         let mut cursor = 0usize;
         let mut families = Vec::new();
+        let mut addrs = Vec::new();
         let mut first_cookie = Vec::new();
         let read_u16 = |data: &[u8], pos: &mut usize| -> u16 {
             let val = u16::from_be_bytes([data[*pos], data[*pos + 1]]);
@@ -2940,7 +3176,7 @@ mod tests {
         };
         while cursor < first.len() {
             let family = read_u16(&first, &mut cursor);
-            let _addr = read_bytes(&first, &mut cursor);
+            let addr = read_bytes(&first, &mut cursor);
             let disp_num = read_bytes(&first, &mut cursor);
             let proto = read_bytes(&first, &mut cursor);
             let cookie = read_bytes(&first, &mut cursor);
@@ -2953,9 +3189,10 @@ mod tests {
                 assert_eq!(cookie, first_cookie);
             }
             families.push(family);
+            addrs.push(addr);
         }
-        assert!(families.contains(&XAUTH_FAMILY_LOCAL));
-        assert!(families.contains(&XAUTH_FAMILY_WILD));
+        assert_eq!(families, vec![XAUTH_FAMILY_LOCAL, XAUTH_FAMILY_WILD]);
+        assert_eq!(addrs, vec![b"safebox-sandbox".to_vec(), b"".to_vec()]);
 
         write_session_xauthority(&paths.xauthority, ":17").unwrap();
         let second = fs::read(&paths.xauthority).unwrap();
@@ -2974,6 +3211,14 @@ mod tests {
             "  --overlay-src SRC\n  --overlay RWSRC WORKDIR DEST\n"
         ));
         assert!(!bwrap_help_supports_overlay("  --ro-bind SRC DEST\n"));
+
+        let feat = bwrap_help_features(
+            "  --disable-userns\n  --assert-userns-disabled\n  --overlay-src SRC\n  --tmp-overlay DEST\n",
+        );
+        assert!(feat.disable_userns);
+        assert!(feat.assert_userns_disabled);
+        assert!(feat.tmp_overlay);
+        assert!(!feat.multi_uid);
 
         let tmp = env::temp_dir().join(format!("safebox_ovl_lifecycle_{}", process::id()));
         let _ = fs::remove_dir_all(&tmp);

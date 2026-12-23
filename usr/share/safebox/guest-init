@@ -45,11 +45,21 @@ mkdir -p "$XDG_RUNTIME_DIR" /tmp/.ICE-unix "$HOME/.local/bin" 2>/dev/null || tru
 chmod 0700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
 chmod 1777 /tmp/.ICE-unix 2>/dev/null || true
 
+if [ "${SAFEBOX_MULTI_UID:-0}" = "1" ] && [ "$(id -u)" = "0" ]; then
+    if [ -w /etc/group ] && ! grep -q '^safebox:' /etc/group 2>/dev/null; then
+        printf 'safebox:x:1000:\n' >> /etc/group 2>/dev/null || true
+    fi
+    if [ -w /etc/passwd ] && ! grep -q '^safebox:' /etc/passwd 2>/dev/null; then
+        printf 'safebox:x:1000:1000:SafeBox User:/home/safebox:/bin/bash\n' >> /etc/passwd 2>/dev/null || true
+    fi
+fi
+
 if [ "${SAFEBOX_EXPERIMENTAL_SUDO:-0}" = "1" ] && [ "$(id -u)" = "0" ] && ! command -v sudo >/dev/null 2>&1; then
     cat > "$HOME/.local/bin/sudo" << 'SUDOEOF'
 #!/usr/bin/env bash
 set -euo pipefail
 run_shell=0
+target_user=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -E|-H|-n|-S|-k|-K)
@@ -61,14 +71,19 @@ while [ "$#" -gt 0 ]; do
             ;;
         -u|--user)
             shift
-            if [ "${1:-}" != "root" ] && [ "${1:-}" != "0" ]; then
-                printf 'sudo (SafeBox): single-UID user namespace only maps root (uid=0); cannot switch to %s.\n' "${1:-}" >&2
+            if [ "$#" -eq 0 ] || [ -z "${1:-}" ]; then
+                printf 'sudo (SafeBox): missing user argument for -u/--user.\n' >&2
                 exit 1
             fi
+            target_user="$1"
             shift
             ;;
         -h|--help)
-            printf 'SafeBox experimental sudo passthrough (session is already running as uid=0).\nUsage: sudo [-E|-i|-s] [--] <command> [args...]\n'
+            if [ "${SAFEBOX_MULTI_UID:-0}" = "1" ]; then
+                printf 'SafeBox experimental sudo wrapper (multi-UID user namespace, uid=0).\nUsage: sudo [-E|-i|-s] [-u <user>] [--] <command> [args...]\n'
+            else
+                printf 'SafeBox experimental sudo passthrough (single-UID user namespace, uid=0).\nUsage: sudo [-E|-i|-s] [--] <command> [args...]\n'
+            fi
             exit 0
             ;;
         --)
@@ -84,11 +99,31 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 if [ "$run_shell" -eq 1 ] && [ "$#" -eq 0 ]; then
-    exec "${SHELL:-/bin/bash}"
+    set -- "${SHELL:-/bin/bash}"
 fi
 if [ "$#" -eq 0 ]; then
     printf 'usage: sudo <command> [args...]\n' >&2
     exit 1
+fi
+if [ -n "$target_user" ] && [ "$target_user" != "root" ] && [ "$target_user" != "0" ]; then
+    if [ "${SAFEBOX_MULTI_UID:-0}" != "1" ]; then
+        printf 'sudo (SafeBox): single-UID user namespace only maps root (uid=0); cannot switch to %s.\n' "$target_user" >&2
+        exit 1
+    fi
+    if command -v setpriv >/dev/null 2>&1; then
+        target_uid="$(id -u "$target_user" 2>/dev/null || printf '%s' "$target_user")"
+        target_gid="$(id -g "$target_user" 2>/dev/null || printf '%s' "$target_uid")"
+        exec setpriv --reuid="$target_uid" --regid="$target_gid" --init-groups -- "$@"
+    elif command -v su >/dev/null 2>&1; then
+        cmd_str=""
+        for arg in "$@"; do
+            cmd_str="${cmd_str} $(printf '%q' "$arg")"
+        done
+        exec su -s /bin/bash "$target_user" -c "${cmd_str# }"
+    else
+        printf 'sudo (SafeBox): neither setpriv nor su is available to switch to %s.\n' "$target_user" >&2
+        exit 1
+    fi
 fi
 exec "$@"
 SUDOEOF

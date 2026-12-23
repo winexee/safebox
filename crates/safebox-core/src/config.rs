@@ -94,6 +94,117 @@ pub struct SandboxConfig {
     pub experimental_sudo: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubIdRange {
+    pub start: u32,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultiUidSpec {
+    pub subuid_start: u32,
+    pub subuid_count: u32,
+    pub subgid_start: u32,
+    pub subgid_count: u32,
+}
+
+impl MultiUidSpec {
+    pub const MIN_SUBID_COUNT: u32 = 1000;
+    pub const MAX_MAPPED_SUBIDS: u32 = 65535;
+
+    pub fn mapped_count(self) -> u32 {
+        self.subuid_count
+            .min(self.subgid_count)
+            .min(Self::MAX_MAPPED_SUBIDS)
+    }
+
+    pub fn to_arg(self) -> String {
+        format!(
+            "{}:{}:{}:{}",
+            self.subuid_start, self.subuid_count, self.subgid_start, self.subgid_count
+        )
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let parts: Vec<&str> = raw.split(':').collect();
+        if parts.len() != 4 {
+            return Err(format!(
+                "[HATA] Geçersiz --multi-uid biçimi: {raw} (subuid_start:subuid_count:subgid_start:subgid_count beklenir)"
+            ));
+        }
+        let parse_u32 = |s: &str| {
+            s.parse::<u32>()
+                .map_err(|_| format!("[HATA] Geçersiz --multi-uid sayısal değeri: {s}"))
+        };
+        let subuid_start = parse_u32(parts[0])?;
+        let subuid_count = parse_u32(parts[1])?;
+        let subgid_start = parse_u32(parts[2])?;
+        let subgid_count = parse_u32(parts[3])?;
+        if subuid_start == 0
+            || subgid_start == 0
+            || subuid_count < Self::MIN_SUBID_COUNT
+            || subgid_count < Self::MIN_SUBID_COUNT
+        {
+            return Err(format!(
+                "[HATA] Geçersiz --multi-uid aralığı: {raw} (start > 0 ve count >= {} olmalı)",
+                Self::MIN_SUBID_COUNT
+            ));
+        }
+        Ok(Self {
+            subuid_start,
+            subuid_count,
+            subgid_start,
+            subgid_count,
+        })
+    }
+}
+
+pub fn parse_subid_range(contents: &str, username: Option<&str>, uid: u32) -> Option<SubIdRange> {
+    let uid_str = uid.to_string();
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split(':');
+        let owner = parts.next()?.trim();
+        let start = parts.next()?.trim().parse::<u32>().ok()?;
+        let count = parts.next()?.trim().parse::<u32>().ok()?;
+        if parts.next().is_some() {
+            continue;
+        }
+        let owner_matches = username.is_some_and(|u| owner == u) || owner == uid_str;
+        if owner_matches && start > 0 && count >= MultiUidSpec::MIN_SUBID_COUNT {
+            return Some(SubIdRange { start, count });
+        }
+    }
+    None
+}
+
+pub fn detect_multi_uid_support() -> Result<MultiUidSpec, String> {
+    if find_in_path("newuidmap").is_none() || find_in_path("newgidmap").is_none() {
+        return Err("newuidmap veya newgidmap bulunamadı (uidmap paketi eksik)".into());
+    }
+    let username = sys::current_username();
+    let uid = sys::current_uid();
+    let subuid_raw = std::fs::read_to_string("/etc/subuid")
+        .map_err(|e| format!("/etc/subuid okunamadı: {e}"))?;
+    let subgid_raw = std::fs::read_to_string("/etc/subgid")
+        .map_err(|e| format!("/etc/subgid okunamadı: {e}"))?;
+    let subuid = parse_subid_range(&subuid_raw, username.as_deref(), uid)
+        .ok_or_else(|| "/etc/subuid içinde kullanıcı için geçerli aralık bulunamadı".to_string())?;
+    let subgid = parse_subid_range(&subgid_raw, username.as_deref(), uid)
+        .ok_or_else(|| "/etc/subgid içinde kullanıcı için geçerli aralık bulunamadı".to_string())?;
+    Ok(MultiUidSpec {
+        subuid_start: subuid.start,
+        subuid_count: subuid.count,
+        subgid_start: subgid.start,
+        subgid_count: subgid.count,
+    })
+}
+
+pub const FALLBACK_CMD_SENTINEL: &str = "--safebox-fallback";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliAction {
     Run(SandboxConfig),
@@ -107,7 +218,9 @@ pub enum CliAction {
     ExecBwrap {
         bwrap_json: PathBuf,
         seccomp_bpf: Option<PathBuf>,
+        multi_uid: Option<MultiUidSpec>,
         cmd: Vec<String>,
+        fallback_cmd: Option<Vec<String>>,
     },
 }
 
@@ -465,26 +578,57 @@ fn parse_exec_bwrap(args: &[String]) -> Result<CliAction, String> {
     }
     let bwrap_json = PathBuf::from(&args[0]);
     let mut seccomp_bpf = None;
+    let mut multi_uid = None;
     let mut idx = 1;
-    if idx < args.len() && args[idx] == "--seccomp-bpf" {
-        idx += 1;
-        if idx >= args.len() {
-            return Err("[HATA] --seccomp-bpf yolu eksik.".into());
+    while idx < args.len() && args[idx] != "--" {
+        match args[idx].as_str() {
+            "--seccomp-bpf" => {
+                idx += 1;
+                if idx >= args.len() {
+                    return Err("[HATA] --seccomp-bpf yolu eksik.".into());
+                }
+                seccomp_bpf = Some(PathBuf::from(&args[idx]));
+                idx += 1;
+            }
+            "--multi-uid" => {
+                idx += 1;
+                if idx >= args.len() {
+                    return Err("[HATA] --multi-uid aralığı eksik.".into());
+                }
+                multi_uid = Some(MultiUidSpec::parse(&args[idx])?);
+                idx += 1;
+            }
+            other => {
+                return Err(format!(
+                    "[HATA] --exec-bwrap için bilinmeyen seçenek: {other}"
+                ));
+            }
         }
-        seccomp_bpf = Some(PathBuf::from(&args[idx]));
-        idx += 1;
     }
     if idx >= args.len() || args[idx] != "--" {
         return Err("[HATA] --exec-bwrap için '--' ayırıcısı eksik.".into());
     }
-    let cmd = args[idx + 1..].to_vec();
+    let tail = &args[idx + 1..];
+    let (cmd, fallback_cmd) =
+        if let Some(sep_pos) = tail.iter().position(|a| a == FALLBACK_CMD_SENTINEL) {
+            let primary = tail[..sep_pos].to_vec();
+            let fallback = tail[sep_pos + 1..].to_vec();
+            if fallback.is_empty() {
+                return Err("[HATA] --exec-bwrap yedek komut eksik.".into());
+            }
+            (primary, Some(fallback))
+        } else {
+            (tail.to_vec(), None)
+        };
     if cmd.is_empty() {
         return Err("[HATA] --exec-bwrap çalıştırılacak komut eksik.".into());
     }
     Ok(CliAction::ExecBwrap {
         bwrap_json,
         seccomp_bpf,
+        multi_uid,
         cmd,
+        fallback_cmd,
     })
 }
 
@@ -772,7 +916,9 @@ mod tests {
             CliAction::ExecBwrap {
                 bwrap_json,
                 seccomp_bpf,
+                multi_uid,
                 cmd,
+                fallback_cmd,
             } => {
                 assert_eq!(
                     bwrap_json,
@@ -782,10 +928,68 @@ mod tests {
                     seccomp_bpf,
                     Some(PathBuf::from("/run/user/1000/safebox/seccomp.bpf"))
                 );
+                assert_eq!(multi_uid, None);
                 assert_eq!(cmd, vec!["bwrap", "--ro-bind", "/", "/"]);
+                assert_eq!(fallback_cmd, None);
             }
             other => panic!("unexpected action: {other:?}"),
         }
+
+        let multi_act = parse_args([
+            "--exec-bwrap",
+            "/run/user/1000/safebox/bwrap.json",
+            "--multi-uid",
+            "100000:65536:200000:65536",
+            "--",
+            "bwrap",
+            "--cap-drop",
+            "ALL",
+            FALLBACK_CMD_SENTINEL,
+            "bwrap",
+            "--unshare-all",
+        ])
+        .unwrap();
+        match multi_act {
+            CliAction::ExecBwrap {
+                multi_uid,
+                cmd,
+                fallback_cmd,
+                ..
+            } => {
+                let spec = multi_uid.expect("expected multi_uid");
+                assert_eq!(spec.subuid_start, 100000);
+                assert_eq!(spec.subuid_count, 65536);
+                assert_eq!(spec.subgid_start, 200000);
+                assert_eq!(spec.mapped_count(), 65535);
+                assert_eq!(cmd, vec!["bwrap", "--cap-drop", "ALL"]);
+                assert_eq!(
+                    fallback_cmd,
+                    Some(vec!["bwrap".to_string(), "--unshare-all".to_string()])
+                );
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn subid_range_parser_matches_username_and_uid_and_rejects_small_ranges() {
+        let sample = "# comment\nalice:100000:65536\n1001:200000:65536\ntiny:300000:100\n";
+        assert_eq!(
+            parse_subid_range(sample, Some("alice"), 1000),
+            Some(SubIdRange {
+                start: 100000,
+                count: 65536
+            })
+        );
+        assert_eq!(
+            parse_subid_range(sample, Some("bob"), 1001),
+            Some(SubIdRange {
+                start: 200000,
+                count: 65536
+            })
+        );
+        assert_eq!(parse_subid_range(sample, Some("tiny"), 1002), None);
+        assert_eq!(parse_subid_range(sample, Some("missing"), 9999), None);
     }
 
     #[test]

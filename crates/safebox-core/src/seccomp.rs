@@ -25,6 +25,11 @@ const CLONE_NAMESPACE_FLAGS: u32 = 0x0000_0080 // CLONE_NEWTIME
     | 0x2000_0000 // CLONE_NEWPID
     | 0x4000_0000; // CLONE_NEWNET
 
+const AF_UNIX: u32 = 1;
+const AF_INET: u32 = 2;
+const AF_INET6: u32 = 10;
+const AF_NETLINK: u32 = 16;
+
 const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
 const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
@@ -65,49 +70,72 @@ impl TargetArch {
             Self::Aarch64 => 220,
         }
     }
+
+    fn socket_syscall(self) -> u32 {
+        match self {
+            Self::X86_64 => 41,
+            Self::Aarch64 => 198,
+        }
+    }
 }
 
 // Sorted unique syscall numbers matching the hardened denylist:
 // Namespace creation through clone flags is denied; clone3 returns ENOSYS so
 // libc can fall back to clone, where the namespace flags are inspectable.
+// socket() is restricted to AF_UNIX, AF_INET, AF_INET6, and AF_NETLINK.
 // Nested namespaces/mounts: unshare, setns, mount, umount2, pivot_root, chroot,
 //   move_mount, open_tree, fsopen, fsconfig, fsmount, fspick, mount_setattr
-// Kernel/module/hw/reboot: kexec_load, kexec_file_load, init_module, finit_module,
-//   delete_module, reboot, swapon, swapoff, acct, quotactl, quotactl_fd, syslog,
-//   vhangup, ioperm, iopl, modify_ldt
-// High-risk attack surface: bpf, userfaultfd, io_uring_setup/enter/register,
-//   perf_event_open, lookup_dcookie, open_by_handle_at, name_to_handle_at,
-//   add_key, request_key, keyctl, ptrace, process_vm_readv, process_vm_writev
-const X86_64_DENIED_NRS: [u32; 44] = [
+// Kernel/module/hw/reboot/time/hostname: kexec_load, kexec_file_load, init_module,
+//   finit_module, delete_module, reboot, swapon, swapoff, acct, quotactl, quotactl_fd,
+//   syslog, vhangup, ioperm, iopl, modify_ldt, personality, adjtimex, settimeofday,
+//   sethostname, setdomainname, clock_settime, clock_adjtime
+// High-risk attack surface & NUMA/cross-process: bpf, userfaultfd,
+//   io_uring_setup/enter/register, perf_event_open, lookup_dcookie,
+//   open_by_handle_at, name_to_handle_at, add_key, request_key, keyctl,
+//   ptrace, process_vm_readv, process_vm_writev, pidfd_getfd, process_madvise,
+//   process_mrelease, kcmp, mbind, set_mempolicy, migrate_pages, move_pages
+const X86_64_DENIED_NRS: [u32; 59] = [
     101, // ptrace
     103, // syslog
+    135, // personality
     153, // vhangup
     154, // modify_ldt
     155, // pivot_root
+    159, // adjtimex
     161, // chroot
     163, // acct
+    164, // settimeofday
     165, // mount
     166, // umount2
     167, // swapon
     168, // swapoff
     169, // reboot
+    170, // sethostname
+    171, // setdomainname
     172, // iopl
     173, // ioperm
     175, // init_module
     176, // delete_module
     179, // quotactl
     212, // lookup_dcookie
+    227, // clock_settime
+    237, // mbind
+    238, // set_mempolicy
     246, // kexec_load
     248, // add_key
     249, // request_key
     250, // keyctl
+    256, // migrate_pages
     272, // unshare
+    279, // move_pages
     298, // perf_event_open
     303, // name_to_handle_at
     304, // open_by_handle_at
+    305, // clock_adjtime
     308, // setns
     310, // process_vm_readv
     311, // process_vm_writev
+    312, // kcmp
     313, // finit_module
     320, // kexec_file_load
     321, // bpf
@@ -121,11 +149,14 @@ const X86_64_DENIED_NRS: [u32; 44] = [
     431, // fsconfig
     432, // fsmount
     433, // fspick
+    438, // pidfd_getfd
+    440, // process_madvise
     442, // mount_setattr
     443, // quotactl_fd
+    448, // process_mrelease
 ];
 
-const AARCH64_DENIED_NRS: [u32; 41] = [
+const AARCH64_DENIED_NRS: [u32; 56] = [
     18,  // lookup_dcookie
     39,  // umount2
     40,  // mount
@@ -134,24 +165,36 @@ const AARCH64_DENIED_NRS: [u32; 41] = [
     58,  // vhangup
     60,  // quotactl
     89,  // acct
+    92,  // personality
     97,  // unshare
     104, // kexec_load
     105, // init_module
     106, // delete_module
+    112, // clock_settime
     116, // syslog
     117, // ptrace
     142, // reboot
+    161, // sethostname
+    162, // setdomainname
+    170, // settimeofday
+    171, // adjtimex
     217, // add_key
     218, // request_key
     219, // keyctl
     224, // swapon
     225, // swapoff
+    235, // mbind
+    237, // set_mempolicy
+    238, // migrate_pages
+    239, // move_pages
     241, // perf_event_open
     264, // name_to_handle_at
     265, // open_by_handle_at
+    266, // clock_adjtime
     268, // setns
     270, // process_vm_readv
     271, // process_vm_writev
+    272, // kcmp
     273, // finit_module
     280, // bpf
     282, // userfaultfd
@@ -165,8 +208,11 @@ const AARCH64_DENIED_NRS: [u32; 41] = [
     431, // fsconfig
     432, // fsmount
     433, // fspick
+    438, // pidfd_getfd
+    440, // process_madvise
     442, // mount_setattr
     443, // quotactl_fd
+    448, // process_mrelease
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,10 +252,34 @@ pub fn build_bpf_for_arch(arch: TargetArch) -> Result<Vec<u8>, String> {
     ];
 
     let mut checks: Vec<(u16, u32)> = Vec::with_capacity(denied.len() + 1);
-    let special_policy_len = 7;
+
+    // Inspect clone's flags so ordinary fork/thread creation remains available.
+    // Return ALLOW immediately for non-namespace clone so A = args[0] never
+    // leaks into subsequent syscall-number checks (clone3, socket, x32, denied table).
+    // clone3's flags are behind a userspace pointer, so ENOSYS deliberately
+    // asks libc to use the inspectable clone fallback.
+    // Restrict socket() domains to AF_UNIX, AF_INET, AF_INET6, and AF_NETLINK.
+    let special_insns = [
+        SockFilter::new(BPF_JMP_JEQ_K, 0, 4, arch.clone_syscall()),
+        SockFilter::new(BPF_LD_W_ABS, 0, 0, SECCOMP_DATA_ARGS_OFFSET),
+        SockFilter::new(BPF_JMP_JSET_K, 0, 1, CLONE_NAMESPACE_FLAGS),
+        SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ERRNO_EPERM),
+        SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ALLOW),
+        SockFilter::new(BPF_JMP_JEQ_K, 0, 1, 435), // clone3 on x86_64 and aarch64
+        SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ERRNO_ENOSYS),
+        SockFilter::new(BPF_JMP_JEQ_K, 0, 7, arch.socket_syscall()),
+        SockFilter::new(BPF_LD_W_ABS, 0, 0, SECCOMP_DATA_ARGS_OFFSET),
+        SockFilter::new(BPF_JMP_JEQ_K, 4, 0, AF_UNIX),
+        SockFilter::new(BPF_JMP_JEQ_K, 3, 0, AF_INET),
+        SockFilter::new(BPF_JMP_JEQ_K, 2, 0, AF_INET6),
+        SockFilter::new(BPF_JMP_JEQ_K, 1, 0, AF_NETLINK),
+        SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ERRNO_EPERM),
+        SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ALLOW),
+    ];
+
     if arch == TargetArch::X86_64 {
         // Allow the syscall-skip sentinel and block the x32 ABI.
-        let skip_to_allow = u8::try_from(special_policy_len + denied.len() + 1)
+        let skip_to_allow = u8::try_from(special_insns.len() + denied.len() + 1)
             .map_err(|_| "Jump offset overflow in Seccomp BPF".to_string())?;
         insns.push(SockFilter::new(
             BPF_JMP_JEQ_K,
@@ -220,20 +290,7 @@ pub fn build_bpf_for_arch(arch: TargetArch) -> Result<Vec<u8>, String> {
         checks.push((BPF_JMP_JGE_K, X32_SYSCALL_BIT));
     }
 
-    // Inspect clone's flags so ordinary fork/thread creation remains available.
-    // Return ALLOW immediately for non-namespace clone so A = args[0] never
-    // leaks into subsequent syscall-number checks (clone3, x32, denied table).
-    // clone3's flags are behind a userspace pointer, so ENOSYS deliberately
-    // asks libc to use the inspectable clone fallback.
-    insns.extend_from_slice(&[
-        SockFilter::new(BPF_JMP_JEQ_K, 0, 4, arch.clone_syscall()),
-        SockFilter::new(BPF_LD_W_ABS, 0, 0, SECCOMP_DATA_ARGS_OFFSET),
-        SockFilter::new(BPF_JMP_JSET_K, 0, 1, CLONE_NAMESPACE_FLAGS),
-        SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ERRNO_EPERM),
-        SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ALLOW),
-        SockFilter::new(BPF_JMP_JEQ_K, 0, 1, 435), // clone3 on x86_64 and aarch64
-        SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ERRNO_ENOSYS),
-    ]);
+    insns.extend_from_slice(&special_insns);
 
     for &nr in denied {
         checks.push((BPF_JMP_JEQ_K, nr));
@@ -400,6 +457,22 @@ mod tests {
             // clone3 returns ENOSYS so libc falls back to inspectable clone()
             assert_eq!(eval_bpf(&insns, audit, 435, 0), SCMP_ACT_ERRNO_ENOSYS);
 
+            // socket() allows AF_UNIX, AF_INET, AF_INET6, AF_NETLINK and denies exotic domains
+            let socket_nr = target.socket_syscall();
+            for allowed_domain in [AF_UNIX, AF_INET, AF_INET6, AF_NETLINK] {
+                assert_eq!(
+                    eval_bpf(&insns, audit, socket_nr, allowed_domain),
+                    SCMP_ACT_ALLOW
+                );
+            }
+            for denied_domain in [0u32, 17, 29, 30, 31, 39, 40] {
+                // AF_UNSPEC, AF_PACKET, AF_CAN, AF_TIPC, AF_BLUETOOTH, AF_NFC, AF_VSOCK
+                assert_eq!(
+                    eval_bpf(&insns, audit, socket_nr, denied_domain),
+                    SCMP_ACT_ERRNO_EPERM
+                );
+            }
+
             // Every denied syscall fails with EPERM; regular syscalls succeed
             for &denied_nr in target.denied_syscalls() {
                 assert_eq!(eval_bpf(&insns, audit, denied_nr, 0), SCMP_ACT_ERRNO_EPERM);
@@ -429,8 +502,10 @@ mod tests {
                 assert!(win[0] < win[1], "unsorted or duplicate syscall: {win:?}");
             }
         }
+        assert!(!X86_64_DENIED_NRS.contains(&41));
         assert!(!X86_64_DENIED_NRS.contains(&56));
         assert!(!X86_64_DENIED_NRS.contains(&435));
+        assert!(!AARCH64_DENIED_NRS.contains(&198));
         assert!(!AARCH64_DENIED_NRS.contains(&220));
         assert!(!AARCH64_DENIED_NRS.contains(&435));
     }
@@ -508,12 +583,20 @@ mod tests {
             "ctypes.set_errno(0)\n",
             "r = libc.syscall(clone_nr, 0x80010100, 0, 0, 0, 0, 0)\n",
             "assert r == -1 and ctypes.get_errno() == errno.EINVAL, ('CLONE_IO non-ns clone reached kernel', r, ctypes.get_errno())\n",
-            "nrs = {'x86_64': [272, 321, 323, 246, 250, 425, 101], 'aarch64': [97, 280, 282, 104, 219, 425, 117]}[platform.machine().lower()]\n",
+            "nrs = {'x86_64': [135, 272, 312, 321, 323, 246, 250, 425, 438, 448, 101], 'aarch64': [92, 97, 272, 280, 282, 104, 219, 425, 438, 448, 117]}[platform.machine().lower()]\n",
             "for nr in nrs:\n",
             "    ctypes.set_errno(0)\n",
             "    r = libc.syscall(nr, 0, 0, 0, 0, 0, 0)\n",
             "    assert r == -1 and ctypes.get_errno() == errno.EPERM, (nr, r, ctypes.get_errno())\n",
-            "print('RUST_SECCOMP_OK: fork, thread, subprocess, clone flags, clone3 fallback')\n"
+            "import socket\n",
+            "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n",
+            "s.close()\n",
+            "sock_nr = {'x86_64': 41, 'aarch64': 198}[platform.machine().lower()]\n",
+            "for fam in (17, 40):\n",
+            "    ctypes.set_errno(0)\n",
+            "    r = libc.syscall(sock_nr, fam, 1, 0)\n",
+            "    assert r == -1 and ctypes.get_errno() == errno.EPERM, ('socket domain', fam, r, ctypes.get_errno())\n",
+            "print('RUST_SECCOMP_OK: fork, thread, subprocess, clone flags, clone3 fallback, socket domains')\n"
         );
 
         let mut cmd = Command::new("bwrap");

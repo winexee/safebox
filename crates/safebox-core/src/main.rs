@@ -54,8 +54,16 @@ fn main() {
         Ok(CliAction::ExecBwrap {
             bwrap_json,
             seccomp_bpf,
+            multi_uid,
             cmd,
-        }) => exec_bwrap_bridge(&bwrap_json, seccomp_bpf.as_deref(), &cmd),
+            fallback_cmd,
+        }) => exec_bwrap_bridge(
+            &bwrap_json,
+            seccomp_bpf.as_deref(),
+            multi_uid,
+            &cmd,
+            fallback_cmd.as_deref(),
+        ),
         Ok(CliAction::Run(cfg)) => run_engine(cfg),
         Err(err_msg) => {
             let paths = RuntimePaths::from_env();

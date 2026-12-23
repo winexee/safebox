@@ -270,10 +270,29 @@ pub(crate) fn build_host_mount_args(
     Ok(args)
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct BwrapFeatures {
+    pub disable_userns: bool,
+    pub assert_userns_disabled: bool,
+    pub tmp_overlay: bool,
+    pub multi_uid: bool,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_bwrap_args(
     cfg: &SandboxConfig,
     paths: &RuntimePaths,
     disp: &str,
+    log: &mut Option<EngineLog>,
+) -> Result<Vec<String>, String> {
+    build_bwrap_args_with_features(cfg, paths, disp, BwrapFeatures::default(), log)
+}
+
+pub(crate) fn build_bwrap_args_with_features(
+    cfg: &SandboxConfig,
+    paths: &RuntimePaths,
+    disp: &str,
+    features: BwrapFeatures,
     log: &mut Option<EngineLog>,
 ) -> Result<Vec<String>, String> {
     let mut emit = |msg: &str| {
@@ -289,37 +308,64 @@ pub(crate) fn build_bwrap_args(
     };
     let share_enabled = cfg.share_folder && cfg.mode == SandboxMode::Rootfs;
 
-    let mapped_id = if cfg.experimental_sudo { "0" } else { "1000" };
-    let mut args: Vec<String> = vec![
-        "--clearenv".into(),
-        "--unshare-user".into(),
-        "--unshare-ipc".into(),
-        "--unshare-pid".into(),
-        "--unshare-uts".into(),
-        "--unshare-cgroup-try".into(),
-        "--uid".into(),
-        mapped_id.into(),
-        "--gid".into(),
-        mapped_id.into(),
+    if (cfg.experimental_writable || cfg.experimental_sudo || features.multi_uid)
+        && cfg.mode != SandboxMode::Rootfs
+    {
+        return Err(
+            "Yazılabilir katman ve deneysel sudo yalnızca RootFS modunda kullanılabilir.".into(),
+        );
+    }
+
+    let mut args: Vec<String> = vec!["--clearenv".into()];
+    if features.multi_uid {
+        // User namespace is pre-created via unshare(CLONE_NEWUSER) + newuidmap/newgidmap
+        // with uid 0 mapped to host uid and 1..N mapped to subuid/subgid.
+        args.extend([
+            "--unshare-ipc".into(),
+            "--unshare-pid".into(),
+            "--unshare-uts".into(),
+            "--unshare-cgroup-try".into(),
+        ]);
+    } else {
+        let mapped_id = if cfg.experimental_sudo { "0" } else { "1000" };
+        args.extend([
+            "--unshare-all".into(),
+            "--unshare-user".into(),
+            "--uid".into(),
+            mapped_id.into(),
+            "--gid".into(),
+            mapped_id.into(),
+        ]);
+        if features.disable_userns {
+            args.push("--disable-userns".into());
+            if features.assert_userns_disabled {
+                args.push("--assert-userns-disabled".into());
+            }
+        }
+    }
+
+    args.extend([
+        "--cap-drop".into(),
+        "ALL".into(),
         "--hostname".into(),
         "safebox-sandbox".into(),
-    ];
+    ]);
 
-    if cfg.experimental_writable || cfg.experimental_sudo {
-        if cfg.mode != SandboxMode::Rootfs {
-            return Err(
-                "Yazılabilir katman ve deneysel sudo yalnızca RootFS modunda kullanılabilir."
-                    .into(),
-            );
+    if features.multi_uid {
+        for cap in [
+            "CAP_DAC_OVERRIDE",
+            "CAP_FOWNER",
+            "CAP_CHOWN",
+            "CAP_SETUID",
+            "CAP_SETGID",
+            "CAP_FSETID",
+        ] {
+            args.extend(["--cap-add".into(), cap.into()]);
         }
-        args.extend([
-            "--cap-add".into(),
-            "CAP_DAC_OVERRIDE".into(),
-            "--cap-add".into(),
-            "CAP_FOWNER".into(),
-            "--cap-add".into(),
-            "CAP_CHOWN".into(),
-        ]);
+    } else if cfg.experimental_writable || cfg.experimental_sudo {
+        for cap in ["CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_CHOWN"] {
+            args.extend(["--cap-add".into(), cap.into()]);
+        }
     }
 
     match cfg.mode {
@@ -347,27 +393,44 @@ pub(crate) fn build_bwrap_args(
                 "/var/lib/dbus/machine-id",
             )?;
             if cfg.experimental_writable {
-                let overlay_upper = paths.overlay_dir.join("upper");
-                let overlay_work = paths.overlay_dir.join("work");
-                args.extend([
-                    "--overlay-src".into(),
-                    cfg.rootfs.to_string_lossy().into_owned(),
-                    "--overlay".into(),
-                    overlay_upper.to_string_lossy().into_owned(),
-                    overlay_work.to_string_lossy().into_owned(),
-                    "/".into(),
-                ]);
+                if features.multi_uid && features.tmp_overlay {
+                    // Option A: in-memory --tmp-overlay leaves zero subuid-owned files on host disk.
+                    args.extend([
+                        "--overlay-src".into(),
+                        cfg.rootfs.to_string_lossy().into_owned(),
+                        "--tmp-overlay".into(),
+                        "/".into(),
+                    ]);
+                } else {
+                    let overlay_upper = paths.overlay_dir.join("upper");
+                    let overlay_work = paths.overlay_dir.join("work");
+                    args.extend([
+                        "--overlay-src".into(),
+                        cfg.rootfs.to_string_lossy().into_owned(),
+                        "--overlay".into(),
+                        overlay_upper.to_string_lossy().into_owned(),
+                        overlay_work.to_string_lossy().into_owned(),
+                        "/".into(),
+                    ]);
+                }
             } else {
                 push_bind(&mut args, "--ro-bind", &cfg.rootfs, "/");
             }
-            for f in [
-                "passwd",
-                "group",
-                "shadow",
-                "nsswitch.conf",
-                "hostname",
-                "hosts",
-            ] {
+            // In multi-UID writable mode, keep the RootFS's own /etc/{passwd,group,shadow}
+            // writable on the overlay so apt/dpkg/adduser can use system accounts (_apt, etc.).
+            let guest_etc_files: &[&str] = if features.multi_uid && cfg.experimental_writable {
+                &["nsswitch.conf", "hostname", "hosts"]
+            } else {
+                &[
+                    "passwd",
+                    "group",
+                    "shadow",
+                    "nsswitch.conf",
+                    "hostname",
+                    "hosts",
+                ]
+            };
+            for &f in guest_etc_files {
                 reject_if_rootfs_symlink(&cfg.rootfs.join("etc").join(f), f)?;
                 push_bind(
                     &mut args,
@@ -566,6 +629,9 @@ pub(crate) fn build_bwrap_args(
             "/bin/bash".into(),
         ]);
     }
+    if features.multi_uid {
+        args.extend(["--setenv".into(), "SAFEBOX_MULTI_UID".into(), "1".into()]);
+    }
 
     let forwarded_lang = resolve_guest_lang(
         env::var("SAFEBOX_LANG").ok().as_deref(),
@@ -600,6 +666,9 @@ pub(crate) fn build_bwrap_args(
 
     if cfg.net {
         emit("[BİLGİ] Ağ namespace'i paylaşılıyor (Ana makine internet erişimi).");
+        if !features.multi_uid {
+            args.push("--share-net".into());
+        }
         if cfg.mode == SandboxMode::Rootfs {
             reject_if_rootfs_symlink_except(
                 &cfg.rootfs.join("etc/resolv.conf"),
@@ -641,7 +710,9 @@ pub(crate) fn build_bwrap_args(
                 }
             }
         }
-        args.push("--unshare-net".into());
+        if features.multi_uid {
+            args.push("--unshare-net".into());
+        }
     }
 
     if cfg.audio {
@@ -973,8 +1044,10 @@ mod tests {
         };
         let mut log = None;
         let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();
-        assert!(args.contains(&"--unshare-cgroup-try".to_string()));
-        assert!(args.contains(&"--unshare-net".to_string()));
+        assert!(args.contains(&"--unshare-all".to_string()));
+        assert!(args.contains(&"--unshare-user".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--cap-drop", "ALL"]));
+        assert!(!args.contains(&"--share-net".to_string()));
         assert!(args.windows(2).any(|w| w == ["--seccomp", "7"]));
         assert!(args.windows(2).any(|w| w == ["--info-fd", "8"]));
         assert!(args
@@ -1082,11 +1155,10 @@ mod tests {
                 assert_ne!(mount[2], "/etc/gshadow", "gshadow path mounted: {mount:?}");
             }
         }
+        assert!(args.contains(&"--unshare-all".to_string()));
         assert!(args.contains(&"--unshare-user".to_string()));
-        assert!(args.contains(&"--unshare-pid".to_string()));
-        assert!(args.contains(&"--unshare-ipc".to_string()));
-        assert!(args.contains(&"--unshare-uts".to_string()));
-        assert!(args.contains(&"--unshare-cgroup-try".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--cap-drop", "ALL"]));
+        assert!(!args.contains(&"--share-net".to_string()));
         assert!(args.windows(2).any(|args| args == ["--seccomp", "7"]));
         assert!(args.windows(3).any(|args| {
             args[0] == "--ro-bind"
@@ -1669,6 +1741,74 @@ mod tests {
 
         sudo_cfg.mode = SandboxMode::Host;
         assert!(build_bwrap_args(&sudo_cfg, &paths, ":10", &mut log).is_err());
+
+        // Multi-UID + writable uses --tmp-overlay, drops ALL caps before adding setuid/setgid/chown,
+        // omits --unshare-user/--uid/--gid, and leaves /etc/{passwd,group,shadow} writable on overlay.
+        let mut multi_cfg = writable_cfg.clone();
+        multi_cfg.experimental_sudo = true;
+        multi_cfg.net = true;
+        let multi_features = BwrapFeatures {
+            disable_userns: true,
+            assert_userns_disabled: true,
+            tmp_overlay: true,
+            multi_uid: true,
+        };
+        let multi_args =
+            build_bwrap_args_with_features(&multi_cfg, &paths, ":10", multi_features, &mut log)
+                .unwrap();
+        assert!(!multi_args.contains(&"--unshare-user".to_string()));
+        assert!(!multi_args.contains(&"--unshare-all".to_string()));
+        assert!(!multi_args.contains(&"--uid".to_string()));
+        assert!(!multi_args.contains(&"--gid".to_string()));
+        assert!(!multi_args.contains(&"--disable-userns".to_string()));
+        assert!(multi_args.windows(2).any(|w| w == ["--cap-drop", "ALL"]));
+        for cap in [
+            "CAP_DAC_OVERRIDE",
+            "CAP_FOWNER",
+            "CAP_CHOWN",
+            "CAP_SETUID",
+            "CAP_SETGID",
+            "CAP_FSETID",
+        ] {
+            assert!(
+                multi_args.windows(2).any(|w| w == ["--cap-add", cap]),
+                "missing cap {cap}"
+            );
+        }
+        assert!(multi_args.windows(2).any(|w| w == ["--tmp-overlay", "/"]));
+        assert!(!multi_args.contains(&"--overlay".to_string()));
+        assert!(multi_args
+            .windows(3)
+            .any(|w| w == ["--setenv", "SAFEBOX_MULTI_UID", "1"]));
+        for omitted in ["/etc/passwd", "/etc/group", "/etc/shadow"] {
+            assert!(
+                !multi_args.windows(3).any(|w| w[2] == omitted),
+                "multi-UID writable mode must not ro-bind {omitted}"
+            );
+        }
+
+        // Single-UID with disable_userns + net=true emits --unshare-all, --share-net, --disable-userns, --assert-userns-disabled.
+        let single_hardened = build_bwrap_args_with_features(
+            &multi_cfg,
+            &paths,
+            ":10",
+            BwrapFeatures {
+                disable_userns: true,
+                assert_userns_disabled: true,
+                tmp_overlay: true,
+                multi_uid: false,
+            },
+            &mut log,
+        )
+        .unwrap();
+        assert!(single_hardened.contains(&"--unshare-all".to_string()));
+        assert!(single_hardened.contains(&"--unshare-user".to_string()));
+        assert!(single_hardened.contains(&"--share-net".to_string()));
+        assert!(single_hardened.contains(&"--disable-userns".to_string()));
+        assert!(single_hardened.contains(&"--assert-userns-disabled".to_string()));
+        assert!(single_hardened
+            .windows(2)
+            .any(|w| w == ["--cap-drop", "ALL"]));
 
         let _ = fs::remove_dir_all(&tmp);
     }

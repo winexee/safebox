@@ -422,6 +422,24 @@ class TestSafeBoxUserSettings(unittest.TestCase):
         self.assertFalse(g2h.sync_once())
         self.assertEqual(boards[":10"], "from-guest")
 
+        # 3. Hardening: _build_env clears inherited XAUTHORITY when None, and guest_to_host strips escape/BiDi/NUL.
+        with mock.patch.dict(os.environ, {"XAUTHORITY": "/tmp/host-secret-xauth"}, clear=False):
+            env_none = g2h._build_env(":10", None)
+            self.assertEqual(env_none["DISPLAY"], ":10")
+            self.assertNotIn("XAUTHORITY", env_none)
+            env_set = g2h._build_env(":10", "/run/user/1000/safebox/Xauthority")
+            self.assertEqual(env_set["XAUTHORITY"], "/run/user/1000/safebox/Xauthority")
+
+        self.assertEqual(
+            safebox_gui_state.sanitize_guest_clipboard_text(
+                "ok\x1b[31mred\x1b[0m\x00\u202eevil\x1b]0;title\x07!"
+            ),
+            "okredevil!",
+        )
+        boards[":10"] = "safe\x1b[31m!\x00\u202e"
+        self.assertTrue(g2h.sync_once())
+        self.assertEqual(boards[":0"], "safe!")
+
         # bidirectional: both ways without echo loop
         bidi = make_bridge("bidirectional")
         bidi._last_host = boards[":0"]

@@ -36,6 +36,8 @@ const SIGKILL_NUM: i32 = 9;
 const SIGTERM_NUM: i32 = 15;
 const SIG_ERR: usize = usize::MAX;
 pub const O_NONBLOCK: i32 = 0o4000;
+pub const O_CLOEXEC: i32 = 0o2000000;
+pub const CLONE_NEWUSER: i32 = 0x1000_0000;
 #[cfg(target_arch = "aarch64")]
 pub const O_DIRECTORY: i32 = 0o40000;
 #[cfg(not(target_arch = "aarch64"))]
@@ -85,9 +87,18 @@ extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
     fn getuid() -> u32;
     fn geteuid() -> u32;
+    fn getgid() -> u32;
     fn dup2(oldfd: i32, newfd: i32) -> i32;
     fn close(fd: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn pipe2(fds: *mut i32, flags: i32) -> i32;
+    fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+    fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+    fn fork() -> i32;
+    fn unshare(flags: i32) -> i32;
+    fn setresuid(ruid: u32, euid: u32, suid: u32) -> i32;
+    fn setresgid(rgid: u32, egid: u32, sgid: u32) -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     fn signal(signum: i32, handler: usize) -> usize;
     fn time(tloc: *mut isize) -> isize;
     fn localtime_r(timep: *const isize, result: *mut Tm) -> *mut Tm;
@@ -194,6 +205,133 @@ pub fn current_uid() -> u32 {
 
 pub fn current_euid() -> u32 {
     unsafe { geteuid() }
+}
+
+pub fn current_gid() -> u32 {
+    unsafe { getgid() }
+}
+
+pub(crate) fn username_for_uid_from_passwd(contents: &str, uid: u32) -> Option<String> {
+    let uid_str = uid.to_string();
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split(':');
+        let name = fields.next()?;
+        let _pw = fields.next()?;
+        let field_uid = fields.next()?;
+        if field_uid == uid_str && !name.is_empty() {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+pub fn current_username() -> Option<String> {
+    let uid = current_uid();
+    if let Ok(contents) = fs::read_to_string("/etc/passwd") {
+        if let Some(name) = username_for_uid_from_passwd(&contents, uid) {
+            return Some(name);
+        }
+    }
+    std::env::var("USER").ok().filter(|v| !v.is_empty())
+}
+
+pub fn create_cloexec_pipe() -> io::Result<(RawFd, RawFd)> {
+    let mut fds = [0i32; 2];
+    if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((fds[0], fds[1]))
+}
+
+pub fn close_fd(fd: RawFd) {
+    if fd >= 0 {
+        unsafe {
+            let _ = close(fd);
+        }
+    }
+}
+
+pub fn write_fd_byte(fd: RawFd, byte: u8) -> io::Result<()> {
+    loop {
+        let n = unsafe { write(fd, (&byte as *const u8).cast::<std::ffi::c_void>(), 1) };
+        if n == 1 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+pub fn read_fd_byte(fd: RawFd) -> io::Result<Option<u8>> {
+    let mut byte = 0u8;
+    loop {
+        let n = unsafe { read(fd, (&mut byte as *mut u8).cast::<std::ffi::c_void>(), 1) };
+        if n == 1 {
+            return Ok(Some(byte));
+        }
+        if n == 0 {
+            return Ok(None);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+pub fn fork_process() -> io::Result<i32> {
+    let pid = unsafe { fork() };
+    if pid < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(pid)
+    }
+}
+
+pub fn unshare_userns() -> io::Result<()> {
+    if unsafe { unshare(CLONE_NEWUSER) } != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn set_res_uid_gid_root() -> io::Result<()> {
+    if unsafe { setresgid(0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { setresuid(0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn wait_child_exit_code(pid: i32) -> io::Result<i32> {
+    let mut status = 0i32;
+    loop {
+        let rc = unsafe { waitpid(pid, &mut status as *mut i32, 0) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        // POSIX wait status decoding
+        let term_sig = status & 0x7f;
+        if term_sig == 0 {
+            return Ok((status >> 8) & 0xff);
+        }
+        return Ok(128 + term_sig);
+    }
 }
 
 /// Ensures `path` exists as a non-symlink directory owned by `current_euid()` with strict `0700` mode.

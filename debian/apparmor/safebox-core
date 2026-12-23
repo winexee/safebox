@@ -1,0 +1,20 @@
+# Optional AppArmor profile draft for Ubuntu 24.04+ systems with
+# kernel.apparmor_restrict_unprivileged_userns=1.
+#
+# Allows /usr/bin/safebox-core to create an unprivileged user namespace
+# for multi-UID (--experimental-sudo with newuidmap/newgidmap) while
+# preserving SafeBox's automatic single-UID fallback if not installed.
+#
+# Manual installation (optional):
+#   sudo install -m 0644 debian/apparmor/safebox-core /etc/apparmor.d/safebox-core
+#   sudo apparmor_parser -r /etc/apparmor.d/safebox-core
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile safebox-core /usr/bin/safebox-core flags=(unconfined) {
+  userns,
+
+  # Site-specific additions and overrides. See local/README for details.
+  include if exists <local/safebox-core>
+}

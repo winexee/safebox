@@ -1251,9 +1251,26 @@ def should_skip_idle_poll(
     return previous_fingerprint == current_fingerprint
 
 
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_BIDI_OVERRIDE_CHARS = frozenset(
+    "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200e\u200f\u061c"
+)
+
+
+def sanitize_guest_clipboard_text(text):
+    """Strip NUL, ANSI/OSC escape sequences, and BiDi override characters from guest text."""
+    if not text:
+        return text
+    cleaned = _ANSI_OSC_RE.sub("", text)
+    cleaned = _ANSI_CSI_RE.sub("", cleaned)
+    cleaned = cleaned.replace("\x1b", "").replace("\x00", "")
+    return "".join(ch for ch in cleaned if ch not in _BIDI_OVERRIDE_CHARS)
+
+
 def detect_clipboard_tool(which=shutil.which):
-    """Return ('xclip', path) or ('xsel', path) for X11 text clipboard bridging, or (None, None)."""
-    for tool in ("xclip", "xsel"):
+    """Return ('xsel', path) or ('xclip', path) for X11 text clipboard bridging, or (None, None)."""
+    for tool in ("xsel", "xclip"):
         resolved = which(tool)
         if resolved:
             return tool, resolved
@@ -1291,6 +1308,7 @@ class TextClipboardBridge:
         self._thread = None
         self._last_host = None
         self._last_guest = None
+        self._writer_procs = {}
 
     def _build_env(self, display, xauthority):
         env = os.environ.copy()
@@ -1298,7 +1316,28 @@ class TextClipboardBridge:
             env["DISPLAY"] = display
         if xauthority:
             env["XAUTHORITY"] = xauthority
+        else:
+            env.pop("XAUTHORITY", None)
         return env
+
+    def _terminate_writer(self, display):
+        proc = self._writer_procs.pop(display, None)
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=0.5)
+        except OSError:
+            pass
+
+    def _terminate_all_writers(self):
+        for display in list(self._writer_procs.keys()):
+            self._terminate_writer(display)
 
     def _read_text(self, display, xauthority):
         if not display or not self.tool_path:
@@ -1330,11 +1369,26 @@ class TextClipboardBridge:
         if not display or not self.tool_path or text is None:
             return False
         payload = text.encode("utf-8")[: self.max_bytes]
-        cmd = (
-            [self.tool_path, "-selection", "clipboard", "-i"]
-            if self.tool_name == "xclip"
-            else [self.tool_path, "--clipboard", "--input"]
-        )
+        if self.tool_name == "xclip":
+            # Avoid accumulating background xclip selection-owner daemons per display.
+            self._terminate_writer(display)
+            cmd = [self.tool_path, "-selection", "clipboard", "-i", "-quiet"]
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=self._build_env(display, xauthority),
+                )
+                assert proc.stdin is not None
+                proc.stdin.write(payload)
+                proc.stdin.close()
+                self._writer_procs[display] = proc
+                return proc.poll() is None or proc.returncode == 0
+            except OSError:
+                return False
+        cmd = [self.tool_path, "--clipboard", "--input"]
         try:
             res = subprocess.run(
                 cmd,
@@ -1366,9 +1420,10 @@ class TextClipboardBridge:
             guest_text = self._read_text(self.guest_display, self.guest_xauthority)
             if guest_text is not None and guest_text != self._last_guest:
                 self._last_guest = guest_text
-                if guest_text != self._last_host:
-                    if self._write_text(self.host_display, self.host_xauthority, guest_text):
-                        self._last_host = guest_text
+                sanitized = sanitize_guest_clipboard_text(guest_text)
+                if sanitized != self._last_host:
+                    if self._write_text(self.host_display, self.host_xauthority, sanitized):
+                        self._last_host = sanitized
                         transferred = True
         return transferred
 
@@ -1397,3 +1452,4 @@ class TextClipboardBridge:
         self._thread = None
         if thread is not None and thread.is_alive():
             thread.join(timeout=1.5)
+        self._terminate_all_writers()
