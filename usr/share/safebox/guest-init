@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export HOME=/home/safebox
-if [ "${SAFEBOX_EXPERIMENTAL_SUDO:-0}" = "1" ] && [ "$(id -u)" = "0" ]; then
+if [ "${SAFEBOX_EXPERIMENTAL_SUDO:-0}" = "1" ] && [ "${EUID:-1000}" -eq 0 ]; then
     export USER=root
     export LOGNAME=root
 else
     export USER=safebox
     export LOGNAME=safebox
 fi
-if [ -z "${SHELL:-}" ] || [ ! -x "${SHELL:-}" ] || [ "$(basename "${SHELL}")" = "nologin" ]; then
+if [ -z "${SHELL:-}" ] || [ ! -x "${SHELL:-}" ] || [ "${SHELL##*/}" = "nologin" ]; then
     if [ -x /bin/bash ]; then
         export SHELL=/bin/bash
     elif [ -x /bin/sh ]; then
@@ -45,7 +45,7 @@ mkdir -p "$XDG_RUNTIME_DIR" /tmp/.ICE-unix "$HOME/.local/bin" 2>/dev/null || tru
 chmod 0700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
 chmod 1777 /tmp/.ICE-unix 2>/dev/null || true
 
-if [ "${SAFEBOX_MULTI_UID:-0}" = "1" ] && [ "$(id -u)" = "0" ]; then
+if [ "${SAFEBOX_MULTI_UID:-0}" = "1" ] && [ "${EUID:-1000}" -eq 0 ]; then
     if [ -w /etc/group ] && ! grep -q '^safebox:' /etc/group 2>/dev/null; then
         printf 'safebox:x:1000:\n' >> /etc/group 2>/dev/null || true
     fi
@@ -54,7 +54,7 @@ if [ "${SAFEBOX_MULTI_UID:-0}" = "1" ] && [ "$(id -u)" = "0" ]; then
     fi
 fi
 
-if [ "${SAFEBOX_EXPERIMENTAL_SUDO:-0}" = "1" ] && [ "$(id -u)" = "0" ] && ! command -v sudo >/dev/null 2>&1; then
+if [ "${SAFEBOX_EXPERIMENTAL_SUDO:-0}" = "1" ] && [ "${EUID:-1000}" -eq 0 ] && ! command -v sudo >/dev/null 2>&1; then
     cat > "$HOME/.local/bin/sudo" << 'SUDOEOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -1217,7 +1217,8 @@ fi
 if command -v gio >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; then
     for _desktop_file in /home/safebox/Desktop/*.desktop; do
         if [ -f "$_desktop_file" ]; then
-            _checksum="$(sha256sum "$_desktop_file" | awk '{print $1}')"
+            _checksum="$(sha256sum "$_desktop_file" 2>/dev/null || true)"
+            _checksum="${_checksum%% *}"
             if [ -n "$_checksum" ]; then
                 gio set -t string "$_desktop_file" metadata::xfce-exe-checksum "$_checksum" >/dev/null 2>&1 || true
             fi
