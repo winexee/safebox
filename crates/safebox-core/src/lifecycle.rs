@@ -783,6 +783,24 @@ fn run_idmap_helper(
     sub_start: u32,
     count: u32,
 ) -> Result<(), String> {
+    run_idmap_helper_with_timeout(
+        tool,
+        child_pid,
+        host_id,
+        sub_start,
+        count,
+        IDMAP_HELPER_TIMEOUT,
+    )
+}
+
+fn run_idmap_helper_with_timeout(
+    tool: &Path,
+    child_pid: i32,
+    host_id: u32,
+    sub_start: u32,
+    count: u32,
+    timeout: Duration,
+) -> Result<(), String> {
     let mut child = Command::new(tool)
         .args([
             child_pid.to_string(),
@@ -798,13 +816,13 @@ fn run_idmap_helper(
         .spawn()
         .map_err(|e| format!("{} çalıştırılamadı: {e}", tool.display()))?;
 
-    if !wait_child_briefly(&mut child, IDMAP_HELPER_TIMEOUT) {
+    if !wait_child_briefly(&mut child, timeout) {
         let _ = child.kill();
         let _ = child.wait();
         return Err(format!(
-            "{} zaman aşımına uğradı ({}s)",
+            "{} zaman aşımına uğradı ({}ms)",
             tool.display(),
-            IDMAP_HELPER_TIMEOUT.as_secs()
+            timeout.as_millis()
         ));
     }
 
@@ -3362,6 +3380,83 @@ mod tests {
         fs::set_permissions(&kernel_work, fs::Permissions::from_mode(0o000)).unwrap();
         cleanup_runtime_artifacts(&paths);
         assert!(!paths.overlay_dir.exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn idmap_helper_times_out_and_kills_hanging_child() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = env::temp_dir().join(format!("safebox_idmap_timeout_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let slow_helper = tmp.join("slow_newuidmap");
+        fs::write(&slow_helper, "#!/bin/sh\nexec sleep 10\n").unwrap();
+        fs::set_permissions(&slow_helper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = Instant::now();
+        let err = run_idmap_helper_with_timeout(
+            &slow_helper,
+            12345,
+            1000,
+            100000,
+            65535,
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(err.contains("zaman aşımına uğradı"), "err={err}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "timeout helper took too long: {elapsed:?}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn squashfs_validation_rejects_corrupt_and_symlinked_cache() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = env::temp_dir().join(format!("safebox_squash_corrupt_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let paths = RuntimePaths::for_test_base(&tmp);
+        ensure_runtime_dirs(&paths).unwrap();
+
+        // Short / invalid magic / directory are not valid SquashFS images
+        let short_file = tmp.join("short.sqfs");
+        fs::write(&short_file, b"hsqs").unwrap();
+        assert!(!is_squashfs_image(&short_file));
+        assert!(!is_squashfs_image(&tmp));
+
+        let bad_magic = tmp.join("bad_magic.sqfs");
+        fs::write(&bad_magic, vec![b'X'; 256]).unwrap();
+        assert!(!is_squashfs_image(&bad_magic));
+
+        // Corrupt SquashFS (valid magic >= 96 bytes, garbage body) must fail cleanly
+        let corrupt = tmp.join("corrupt.squashfs");
+        let mut payload = b"hsqs".to_vec();
+        payload.resize(512, 0xAB);
+        fs::write(&corrupt, &payload).unwrap();
+        assert!(is_squashfs_image(&corrupt));
+
+        let mut guard = RuntimeGuard::new(paths.clone());
+        guard.log = Some(EngineLog::open_truncate(&paths.engine_log).unwrap());
+        let rc = prepare_squashfs_rootfs(&corrupt, &mut guard).unwrap_err();
+        assert_eq!(rc, sys::EXIT_MISSING_ROOTFS);
+        assert!(!paths.log_dir.join(".rootfs-extracted.tmp").exists());
+
+        // Symlinked rootfs-extracted cache directory must be rejected fail-closed
+        let victim = tmp.join("victim_dir");
+        fs::create_dir_all(&victim).unwrap();
+        symlink(&victim, paths.log_dir.join("rootfs-extracted")).unwrap();
+        let rc_sym = prepare_squashfs_rootfs(&corrupt, &mut guard).unwrap_err();
+        assert!(
+            rc_sym == 1 || rc_sym == sys::EXIT_MISSING_ROOTFS,
+            "unexpected rc_sym={rc_sym}"
+        );
+        assert!(victim.is_dir());
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

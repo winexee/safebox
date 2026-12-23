@@ -131,7 +131,7 @@ sudo snap install safebox --classic
 
 ## ⚠️ Bilinen sınırlar
 
-- Sanal alanın içinde `sudo`, `apt install` ve `snap` ile paket kuramazsınız: RootFS salt okunurdur, çalışma alanları geçici `tmpfs`’tir ve `no_new_privs` yetki yükseltmeyi engeller.
+- Varsayılan oturumda sanal alan içinde `sudo`, `apt install` ve `snap` ile paket kuramazsınız: RootFS salt okunurdur, çalışma alanları geçici `tmpfs`’tir ve `no_new_privs` yetki yükseltmeyi engeller. (İzole RootFS modunda isteğe bağlı `--experimental-writable` ve `--experimental-sudo` seçenekleri oturumluk yazılabilir OverlayFS ve sistemde `uidmap` + `/etc/subuid`–`/etc/subgid` varsa Multi-UID / yoksa tek-UID sarmalayıcısı sağlar; ana makinede gerçek root yetkisi vermez.)
 - SafeBox ana makinenin Linux çekirdeğini paylaşır; tam donanım/çekirdek yalıtımı sağlamaz. Ağır sistem değişiklikleri, Windows `.exe`/Wine kurulumu veya zararlı yazılım analizi için QEMU/KVM tabanlı tam sanal makine kullanın.
 - Ofis ve benzeri uygulamalar için kurulum gerektirmeyen taşınabilir `.AppImage` dosyalarını, paylaşım klasörü etkinse oradan `./uygulama.AppImage --appimage-extract-and-run` ile çalıştırabilirsiniz. Çıkarma geçici alanı RAM/tmpfs kullanabilir; bellek sınırını göz önünde bulundurun.
 - Host Read-Only modunda ana sistem uygulamaları görünür, ancak salt okunurdur. Yazılabilir paylaşım yalnızca isteğe bağlı olarak izole RootFS modunda açılabilir.

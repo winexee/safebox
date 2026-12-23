@@ -1,6 +1,7 @@
 [package]
 name = "safebox-core"
 version.workspace = true
+rust-version.workspace = true
 edition = "2021"
 description = "Hardened Bubblewrap/Xephyr/Seccomp sandbox engine for SafeBox"
 license = "MIT"

@@ -1,6 +1,7 @@
 [package]
 name = "safebox-setup"
 version.workspace = true
+rust-version.workspace = true
 edition = "2021"
 description = "Atomic Debian/Ubuntu XFCE RootFS installer for SafeBox"
 license = "MIT"

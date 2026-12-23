@@ -2817,3 +2817,177 @@ fn real_bwrap_namespaces_cgroup_net_and_socket_domains() {
         "PID namespace must remain isolated under NET=1: {net_on_str}"
     );
 }
+
+#[test]
+fn real_multi_uid_userns_chown_tmp_overlay_and_zero_host_artifacts() {
+    let require_multi_uid = std::env::var_os("SAFEBOX_REQUIRE_MULTI_UID").is_some();
+    let has_uidmap =
+        Path::new("/usr/bin/newuidmap").is_file() && Path::new("/usr/bin/newgidmap").is_file();
+    if !has_uidmap {
+        eprintln!("SKIPPED: real Multi-UID test requires newuidmap/newgidmap (uidmap package)");
+        assert!(
+            !require_multi_uid,
+            "SAFEBOX_REQUIRE_MULTI_UID=1 but uidmap is missing"
+        );
+        return;
+    }
+
+    let uid = unsafe {
+        extern "C" {
+            fn getuid() -> u32;
+        }
+        getuid()
+    };
+    let user_name = std::env::var("USER").ok();
+    let parse_first = |path: &str| -> Option<(u32, u32)> {
+        let raw = fs::read_to_string(path).ok()?;
+        let uid_s = uid.to_string();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut parts = trimmed.split(':');
+            let (Some(o), Some(s), Some(c), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let (Ok(start), Ok(count)) = (s.trim().parse::<u32>(), c.trim().parse::<u32>()) else {
+                continue;
+            };
+            if start > 0
+                && count >= 1000
+                && start.checked_add(count).is_some()
+                && (user_name.as_deref() == Some(o.trim()) || o.trim() == uid_s)
+            {
+                return Some((start, count));
+            }
+        }
+        None
+    };
+
+    let (Some((su_start, su_count)), Some((sg_start, sg_count))) =
+        (parse_first("/etc/subuid"), parse_first("/etc/subgid"))
+    else {
+        eprintln!("SKIPPED: real Multi-UID test requires valid /etc/subuid and /etc/subgid ranges");
+        assert!(
+            !require_multi_uid,
+            "SAFEBOX_REQUIRE_MULTI_UID=1 but /etc/subuid or /etc/subgid range missing"
+        );
+        return;
+    };
+
+    let bwrap = find_in_host_path("bwrap").unwrap_or_else(|| PathBuf::from("/usr/bin/bwrap"));
+    let help = Command::new(&bwrap)
+        .arg("--help")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let has_tmp_overlay = help.contains("--overlay-src") && help.contains("--tmp-overlay");
+
+    let tmp = std::env::temp_dir().join(format!("safebox_real_multiuid_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let rt = tmp.join("rt");
+    fs::create_dir_all(&rt).unwrap();
+    fs::set_permissions(&rt, fs::Permissions::from_mode(0o700)).unwrap();
+    let bwrap_json = rt.join("bwrap.json");
+    let spec = format!("{su_start}:{su_count}:{sg_start}:{sg_count}");
+
+    let probe_py = concat!(
+        "import os, tempfile\n",
+        "assert os.geteuid() == 0, f'expected uid=0, got {os.geteuid()}'\n",
+        "uid_lines = [l.strip() for l in open('/proc/self/uid_map') if l.strip()]\n",
+        "gid_lines = [l.strip() for l in open('/proc/self/gid_map') if l.strip()]\n",
+        "assert len(uid_lines) >= 2, f'expected multi-UID uid_map, got {uid_lines}'\n",
+        "assert len(gid_lines) >= 2, f'expected multi-GID gid_map, got {gid_lines}'\n",
+        "p = '/tmp/multi_uid_chown_probe'\n",
+        "open(p, 'w').write('ok')\n",
+        "os.chown(p, 1000, 1000)\n",
+        "st = os.stat(p)\n",
+        "assert (st.st_uid, st.st_gid) == (1000, 1000), (st.st_uid, st.st_gid)\n",
+        "os.chown(p, 42, 42)\n",
+        "st2 = os.stat(p)\n",
+        "assert (st2.st_uid, st2.st_gid) == (42, 42), (st2.st_uid, st2.st_gid)\n",
+        "if os.environ.get('EXPECT_TMP_OVERLAY') == '1':\n",
+        "    probe_etc = '/etc/safebox-tmp-overlay-probe'\n",
+        "    open(probe_etc, 'w').write('ephemeral')\n",
+        "    os.chown(probe_etc, 1000, 1000)\n",
+        "    assert os.stat(probe_etc).st_uid == 1000\n",
+        "os.setresgid(1000, 1000, 1000)\n",
+        "os.setresuid(1000, 1000, 1000)\n",
+        "assert (os.geteuid(), os.getegid()) == (1000, 1000)\n",
+        "print('REAL_MULTI_UID_OK')\n",
+    );
+
+    let mut args: Vec<String> = vec![
+        "--exec-bwrap".into(),
+        bwrap_json.to_string_lossy().into_owned(),
+        "--multi-uid".into(),
+        spec,
+        "--".into(),
+        bwrap.to_string_lossy().into_owned(),
+        "--unshare-ipc".into(),
+        "--unshare-pid".into(),
+        "--unshare-uts".into(),
+        "--unshare-cgroup-try".into(),
+        "--unshare-net".into(),
+        "--cap-drop".into(),
+        "ALL".into(),
+        "--cap-add".into(),
+        "CAP_DAC_OVERRIDE".into(),
+        "--cap-add".into(),
+        "CAP_FOWNER".into(),
+        "--cap-add".into(),
+        "CAP_CHOWN".into(),
+        "--cap-add".into(),
+        "CAP_SETUID".into(),
+        "--cap-add".into(),
+        "CAP_SETGID".into(),
+        "--cap-add".into(),
+        "CAP_FSETID".into(),
+    ];
+    if has_tmp_overlay {
+        args.extend([
+            "--overlay-src".into(),
+            "/".into(),
+            "--tmp-overlay".into(),
+            "/".into(),
+            "--setenv".into(),
+            "EXPECT_TMP_OVERLAY".into(),
+            "1".into(),
+        ]);
+    } else {
+        args.extend(["--ro-bind".into(), "/".into(), "/".into()]);
+    }
+    args.extend([
+        "--dev".into(),
+        "/dev".into(),
+        "--proc".into(),
+        "/proc".into(),
+        "--tmpfs".into(),
+        "/tmp".into(),
+        "--info-fd".into(),
+        "8".into(),
+        "python3".into(),
+        "-c".into(),
+        probe_py.into(),
+    ]);
+
+    let out = Command::new(bin_path()).args(&args).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() && stderr.contains("unshare(CLONE_NEWUSER)") && !require_multi_uid {
+        eprintln!("SKIPPED: real Multi-UID test blocked by host userns policy: {stderr}");
+        let _ = fs::remove_dir_all(&tmp);
+        return;
+    }
+    assert!(
+        out.status.success() && stdout.contains("REAL_MULTI_UID_OK"),
+        "real Multi-UID test failed ({:?}): stdout={stdout}\nstderr={stderr}",
+        out.status.code()
+    );
+    // Verify no host-side /etc artifact leaked from --tmp-overlay
+    assert!(!Path::new("/etc/safebox-tmp-overlay-probe").exists());
+    let _ = fs::remove_dir_all(&tmp);
+}

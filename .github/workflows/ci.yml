@@ -58,7 +58,9 @@ jobs:
             xvfb \
             xauth \
             appstream \
-            shellcheck
+            shellcheck \
+            uidmap \
+            xsel
 
       # Ubuntu 22.04 and 24.04 apt rustc (<= 1.75) is below SafeBox's 1.82+ MSRV
       # (Option::is_none_or / Result::is_ok_and), so use rustup stable toolchain.
@@ -84,13 +86,23 @@ jobs:
             echo "kernel.apparmor_restrict_unprivileged_userns sysctl not present; skipping"
           fi
 
-      - name: Run Rust workspace tests (live bwrap + seccomp)
+      - name: Run Rust workspace tests (live bwrap + seccomp + Multi-UID)
+        env:
+          MATRIX_OS: ${{ matrix.os }}
         run: |
           echo "Security test environment:"
           uname -a
           rustc --version
           echo "Bubblewrap: $(command -v bwrap || echo unavailable)"
-          SAFEBOX_REQUIRE_SECCOMP_BWRAP=1 cargo test --workspace --offline --locked -- --nocapture
+          echo "uidmap: $(command -v newuidmap || echo unavailable)"
+          if ! grep -q "^${USER}:" /etc/subuid 2>/dev/null; then
+            sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USER" || true
+          fi
+          if [ "$MATRIX_OS" = "ubuntu-24.04" ]; then
+            SAFEBOX_REQUIRE_SECCOMP_BWRAP=1 SAFEBOX_REQUIRE_MULTI_UID=1 cargo test --workspace --offline --locked -- --nocapture
+          else
+            SAFEBOX_REQUIRE_SECCOMP_BWRAP=1 cargo test --workspace --offline --locked -- --nocapture
+          fi
 
       - name: Build release binaries offline
         run: cargo build --release --offline --locked --workspace
@@ -246,7 +258,9 @@ jobs:
             xvfb \
             xauth \
             appstream \
-            shellcheck
+            shellcheck \
+            uidmap \
+            xsel
 
       - name: Checkout repository
         uses: actions/checkout@v6

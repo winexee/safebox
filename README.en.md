@@ -131,7 +131,7 @@ sudo snap install safebox --classic
 
 ## ⚠️ Known limitations
 
-- Inside the sandbox, you cannot install packages with `sudo`, `apt install`, or `snap`: the RootFS is read-only, session work areas are temporary `tmpfs` filesystems, and `no_new_privs` prevents privilege escalation.
+- In default sessions, you cannot install packages with `sudo`, `apt install`, or `snap`: the RootFS is read-only, session work areas are temporary `tmpfs` filesystems, and `no_new_privs` prevents privilege escalation. (In Isolated RootFS mode, optional `--experimental-writable` and `--experimental-sudo` flags enable an ephemeral writable OverlayFS and a Multi-UID user namespace when `uidmap` + `/etc/subuid`–`/etc/subgid` are available—falling back to a single-UID wrapper otherwise—without ever granting real host root privileges.)
 - SafeBox shares the host Linux kernel and does not provide full hardware/kernel isolation. Use a QEMU/KVM virtual machine for heavy system modifications, Windows `.exe`/Wine installation, or malware analysis.
 - Portable `.AppImage` files that need no installation can be run from the shared folder, when sharing is enabled, with `./application.AppImage --appimage-extract-and-run`. Extraction may use temporary RAM/`tmpfs` space; account for the memory limit.
 - Host applications are visible but read-only in Host Read-Only mode. Writable sharing can only be enabled optionally in Isolated RootFS mode.

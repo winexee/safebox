@@ -35,6 +35,7 @@ optdepends=(
   'debootstrap: create the isolated Ubuntu XFCE RootFS'
   'squashfuse: mount embedded SquashFS RootFS images without extraction'
   'squashfs-tools: extract embedded SquashFS RootFS images when FUSE is unavailable'
+  'xsel: optional X11 text clipboard bridge'
 )
 makedepends=('rust' 'cargo')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/winexee/safebox/archive/refs/tags/v$pkgver.tar.gz")
