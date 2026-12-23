@@ -2902,7 +2902,14 @@ fn real_multi_uid_userns_chown_tmp_overlay_and_zero_host_artifacts() {
         return;
     };
 
-    let bwrap = find_in_host_path("bwrap").unwrap_or_else(|| PathBuf::from("/usr/bin/bwrap"));
+    let Some(bwrap) = find_in_host_path("bwrap") else {
+        eprintln!("SKIPPED: real Multi-UID test requires bwrap");
+        assert!(
+            !require_multi_uid,
+            "SAFEBOX_REQUIRE_MULTI_UID=1 but bwrap is not installed"
+        );
+        return;
+    };
     let help = Command::new(&bwrap)
         .arg("--help")
         .output()
