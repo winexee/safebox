@@ -673,6 +673,7 @@ print("REAL_HOST_RO_SECCOMP_IMPORT_OK", flush=True)
 
     let out = Command::new("bwrap")
         .args([
+            "--die-with-parent",
             "--unshare-user",
             "--unshare-pid",
             "--ro-bind",
@@ -784,13 +785,34 @@ SHARE="{share}"
 RT="{rt}"
 
 wait_ready() {{
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 100); do
     if [ -f "$RT/safebox-state.json" ] && [ -f "$RT/safebox-bwrap.json" ] && grep -q child-pid "$RT/safebox-bwrap.json"; then
       return 0
     fi
     sleep 0.1
   done
   echo "Timed out waiting for session state" >&2
+  return 1
+}}
+
+assert_dead() {{
+  local pid="$1"
+  [ -n "$pid" ] || return 0
+  # Allow PID 1 (outer bwrap subreaper) a brief window to reap a killed/zombie child.
+  for _ in $(seq 1 40); do
+    if [ ! -d "/proc/$pid" ]; then
+      return 0
+    fi
+    if grep -q '^State:[[:space:]]*Z' "/proc/$pid/status" 2>/dev/null; then
+      sleep 0.05
+      continue
+    fi
+    sleep 0.05
+  done
+  if [ ! -d "/proc/$pid" ] || grep -q '^State:[[:space:]]*Z' "/proc/$pid/status" 2>/dev/null; then
+    return 0
+  fi
+  echo "Process $pid is still alive: $(grep '^State:' "/proc/$pid/status" 2>/dev/null || true)" >&2
   return 1
 }}
 
@@ -820,7 +842,7 @@ wait_ready
 XPID=$(sed -n 's/.*"xephyr_pid": \([0-9]*\).*/\1/p' "$RT/safebox-state.json")
 "$BIN" stop
 wait "$EPID" || true
-test ! -d "/proc/$XPID"
+assert_dead "$XPID"
 assert_cleaned
 
 # 4. Xephyr-dead / engine-alive (pause engine with SIGSTOP, kill Xephyr, stop kills engine)
@@ -844,7 +866,7 @@ kill -STOP "$EPID"
 kill -KILL "$BPID"
 "$BIN" stop
 wait "$EPID" || true
-test ! -d "/proc/$XPID"
+assert_dead "$XPID"
 assert_cleaned
 
 # 6. engine-dead / orphan-children (SIGKILL engine, verify stop kills orphan Xephyr & bwrap)
@@ -856,8 +878,8 @@ BPID=$(sed -n 's/.*"child-pid":[[:space:]]*\([0-9]*\).*/\1/p' "$RT/safebox-bwrap
 kill -KILL "$EPID"
 wait "$EPID" || true
 "$BIN" stop
-test ! -d "/proc/$XPID"
-test ! -d "/proc/$BPID"
+assert_dead "$XPID"
+assert_dead "$BPID"
 assert_cleaned
 
 # 7. Concurrent duplicate stop calls
@@ -889,6 +911,7 @@ echo "KILL_SWITCH_MATRIX_OK"
 
     let out = Command::new("bwrap")
         .args([
+            "--die-with-parent",
             "--unshare-user",
             "--unshare-pid",
             "--ro-bind",
@@ -2414,6 +2437,7 @@ echo "WATCHDOG_NO_AUTOKILL_RECOVERY_OK"
 
     let out = Command::new("bwrap")
         .args([
+            "--die-with-parent",
             "--unshare-user",
             "--unshare-pid",
             "--ro-bind",

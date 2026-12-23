@@ -32,7 +32,9 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 const DESKTOP_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const STOP_SIGTERM_WAIT: Duration = Duration::from_secs(3);
 const STOP_SIGKILL_WAIT: Duration = Duration::from_secs(1);
-const STOP_LOCK_WAIT: Duration = Duration::from_secs(5);
+// Must exceed worst-case single stop duration (SIGTERM wait + SIGKILL wait + systemctl bounds)
+// so concurrent emergency stop calls never time out waiting for the stop lock.
+const STOP_LOCK_WAIT: Duration = Duration::from_secs(10);
 
 pub(crate) struct EngineLog {
     file: File,

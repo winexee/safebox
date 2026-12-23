@@ -1314,7 +1314,11 @@ XPID=$(sed -n 's/.*"xephyr_pid": \\([0-9]*\\).*/\\1/p' "{rt}/safebox-state.json"
 "{self.core}" stop
 wait "$EPID" || true
 EPID=""
-test ! -d "/proc/$XPID"
+for _ in $(seq 1 40); do
+  [ ! -d "/proc/$XPID" ] && break
+  sleep 0.05
+done
+test ! -d "/proc/$XPID" || grep -q '^State:[[:space:]]*Z' "/proc/$XPID/status" 2>/dev/null
 test ! -f "{rt}/safebox-state.json"
 echo "PY_ESCALATION_STOP_OK"
 """
