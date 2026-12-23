@@ -257,9 +257,10 @@ def build_minimal_dbus_rootfs(rootfs):
             copy_elf_with_ldd(rootfs, src, target)
 
 
-def run_in_bwrap_tmpfs(td, bin_dir, home, xdg, path_env, bash_script, extra_args=()):
+def run_in_bwrap_tmpfs(td, bin_dir, home, xdg, path_env, bash_script, extra_args=(), timeout=120):
     cmd = [
         "bwrap",
+        "--die-with-parent",
         "--unshare-user",
         "--unshare-pid",
         "--ro-bind",
@@ -296,7 +297,7 @@ def run_in_bwrap_tmpfs(td, bin_dir, home, xdg, path_env, bash_script, extra_args
         "-ec",
         bash_script,
     ]
-    return subprocess.run(cmd, capture_output=True, text=True)
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
 
 class _FakeLabel:
@@ -500,13 +501,13 @@ class TestSafeBoxSandboxIntegration(unittest.TestCase):
                 "[ -x \"$HOME/.local/bin/safebox-apps-menu\" ] || exit 23\n"
                 "grep -q '^panel_items = PPPTSC$' \"$HOME/.config/tint2/tint2rc\" || exit 24\n"
                 "grep -q '^panel_position = top center horizontal$' \"$HOME/.config/tint2/tint2rc\" || exit 25\n"
-                "grep -q '^time1_format = %H:%M %z$' \"$HOME/.config/tint2/tint2rc\" || exit 26\n"
+                "grep -q '^time1_format = %H:%M$' \"$HOME/.config/tint2/tint2rc\" || exit 26\n"
                 "grep -q '^button_text = Apps$' \"$HOME/.config/tint2/tint2rc\" || exit 27\n"
                 "grep -q 'safebox-apps-menu' \"$HOME/.config/tint2/tint2rc\" || exit 28\n"
                 "grep -q 'button_lclick_command = .*\\/xterm' \"$HOME/.config/tint2/tint2rc\" || exit 19\n"
                 "grep -q 'button_lclick_command = .*\\/pcmanfm' \"$HOME/.config/tint2/tint2rc\" || exit 20\n"
-                "grep -q '^panel_size = 100% 34$' \"$HOME/.config/tint2/tint2rc\" || exit 21\n"
-                "grep -q '^task_maximum_size = 100 28$' \"$HOME/.config/tint2/tint2rc\" || exit 22\n"
+                "grep -q '^panel_size = 100% 36$' \"$HOME/.config/tint2/tint2rc\" || exit 21\n"
+                "grep -q '^task_maximum_size = 160 28$' \"$HOME/.config/tint2/tint2rc\" || exit 22\n"
                 "grep -q 'safebox-wallpaper.xbm' /tmp/.guest-openbox-startup.sh || exit 29\n"
                 "grep -q 'xsetroot -solid \"#1e1e2e\"' /tmp/.guest-openbox-startup.sh || exit 30\n"
                 "SAFEBOX_TEST_CHOICE=Applications SAFEBOX_TEST_EXIT=1 \"$HOME/.local/bin/safebox-apps-menu\" || exit 31\n"
@@ -834,10 +835,10 @@ gui._last_cgroup_error_language = None
 gui.console_view = object()
 gui.status_badge = type("L", (), {{"set_text": lambda self, t: setattr(self, "t", t), "add_css_class": lambda *a: None, "remove_css_class": lambda *a: None}})()
 gui.rootfs_badge = type("L", (), {{"set_text": lambda self, t: setattr(self, "t", t), "add_css_class": lambda *a: None, "remove_css_class": lambda *a: None}})()
-gui.btn_stop = type("B", (), {{"set_visible": lambda self, v: setattr(self, "vis", v), "set_sensitive": lambda *a: None, "set_label": lambda self, t: setattr(self, "lbl", t)}})()
-gui.btn_install_rootfs = type("B", (), {{"set_visible": lambda *a: None, "set_sensitive": lambda *a: None, "set_label": lambda *a: None}})()
-gui.btn_start = type("B", (), {{"set_sensitive": lambda *a: None, "set_label": lambda *a: None}})()
-gui.btn_import_file = type("B", (), {{"set_sensitive": lambda *a: None, "set_label": lambda *a: None}})()
+gui.btn_stop = type("B", (), {{"set_visible": lambda self, v: setattr(self, "vis", v), "set_sensitive": lambda *a: None, "set_label": lambda self, t: setattr(self, "lbl", t), "add_css_class": lambda *a: None, "remove_css_class": lambda *a: None}})()
+gui.btn_install_rootfs = type("B", (), {{"set_visible": lambda *a: None, "set_sensitive": lambda *a: None, "set_label": lambda *a: None, "add_css_class": lambda *a: None, "remove_css_class": lambda *a: None}})()
+gui.btn_start = type("B", (), {{"set_sensitive": lambda *a: None, "set_label": lambda self, t: setattr(self, "lbl", t), "add_css_class": lambda *a: None, "remove_css_class": lambda *a: None}})()
+gui.btn_import_file = type("B", (), {{"set_sensitive": lambda *a: None, "set_label": lambda *a: None, "add_css_class": lambda *a: None, "remove_css_class": lambda *a: None}})()
 gui.cpu_usage_value = type("L", (), {{"set_text": lambda self, t: setattr(self, "t", t)}})()
 gui.memory_usage_value = type("L", (), {{"set_text": lambda self, t: setattr(self, "t", t)}})()
 gui.sandbox_mode_combo = type("C", (), {{"get_selected": lambda self: 0}})()
@@ -856,9 +857,9 @@ with mock.patch.object(safebox_gui_state, "resolve_bin", return_value={self.core
     assert st["running"] is True and st["health_state"] == "healthy", st
     gui._finish_status_refresh(st, diag)
     assert gui._watchdog_state == "healthy"
-    assert gui.btn_stop.lbl == "Stop Sandbox"
+    assert gui.btn_start.lbl == safebox_gui_state.translate("en", "stop"), gui.btn_start.lbl
 
-    # Freeze desktop heartbeat -> strike 1 enters checking (no alert), strike 2 alerts & switches button to Recover
+    # Freeze desktop heartbeat -> strike 1 enters checking (no alert), strike 2 alerts & updates status badge
     open({freeze_flag!r}, "w").close()
     old = time.time() - 25
     os.utime({os.path.join(rt, "safebox-desktop-heartbeat")!r}, (old, old))
@@ -871,7 +872,8 @@ with mock.patch.object(safebox_gui_state, "resolve_bin", return_value={self.core
     gui._finish_status_refresh(st_bad, diag_bad)
     assert gui._watchdog_state == "desktop_unresponsive" and gui._watchdog_strikes == 2
     assert gui._watchdog_unresponsive is True
-    assert gui.btn_stop.lbl == "Recover / Force Stop"
+    assert gui.btn_start.lbl == safebox_gui_state.translate("en", "stop"), gui.btn_start.lbl
+    assert gui.status_badge.t == safebox_gui_state.translate("en", "status_desktop_unresponsive"), gui.status_badge.t
     assert any("Desktop session unresponsive" in msg for msg, err in logs if err)
 
     # Trigger GUI stop recovery (real safebox-core stop)
@@ -890,6 +892,17 @@ print("GUI_WATCHDOG_RECOVERY_OK")
                 fh.write(gui_probe)
 
             script = f"""
+EPID=""
+cleanup_bg() {{
+  if [ -n "$EPID" ] && kill -0 "$EPID" 2>/dev/null; then
+    "{self.core}" stop >/dev/null 2>&1 || true
+    kill -TERM "$EPID" 2>/dev/null || true
+    sleep 0.2
+    kill -KILL "$EPID" 2>/dev/null || true
+    wait "$EPID" 2>/dev/null || true
+  fi
+}}
+trap cleanup_bg EXIT INT TERM
 "{self.core}" --mode host --share-dir "{share_dir}" 2 1 1280x720 0 0 0 1 >/tmp/core.out 2>/tmp/core.err &
 EPID=$!
 for _ in $(seq 1 60); do
@@ -900,6 +913,7 @@ for _ in $(seq 1 60); do
 done
 "{sys.executable}" "{gui_probe_path}"
 wait "$EPID" || true
+EPID=""
 test ! -f "{rt}/safebox-state.json"
 echo "PY_GUI_WATCHDOG_STOP_OK"
 """
@@ -1275,6 +1289,17 @@ echo "PY_GUI_WATCHDOG_STOP_OK"
                 "#!/bin/sh\ntrap '' TERM\nwhile true; do sleep 0.1; done\n",
             )
             kill_script = f"""
+EPID=""
+cleanup_bg() {{
+  if [ -n "$EPID" ] && kill -0 "$EPID" 2>/dev/null; then
+    "{self.core}" stop >/dev/null 2>&1 || true
+    kill -TERM "$EPID" 2>/dev/null || true
+    sleep 0.2
+    kill -KILL "$EPID" 2>/dev/null || true
+    wait "$EPID" 2>/dev/null || true
+  fi
+}}
+trap cleanup_bg EXIT INT TERM
 MOCK_XEPHYR_IGNORE_TERM=1 "{self.core}" --mode host --share-dir "{share_dir}" 2 1 1280x720 0 0 0 1 >/tmp/k.out 2>/tmp/k.err &
 EPID=$!
 for _ in $(seq 1 60); do
@@ -1286,6 +1311,7 @@ done
 XPID=$(sed -n 's/.*"xephyr_pid": \\([0-9]*\\).*/\\1/p' "{rt}/safebox-state.json")
 "{self.core}" stop
 wait "$EPID" || true
+EPID=""
 test ! -d "/proc/$XPID"
 test ! -f "{rt}/safebox-state.json"
 echo "PY_ESCALATION_STOP_OK"
