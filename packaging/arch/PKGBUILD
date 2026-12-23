@@ -4,7 +4,7 @@
 # verified only via static CI cross-compilation rather than live ARM64 runs.
 # debootstrap is available in the official Arch [extra] repository (not AUR).
 pkgname=safebox
-pkgver=2.2.0
+pkgver=2.3.0
 pkgrel=1
 pkgdesc='Rust-powered Bubblewrap sandbox desktop'
 arch=('x86_64')

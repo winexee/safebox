@@ -1,3 +1,19 @@
+safebox (2.3.0-1) stable; urgency=medium
+
+  * Streamline embedded RootFS and GUI desktop selection to XFCE only
+    (legacy cinnamon/cinnamon2d settings map to XFCE).
+  * Add Multi-UID user namespace support (newuidmap/newgidmap +
+    /etc/subuid-/etc/subgid) for --experimental-sudo with in-memory
+    --tmp-overlay under --experimental-writable and safe single-UID fallback.
+  * Harden Bubblewrap (--cap-drop ALL, --unshare-all, --disable-userns),
+    expand Seccomp cBPF denylist with socket() domain allowlist, harden
+    Xephyr (-tst, hostname-free Xauthority) and clipboard sanitization.
+  * Add Debian -updates/-security repositories with apt-get upgrade and build
+    metadata/manifest generation to scripts/build-rootfs.sh, optional
+    debian/apparmor/safebox-core draft, and Rust 1.82 MSRV enforcement.
+
+ -- Mehmet Akif Şahin <mehmetakifsahin500@gmail.com>  Wed, 23 Dec 2026 23:56:00 +0300
+
 safebox (2.2.0-1) stable; urgency=medium
 
   * Embed a pre-baked, zero-Snap Debian Bookworm SquashFS RootFS image

@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
-[![Release](https://img.shields.io/badge/Release-v2.2.0-brightgreen.svg)](https://github.com/winexee/safebox/releases)
+[![Release](https://img.shields.io/badge/Release-v2.3.0-brightgreen.svg)](https://github.com/winexee/safebox/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.82+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
@@ -12,9 +12,7 @@
 
 SafeBox is a **Rust** and **Bubblewrap**-based Linux namespace sandbox that provides a separate desktop session. It helps protect host files, but it is not a virtual machine (VM) and shares the host's Linux kernel.
 
-**v2.2.0:** Includes a Debian Bookworm `rootfs.squashfs` image, an XFCE desktop, Firefox ESR, and `squashfuse`/`unsquashfs` runtime support; the published `.deb` bundles the RootFS, so it needs no separate download. In Host Read-Only mode, SafeBox can use an Openbox + `tint2` fallback when XFCE is not installed on the host.
-
-**Unreleased `main` changes:** Multi-UID user namespace support (`newuidmap`/`newgidmap` with safe single-UID fallback), expanded Seccomp + `socket()` address-family filtering, optional AppArmor `userns` compatibility profile draft, and Debian security/updates-enabled `build-rootfs.sh` improvements have not been published as a new release yet.
+**v2.3.0:** Ships an embedded Debian Bookworm `rootfs.squashfs` image streamlined to **XFCE** (Cinnamon 2D removed), Multi-UID user namespace support (`newuidmap`/`newgidmap` with safe single-UID fallback), expanded Seccomp + `socket()` address-family filtering, Xephyr `-tst`/clipboard sanitization hardening, and Debian security/updates-enabled `build-rootfs.sh`; the published `.deb` bundles the RootFS so it needs no separate download. In Host Read-Only mode, SafeBox can use an Openbox + `tint2` fallback when XFCE is not installed on the host.
 
 > ⚠️ **Isolation boundary:** SafeBox does not provide hardware virtualization. Guest applications share the host kernel. Network, audio, and writable sharing are separate permissions; read the limitations below, especially before inspecting suspicious software.
 
@@ -45,7 +43,7 @@ SafeBox is a **Rust** and **Bubblewrap**-based Linux namespace sandbox that prov
 ### Security architecture and diagnostics
 
 - Bubblewrap separates user, PID, UTS, IPC, Cgroup, and network namespaces (`--unshare-all`; `--share-net` is added only when network access is enabled), unconditionally drops all capabilities (`--cap-drop ALL`), and blocks nested user namespaces when supported (`--disable-userns --assert-userns-disabled`). The guest hostname is `safebox-sandbox`.
-- A classic BPF (cBPF) Seccomp filter is enabled by default and `no_new_privs` is applied (on `main`, the high-risk syscall denylist is expanded and `socket()` is restricted to `AF_UNIX`, `AF_INET`, `AF_INET6`, and `AF_NETLINK`). Cgroup v2 also enforces CPU, RAM, swap, and task limits.
+- A classic BPF (cBPF) Seccomp filter is enabled by default and `no_new_privs` is applied (expanded high-risk syscall denylist + `socket()` domain allowlist for `AF_UNIX`, `AF_INET`, `AF_INET6`, and `AF_NETLINK`). Cgroup v2 also enforces CPU, RAM, swap, and task limits.
 - The embedded `rootfs.squashfs` is mounted read-only. Session paths such as `/home/safebox`, `/tmp`, `/var`, and `/run` are prepared as temporary `tmpfs` filesystems.
 - Each Xephyr session launches with `-tst` (XTEST disabled) and a `0600` `Xauthority` cookie (without the host hostname) mounted read-only inside the guest. When the text clipboard bridge is enabled, ANSI/OSC, NUL, and BiDi control sequences are sanitized.
 - Direct CLI usage: `safebox-core --mode <host|rootfs> --desktop <xfce|openbox|icewm|auto> [--net] [--audio] [--share] [--import-file <path>] [--experimental-writable] [--experimental-sudo]`. Inspect the active session with `safebox-core status --json` and stop it with `safebox-core stop`. In the GUI Console, enter `developer` to enable developer commands, then run `test ultra` for the diagnostic suite.
@@ -109,7 +107,7 @@ If the source tree does not contain the bundled RootFS image, SafeBox can use Ho
 sudo ./scripts/build-rootfs.sh --comp zstd --output usr/share/safebox/rootfs.squashfs
 ```
 
-On `main`, `scripts/build-rootfs.sh` enables `${SUITE}-updates` and `${SUITE}-security` with `signed-by`, runs `apt-get upgrade`, and embeds `/etc/safebox-rootfs-build.info` and `/etc/safebox-rootfs-manifest.txt` inside the image (with optional `--manifest-output <path>` export).
+`scripts/build-rootfs.sh` enables `${SUITE}-updates` and `${SUITE}-security` with `signed-by`, runs `apt-get upgrade`, and embeds `/etc/safebox-rootfs-build.info` and `/etc/safebox-rootfs-manifest.txt` inside the image (with optional `--manifest-output <path>` export).
 
 To install an optional Ubuntu RootFS, run `sudo safebox-setup`; non-interactive setup is available with `sudo safebox-setup --yes`.
 

@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
-[![Release](https://img.shields.io/badge/Release-v2.2.0-brightgreen.svg)](https://github.com/winexee/safebox/releases)
+[![Release](https://img.shields.io/badge/Release-v2.3.0-brightgreen.svg)](https://github.com/winexee/safebox/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.82+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
@@ -12,9 +12,7 @@
 
 SafeBox, Linux üzerinde ayrı bir masaüstü oturumu sunan, **Rust** ve **Bubblewrap** tabanlı bir namespace sanal alanıdır. Ana sistem dosyalarını korumaya yardımcı olur; bir sanal makine (VM) değildir ve ana makinenin Linux çekirdeğini paylaşır.
 
-**v2.2.0:** Debian Bookworm `rootfs.squashfs` imajı, XFCE masaüstü, Firefox ESR ve `squashfuse`/`unsquashfs` çalışma zamanı desteği sunar; yayımlanan `.deb` paketinde RootFS için ayrıca indirme gerekmez. Host Read-Only modunda ana sistemde XFCE yoksa Openbox + `tint2` yedek oturumu kullanılabilir.
-
-**Yayımlanmamış `main` değişiklikleri:** Multi-UID kullanıcı ad alanı (`newuidmap`/`newgidmap` + güvenli tek-UID yedeği), genişletilmiş Seccomp + `socket()` adres ailesi filtresi, isteğe bağlı AppArmor `userns` uyumluluk profili taslağı ve Debian security/updates destekli `build-rootfs.sh` iyileştirmeleri henüz yeni bir sürüm olarak yayımlanmamıştır.
+**v2.3.0:** Tek masaüstü olarak **XFCE** (Cinnamon 2D kaldırıldı) sunan gömülü Debian Bookworm `rootfs.squashfs` imajı, Multi-UID kullanıcı ad alanı (`newuidmap`/`newgidmap` + güvenli tek-UID yedeği), genişletilmiş Seccomp + `socket()` adres ailesi filtresi, Xephyr `-tst`/pano temizleme sertleştirmeleri ve Debian security/updates destekli `build-rootfs.sh` ile gelir; yayımlanan `.deb` paketinde RootFS için ayrıca indirme gerekmez. Host Read-Only modunda ana sistemde XFCE yoksa Openbox + `tint2` yedek oturumu kullanılabilir.
 
 > ⚠️ **İzolasyon sınırı:** SafeBox donanım sanallaştırması sağlamaz. Konuk uygulamalar ana makinenin çekirdeğini paylaşır. Ağ, ses ve yazılabilir paylaşım izinleri ayrıca açılabilir; özellikle şüpheli yazılımlar için aşağıdaki sınırlamaları okuyun.
 
@@ -45,7 +43,7 @@ SafeBox, Linux üzerinde ayrı bir masaüstü oturumu sunan, **Rust** ve **Bubbl
 ### Güvenlik mimarisi ve tanılama
 
 - Bubblewrap; kullanıcı, PID, UTS, IPC, Cgroup ve ağ namespace’lerini ayırır (`--unshare-all`; ağ izni açıldığında `--share-net` eklenir), tüm yetkileri koşulsuz düşürür (`--cap-drop ALL`) ve desteklendiğinde iç içe userns’i engeller (`--disable-userns --assert-userns-disabled`). Konuk hostname’i `safebox-sandbox`’tır.
-- Seccomp klasik BPF (cBPF) filtresi varsayılan olarak etkindir ve `no_new_privs` uygulanır (`main` dalında yüksek riskli syscall engel listesi genişletilmiş ve `socket()` yalnızca `AF_UNIX`, `AF_INET`, `AF_INET6`, `AF_NETLINK` ile sınırlandırılmıştır). Cgroup v2 ayrıca CPU, RAM, takas ve görev sınırlarını uygular.
+- Seccomp klasik BPF (cBPF) filtresi varsayılan olarak etkindir ve `no_new_privs` uygulanır (genişletilmiş yüksek riskli syscall engel listesi + `socket()` için yalnızca `AF_UNIX`, `AF_INET`, `AF_INET6`, `AF_NETLINK` izin listesi). Cgroup v2 ayrıca CPU, RAM, takas ve görev sınırlarını uygular.
 - Gömülü `rootfs.squashfs` salt okunur bağlanır. `/home/safebox`, `/tmp`, `/var` ve `/run` gibi oturum alanları geçici `tmpfs` olarak hazırlanır.
 - Xephyr her oturumda `-tst` (XTEST kapalı) ve host adını içermeyen `0600` izinli `Xauthority` çerezi ile başlatılır; çerez konuk içine salt okunur bağlanır. Metin pano köprüsü açıldığında ANSI/OSC, NUL ve BiDi kontrol dizileri temizlenir.
 - CLI ile doğrudan çalıştırma: `safebox-core --mode <host|rootfs> --desktop <xfce|openbox|icewm|auto> [--net] [--audio] [--share] [--import-file <yol>] [--experimental-writable] [--experimental-sudo]`. Çalışan oturumu görmek için `safebox-core status --json`, durdurmak için `safebox-core stop` kullanın. GUI Konsolu’nda `developer` komutuyla geliştirici araçlarını açtıktan sonra `test ultra` tanılama testlerini çalıştırır.
@@ -109,7 +107,7 @@ Kaynak ağacında gömülü Debian RootFS imajı yoksa uygulama Host Read-Only m
 sudo ./scripts/build-rootfs.sh --comp zstd --output usr/share/safebox/rootfs.squashfs
 ```
 
-`main` dalında `scripts/build-rootfs.sh`, `${SUITE}-updates` ve `${SUITE}-security` depolarını `signed-by` ile etkinleştirip `apt-get upgrade` uygular; imaj içine `/etc/safebox-rootfs-build.info` ile `/etc/safebox-rootfs-manifest.txt` dosyalarını gömer (isteğe bağlı `--manifest-output <yol>` ile dışa da yazabilir).
+`scripts/build-rootfs.sh`, `${SUITE}-updates` ve `${SUITE}-security` depolarını `signed-by` ile etkinleştirip `apt-get upgrade` uygular; imaj içine `/etc/safebox-rootfs-build.info` ile `/etc/safebox-rootfs-manifest.txt` dosyalarını gömer (isteğe bağlı `--manifest-output <yol>` ile dışa da yazabilir).
 
 İsteğe bağlı Ubuntu RootFS’i kurmak için `sudo safebox-setup` komutunu kullanın; etkileşimsiz kurulum `sudo safebox-setup --yes` ile yapılabilir.
 

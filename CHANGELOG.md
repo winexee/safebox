@@ -1,6 +1,4 @@
-# Unreleased
-
-> **Not / Note:** Aşağıdaki değişiklikler `main` dalındaki henüz yayımlanmamış geliştirmelerdir (son yayımlanan sürüm: `v2.2.0`).
+# SafeBox v2.3.0
 
 ## Türkçe
 
@@ -9,6 +7,7 @@
 - **İzolasyon Sertleştirmesi:** Tüm modlarda koşulsuz `--cap-drop ALL`, tek-UID modunda `--unshare-all --unshare-user` (+ `NET=1` için `--share-net`) ve destekleyen Bubblewrap sürümlerinde `--disable-userns --assert-userns-disabled` eklendi. Seccomp BPF denylist'i genişletildi (`personality`, `pidfd_getfd`, `process_madvise`, `process_mrelease`, `kcmp`, saat/NUMA/hostname çağrıları) ve `socket()` adres aileleri `AF_UNIX`/`AF_INET`/`AF_INET6`/`AF_NETLINK` ile sınırlandırıldı.
 - **Xephyr, Xauthority ve Pano Güvenliği:** Xephyr `-tst` ile başlatılır; konuk `Xauthority` dosyasından ana makine hostname'i kaldırıldı; metin pano köprüsünde (`TextClipboardBridge`) `guest_to_host` yönünde ANSI/OSC kaçış, NUL ve BiDi override karakterleri temizlenir ve `XAUTHORITY` sızıntısı / `xclip` süreç birikimi önlenir.
 - **İsteğe Bağlı AppArmor Uyumluluk Taslağı:** Ubuntu 24.04+ `apparmor_restrict_unprivileged_userns=1` sistemleri için kaynak deposuna isteğe bağlı `debian/apparmor/safebox-core` profil taslağı ve CI sözdizimi doğrulaması eklendi.
+- **RootFS Güvenlik Güncellemeleri ve CI/MSRV:** `scripts/build-rootfs.sh` içine Debian `${SUITE}-updates` ve `${SUITE}-security` (`signed-by`) depoları, `apt-get upgrade` adımı ile `/etc/safebox-rootfs-build.info` ve `/etc/safebox-rootfs-manifest.txt` üretimi eklendi; Rust `1.82` MSRV ve yayın CI doğrulamaları sıkılaştırıldı.
 
 ## English
 
@@ -17,6 +16,7 @@
 - **Isolation Hardening:** Added unconditional `--cap-drop ALL`, single-UID `--unshare-all --unshare-user` (with `--share-net` when `NET=1`), and `--disable-userns --assert-userns-disabled` when supported by `bwrap`. Expanded the Seccomp cBPF denylist (`personality`, `pidfd_getfd`, `process_madvise`, `process_mrelease`, `kcmp`, clock/NUMA/hostname syscalls) and restricted `socket()` domains to `AF_UNIX`, `AF_INET`, `AF_INET6`, and `AF_NETLINK`.
 - **Xephyr, Xauthority & Clipboard Hardening:** Added `-tst` to Xephyr, removed the real host hostname from guest-readable `Xauthority`, and hardened `TextClipboardBridge` (`XAUTHORITY` env clearing, ANSI/OSC/NUL/BiDi sanitization on `guest_to_host`, and `xclip` writer process cleanup).
 - **Optional AppArmor Compatibility Draft:** Added an optional source-repo `debian/apparmor/safebox-core` profile draft for Ubuntu 24.04+ `apparmor_restrict_unprivileged_userns=1` hosts with CI `apparmor_parser` validation.
+- **RootFS Security Updates & CI/MSRV:** Updated `scripts/build-rootfs.sh` to enable Debian `${SUITE}-updates` and `${SUITE}-security` (`signed-by`), run `apt-get upgrade`, and emit `/etc/safebox-rootfs-build.info` and `/etc/safebox-rootfs-manifest.txt`; enforced Rust `1.82` MSRV and hardened release CI provenance checks.
 
 # SafeBox v2.2.0
 

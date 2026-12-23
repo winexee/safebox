@@ -1681,6 +1681,8 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
             sys.path.insert(0, tests_dir)
         import check_version_consistency
 
+        current_version, _ = check_version_consistency.check_versions(REPO_ROOT)
+
         with tempfile.TemporaryDirectory() as td:
             for rel in (
                 "debian/changelog",
@@ -1692,24 +1694,24 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 shutil.copyfile(os.path.join(REPO_ROOT, rel), dst)
             with open(os.path.join(td, "CHANGELOG.md"), "w", encoding="utf-8") as fh:
-                fh.write("## Unreleased\n\n- draft\n\n# SafeBox v2.2.0\n")
+                fh.write(f"## Unreleased\n\n- draft\n\n# SafeBox v{current_version}\n")
             # Development branch allows '# Unreleased' above the matching release header,
             # while release tag validation (require_release_top=True) must reject it.
             dev_errors = check_version_consistency._collect_auxiliary_checks(
-                td, "2.2.0", require_release_top=False
+                td, current_version, require_release_top=False
             )
             self.assertEqual(dev_errors, [], f"Unexpected dev-branch errors: {dev_errors}")
             rel_errors = check_version_consistency._collect_auxiliary_checks(
-                td, "2.2.0", require_release_top=True
+                td, current_version, require_release_top=True
             )
             self.assertTrue(
                 any("top heading" in e for e in rel_errors),
                 f"Expected release top heading error, got: {rel_errors}",
             )
             with open(os.path.join(td, "CHANGELOG.md"), "w", encoding="utf-8") as fh:
-                fh.write("## Random Draft\n\n- bad\n\n# SafeBox v2.2.0\n")
+                fh.write(f"## Random Draft\n\n- bad\n\n# SafeBox v{current_version}\n")
             bad_errors = check_version_consistency._collect_auxiliary_checks(
-                td, "2.2.0", require_release_top=False
+                td, current_version, require_release_top=False
             )
             self.assertTrue(
                 any("top heading" in e for e in bad_errors),
