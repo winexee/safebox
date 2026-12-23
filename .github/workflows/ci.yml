@@ -7,11 +7,34 @@ on:
     branches: [main]
   workflow_call:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  msrv:
+    name: Rust MSRV (1.82.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Setup Rust MSRV toolchain (1.82.0)
+        uses: dtolnay/rust-toolchain@af8451d2d8f0c8977323c736081a3e1561d5289e # 1.82.0
+
+      - name: Fetch locked Cargo dependencies
+        run: cargo fetch --locked
+
+      - name: Verify MSRV check and unit tests
+        run: |
+          rustc --version
+          cargo check --workspace --all-targets --offline --locked
+          cargo test --workspace --offline --locked --bins
+
   ubuntu-test:
     name: Ubuntu (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -32,7 +55,7 @@ jobs:
             require_bwrap_unittest: "false"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install runtime and lint dependencies
         env:
@@ -65,7 +88,7 @@ jobs:
       # Ubuntu 22.04 and 24.04 apt rustc (<= 1.75) is below SafeBox's 1.82+ MSRV
       # (Option::is_none_or / Result::is_ok_and), so use rustup stable toolchain.
       - name: Setup Rust toolchain (MSRV 1.82+)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
@@ -263,7 +286,7 @@ jobs:
             xsel
 
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Verify Debian packaging metadata and distro rustc MSRV
         run: |
@@ -281,7 +304,7 @@ jobs:
           dpkg-checkbuilddeps
 
       - name: Setup Rust toolchain (rustfmt + clippy)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
@@ -442,7 +465,7 @@ jobs:
             debootstrap
 
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Fetch locked Cargo dependencies
         run: cargo fetch --locked
@@ -555,7 +578,7 @@ jobs:
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install AArch64 cross-compiler toolchain
         env:
@@ -568,7 +591,7 @@ jobs:
             file
 
       - name: Setup Rust toolchain with aarch64 target
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
           targets: aarch64-unknown-linux-gnu
@@ -597,7 +620,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Validate snap/snapcraft.yaml structure and paths
         run: |

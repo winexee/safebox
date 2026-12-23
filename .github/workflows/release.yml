@@ -20,9 +20,11 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Verify release tag matches manifest versions
         run: python3 tests/check_version_consistency.py --tag "$GITHUB_REF_NAME"
@@ -46,7 +48,7 @@ jobs:
             ca-certificates
 
       - name: Set up stable Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Fetch locked Cargo dependencies
         run: cargo fetch --locked
@@ -55,7 +57,7 @@ jobs:
         run: cargo test --offline --locked --workspace
 
       - name: Build embedded zero-Snap SquashFS RootFS
-        run: sudo ./scripts/build-rootfs.sh --comp zstd --output usr/share/safebox/rootfs.squashfs
+        run: sudo ./scripts/build-rootfs.sh --comp zstd --output usr/share/safebox/rootfs.squashfs --manifest-output /tmp/rootfs-packages.manifest.txt
 
       - name: Build Debian package and verify 2 GiB GitHub Release limit
         run: |
@@ -105,7 +107,7 @@ jobs:
           sudo dpkg -r safebox
           test ! -e /usr/bin/safebox-core
 
-      - name: Collect package and generate checksums
+      - name: Collect package, SBOM/manifest, and generate checksums
         run: |
           rm -rf dist
           mkdir -p dist
@@ -113,9 +115,22 @@ jobs:
           deb_file="$(find dist -maxdepth 1 -type f -name 'safebox_*.deb' ! -name 'safebox_latest_amd64.deb' -print -quit)"
           test -n "$deb_file"
           cp "$deb_file" dist/safebox_latest_amd64.deb
+          if [ -f /tmp/rootfs-packages.manifest.txt ]; then
+            cp /tmp/rootfs-packages.manifest.txt dist/rootfs-packages.manifest.txt
+          fi
+          cargo metadata --no-deps --offline --locked --format-version 1 > dist/cargo-metadata.json
           cd dist
-          sha256sum safebox_latest_amd64.deb > SHA256SUMS
+          checksum_targets=(safebox_latest_amd64.deb cargo-metadata.json)
+          if [ -f rootfs-packages.manifest.txt ]; then
+            checksum_targets+=(rootfs-packages.manifest.txt)
+          fi
+          sha256sum "${checksum_targets[@]}" > SHA256SUMS
           sha256sum -c SHA256SUMS
+
+      - name: Attest Debian package build provenance
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: dist/safebox_latest_amd64.deb
 
       - name: Publish GitHub Release
         env:
@@ -129,8 +144,12 @@ jobs:
           notes = m.group(0).strip() if m else text.strip()
           print(notes)
           PY
+          release_assets=(dist/*.deb dist/SHA256SUMS dist/cargo-metadata.json)
+          if [ -f dist/rootfs-packages.manifest.txt ]; then
+            release_assets+=(dist/rootfs-packages.manifest.txt)
+          fi
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/*.deb dist/SHA256SUMS --clobber
+            gh release upload "$GITHUB_REF_NAME" "${release_assets[@]}" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/*.deb dist/SHA256SUMS --notes-file dist/RELEASE_NOTES.md
+            gh release create "$GITHUB_REF_NAME" "${release_assets[@]}" --notes-file dist/RELEASE_NOTES.md
           fi

@@ -14,6 +14,8 @@ SafeBox is a **Rust** and **Bubblewrap**-based Linux namespace sandbox that prov
 
 **v2.2.0:** Includes a Debian Bookworm `rootfs.squashfs` image, an XFCE desktop, Firefox ESR, and `squashfuse`/`unsquashfs` runtime support; the published `.deb` bundles the RootFS, so it needs no separate download. In Host Read-Only mode, SafeBox can use an Openbox + `tint2` fallback when XFCE is not installed on the host.
 
+**Unreleased `main` changes:** Multi-UID user namespace support (`newuidmap`/`newgidmap` with safe single-UID fallback), expanded Seccomp + `socket()` address-family filtering, optional AppArmor `userns` compatibility profile draft, and Debian security/updates-enabled `build-rootfs.sh` improvements have not been published as a new release yet.
+
 > ⚠️ **Isolation boundary:** SafeBox does not provide hardware virtualization. Guest applications share the host kernel. Network, audio, and writable sharing are separate permissions; read the limitations below, especially before inspecting suspicious software.
 
 ## ✨ Features
@@ -35,24 +37,24 @@ SafeBox is a **Rust** and **Bubblewrap**-based Linux namespace sandbox that prov
 
 ### Security profiles, display, and resources
 
-- There are three session profiles: **Strict** — Isolated RootFS, network/audio/sharing off; **Balanced** — Host Read-Only, network/audio/sharing off; **Developer** — Isolated RootFS, network and writable sharing on, audio off. Seccomp is enabled in all three.
+- There are three session profiles: **Strict** — Isolated RootFS, network/audio/sharing/writable overlay off; **Balanced** — Isolated RootFS, network and audio on, sharing and writable overlay off; **Developer** — Isolated RootFS, network, audio, and ephemeral writable OverlayFS on, sharing off. Seccomp is enabled and clipboard sharing and experimental `sudo` are off in all three. (Host Read-Only can be selected separately as a sandbox mode.)
 - The profile indicator follows the active mode and permissions. Manual permission combinations are shown as a custom state; there is no empty profile placeholder. Permission choices are not saved to persistent settings.
 - GUI resolutions are `800x600`, `1024x576`, `1024x768`, `1280x720`, `1366x768`, `1600x900`, and `1920x1080`; the default is `1024x576`. If a selection exceeds the available work area, the interface warns and fits the session to the available size. Xephyr supports resizing (`-resizeable`).
 - The memory setting is a **RAM limit**, not a disk quota: Cgroup v2 applies `MemoryMax` and disables swap with `MemorySwapMax=0`. `/home/safebox` is a temporary, per-session `tmpfs`; its contents do not persist after the session.
 
 ### Security architecture and diagnostics
 
-- Bubblewrap separates user, PID, UTS, IPC, and Cgroup namespaces; the network namespace is separated when network access is disabled. The guest hostname is `safebox-sandbox`.
-- A classic BPF (cBPF) Seccomp filter is enabled by default, and `no_new_privs` is applied. Cgroup v2 also enforces CPU, RAM, swap, and task limits.
+- Bubblewrap separates user, PID, UTS, IPC, Cgroup, and network namespaces (`--unshare-all`; `--share-net` is added only when network access is enabled), unconditionally drops all capabilities (`--cap-drop ALL`), and blocks nested user namespaces when supported (`--disable-userns --assert-userns-disabled`). The guest hostname is `safebox-sandbox`.
+- A classic BPF (cBPF) Seccomp filter is enabled by default and `no_new_privs` is applied (on `main`, the high-risk syscall denylist is expanded and `socket()` is restricted to `AF_UNIX`, `AF_INET`, `AF_INET6`, and `AF_NETLINK`). Cgroup v2 also enforces CPU, RAM, swap, and task limits.
 - The embedded `rootfs.squashfs` is mounted read-only. Session paths such as `/home/safebox`, `/tmp`, `/var`, and `/run` are prepared as temporary `tmpfs` filesystems.
-- Each Xephyr session gets a `0600` `Xauthority` cookie, which is mounted read-only inside the guest.
-- Inspect the active session with `safebox-core status --json`. In the GUI Console, enter `developer` to enable developer commands, then run `test ultra` for the diagnostic suite.
+- Each Xephyr session launches with `-tst` (XTEST disabled) and a `0600` `Xauthority` cookie (without the host hostname) mounted read-only inside the guest. When the text clipboard bridge is enabled, ANSI/OSC, NUL, and BiDi control sequences are sanitized.
+- Direct CLI usage: `safebox-core --mode <host|rootfs> --desktop <xfce|openbox|icewm|auto> [--net] [--audio] [--share] [--import-file <path>] [--experimental-writable] [--experimental-sudo]`. Inspect the active session with `safebox-core status --json` and stop it with `safebox-core stop`. In the GUI Console, enter `developer` to enable developer commands, then run `test ultra` for the diagnostic suite.
 
 ## 📋 Supported systems
 
 | System | Status |
 |---|---|
-| Ubuntu 24.04 LTS and later | GUI and runtime supported; source builds require Rust 1.82+. |
+| Ubuntu 24.04 LTS and later | GUI and runtime supported; Rust MSRV is `1.82` (verified on `1.82.0` in CI). An optional `debian/apparmor/safebox-core` draft is provided in the source tree for `apparmor_restrict_unprivileged_userns=1`. |
 | Debian 13 (Trixie) and later | GUI and runtime supported. |
 | Ubuntu 22.04 LTS | Core/CLI supported; the repository's Libadwaita version does not meet the GUI's `>= 1.4` requirement. |
 | Arch Linux (`x86_64`) | Packaging is supported through `packaging/arch/PKGBUILD`. |
@@ -73,7 +75,7 @@ sha256sum -c SHA256SUMS
 sudo apt install ./safebox_latest_amd64.deb
 ```
 
-The package declares `fuse3` for mounting the embedded RootFS and provides `squashfuse`/`squashfs-tools` alternatives. After installation, launch the application with `safebox`.
+The package declares `fuse3` for mounting the embedded RootFS and provides `squashfuse`/`squashfs-tools` alternatives; `uidmap` (for Multi-UID `--experimental-sudo`), `xsel | xclip` (for the text clipboard bridge), and `debootstrap` are suggested. After installation, launch the application with `safebox`; uninstall it with `sudo apt remove safebox`.
 
 ### Build and install from source
 
@@ -85,6 +87,8 @@ If Ubuntu's packaged Rust version is older than `1.82`, install the current `sta
 sudo apt update
 sudo apt install build-essential bubblewrap xserver-xephyr x11-utils x11-xserver-utils dbus-x11 dbus-daemon openbox tint2 pcmanfm xterm pkexec python3 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 librsvg2-common adwaita-icon-theme gsettings-desktop-schemas fuse3 squashfuse squashfs-tools systemd
 ```
+
+Optionally install `uidmap` for Multi-UID experimental `sudo` and `xsel` or `xclip` for the text clipboard bridge.
 
 ```bash
 git clone https://github.com/winexee/safebox.git
@@ -105,6 +109,8 @@ If the source tree does not contain the bundled RootFS image, SafeBox can use Ho
 sudo ./scripts/build-rootfs.sh --comp zstd --output usr/share/safebox/rootfs.squashfs
 ```
 
+On `main`, `scripts/build-rootfs.sh` enables `${SUITE}-updates` and `${SUITE}-security` with `signed-by`, runs `apt-get upgrade`, and embeds `/etc/safebox-rootfs-build.info` and `/etc/safebox-rootfs-manifest.txt` inside the image (with optional `--manifest-output <path>` export).
+
 To install an optional Ubuntu RootFS, run `sudo safebox-setup`; non-interactive setup is available with `sudo safebox-setup --yes`.
 
 ### Arch Linux
@@ -116,7 +122,7 @@ cd packaging/arch
 makepkg -si
 ```
 
-The recipe targets `x86_64`. `debootstrap` and the SquashFS mount/extraction tools are optional dependencies.
+The recipe targets `x86_64`. `debootstrap`, `xsel`, and the SquashFS mount/extraction tools are optional dependencies.
 
 ### Snap
 
@@ -131,7 +137,8 @@ sudo snap install safebox --classic
 
 ## ⚠️ Known limitations
 
-- In default sessions, you cannot install packages with `sudo`, `apt install`, or `snap`: the RootFS is read-only, session work areas are temporary `tmpfs` filesystems, and `no_new_privs` prevents privilege escalation. (In Isolated RootFS mode, optional `--experimental-writable` and `--experimental-sudo` flags enable an ephemeral writable OverlayFS and a Multi-UID user namespace when `uidmap` + `/etc/subuid`–`/etc/subgid` are available—falling back to a single-UID wrapper otherwise—without ever granting real host root privileges.)
+- In default sessions, you cannot install packages with `sudo`, `apt install`, or `snap`: the RootFS is read-only, session work areas are temporary `tmpfs` filesystems, and `no_new_privs` prevents privilege escalation. (In Isolated RootFS mode, optional `--experimental-writable` and `--experimental-sudo` flags enable an ephemeral writable OverlayFS and, when `uidmap` + `/etc/subuid`–`/etc/subgid` are available, a Multi-UID user namespace with `--tmp-overlay /`—falling back to a single-UID wrapper otherwise—without ever granting real host root privileges or leaving subuid-owned files on the host.)
+- `debian/apparmor/safebox-core` uses `flags=(unconfined)` purely as an optional `userns` compatibility draft on Ubuntu 24.04+; it does not provide mandatory AppArmor confinement, and SafeBox falls back safely to the single-UID path when it is not installed.
 - SafeBox shares the host Linux kernel and does not provide full hardware/kernel isolation. Use a QEMU/KVM virtual machine for heavy system modifications, Windows `.exe`/Wine installation, or malware analysis.
 - Portable `.AppImage` files that need no installation can be run from the shared folder, when sharing is enabled, with `./application.AppImage --appimage-extract-and-run`. Extraction may use temporary RAM/`tmpfs` space; account for the memory limit.
 - Host applications are visible but read-only in Host Read-Only mode. Writable sharing can only be enabled optionally in Isolated RootFS mode.

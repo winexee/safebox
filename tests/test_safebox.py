@@ -1580,6 +1580,74 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         self.assertIn("safebox-core status --json", release_text)
         self.assertIn("safebox_latest_amd64.deb", release_text)
 
+    def test_build_rootfs_security_updates_and_ci_hardening(self):
+        import re
+
+        with open(os.path.join(REPO_ROOT, "scripts", "build-rootfs.sh"), encoding="utf-8") as fh:
+            build_sh = fh.read()
+        for required in (
+            'SUITE="bookworm"',
+            "https://deb.debian.org/debian-security",
+            "signed-by=",
+            "%s-updates main",
+            "%s-security main",
+            "unstable|sid",
+            "run_in_chroot apt-get upgrade -y --no-install-recommends",
+            "safebox-rootfs-build.info",
+            "safebox-rootfs-manifest.txt",
+            "--manifest-output",
+            "Required APT security/updates entry missing from /etc/apt/sources.list",
+        ):
+            self.assertIn(required, build_sh, f"Missing {required!r} in scripts/build-rootfs.sh")
+
+        # Verify suite_has_security_updates logic directly under bash for bookworm, trixie, sid, unstable
+        suite_check = subprocess.run(
+            [
+                "bash",
+                "-c",
+                "eval \"$(sed -n '/^suite_has_security_updates()/,/^}/p' scripts/build-rootfs.sh)\"; "
+                "suite_has_security_updates bookworm && "
+                "suite_has_security_updates trixie && "
+                "! suite_has_security_updates sid && "
+                "! suite_has_security_updates unstable",
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(suite_check.returncode, 0, suite_check.stderr)
+
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"), encoding="utf-8") as fh:
+            ci_text = fh.read()
+        self.assertRegex(ci_text, r"(?m)^permissions:\s*\n\s+contents:\s*read\b")
+        self.assertRegex(ci_text, r"(?m)^  msrv:\s*$")
+        self.assertIn("1.82.0", ci_text)
+        for line in ci_text.splitlines():
+            m = re.match(r"^\s*uses:\s*([^\s#]+)", line)
+            if m and not m.group(1).startswith("./"):
+                self.assertRegex(
+                    m.group(1),
+                    r"@[0-9a-f]{40}$",
+                    f"Action in ci.yml must be pinned to 40-char commit SHA: {line}",
+                )
+
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "release.yml"), encoding="utf-8") as fh:
+            rel_text = fh.read()
+        self.assertIn("attestations: write", rel_text)
+        self.assertIn("id-token: write", rel_text)
+        self.assertIn("actions/attest-build-provenance@", rel_text)
+        self.assertIn("--manifest-output", rel_text)
+        self.assertIn("cargo-metadata.json", rel_text)
+        self.assertIn("SHA256SUMS", rel_text)
+        for line in rel_text.splitlines():
+            m = re.match(r"^\s*uses:\s*([^\s#]+)", line)
+            if m and not m.group(1).startswith("./"):
+                self.assertRegex(
+                    m.group(1),
+                    r"@[0-9a-f]{40}$",
+                    f"Action in release.yml must be pinned to 40-char commit SHA: {line}",
+                )
+
     def test_purge_safebox_cache_handles_symlinks_and_rootfs_cache(self):
         with tempfile.TemporaryDirectory() as td:
             cache = os.path.join(td, "safebox")

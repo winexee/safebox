@@ -10,7 +10,9 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 COMP="zstd"
 SUITE="bookworm"
 MIRROR="${SAFEBOX_DEBIAN_MIRROR:-http://deb.debian.org/debian}"
+SECURITY_MIRROR="${SAFEBOX_DEBIAN_SECURITY_MIRROR:-https://deb.debian.org/debian-security}"
 OUTPUT="${REPO_ROOT}/usr/share/safebox/rootfs.squashfs"
+MANIFEST_OUTPUT=""
 REPACK_FROM=""
 MAX_IMAGE_BYTES=$((2 * 1024 * 1024 * 1024 - 64 * 1024 * 1024)) # Leave 64 MiB headroom under 2 GiB GitHub Release asset limit
 
@@ -28,12 +30,24 @@ while [ $# -gt 0 ]; do
             SUITE="${2:?--suite requires a Debian suite name}"
             shift 2
             ;;
+        --suite=*)
+            SUITE="${1#--suite=}"
+            shift
+            ;;
         --output)
             OUTPUT="${2:?--output requires a target file path}"
             shift 2
             ;;
         --output=*)
             OUTPUT="${1#--output=}"
+            shift
+            ;;
+        --manifest-output)
+            MANIFEST_OUTPUT="${2:?--manifest-output requires a target file path}"
+            shift 2
+            ;;
+        --manifest-output=*)
+            MANIFEST_OUTPUT="${1#--manifest-output=}"
             shift
             ;;
         --repack-configs)
@@ -45,7 +59,7 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         -h|--help)
-            printf 'Usage: sudo %s [--comp zstd|xz] [--suite bookworm] [--output <path>] [--repack-configs <existing.squashfs>]\n' "$0"
+            printf 'Usage: sudo %s [--comp zstd|xz] [--suite bookworm] [--output <path>] [--manifest-output <path>] [--repack-configs <existing.squashfs>]\n' "$0"
             exit 0
             ;;
         *)
@@ -54,6 +68,13 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
+
+suite_has_security_updates() {
+    case "$1" in
+        unstable|sid) return 1 ;;
+        *) return 0 ;;
+    esac
+}
 
 case "$COMP" in
     zstd|xz) ;;
@@ -150,7 +171,13 @@ if [ ! -r "${ROOTFS_DIR}${CHROOT_DEBIAN_KEYRING}" ]; then
     exit 1
 fi
 rm -f "${ROOTFS_DIR}/etc/apt/sources.list.d/"*.list "${ROOTFS_DIR}/etc/apt/sources.list.d/"*.sources
-printf 'deb [signed-by=%s] %s %s main\n' "$CHROOT_DEBIAN_KEYRING" "$MIRROR" "$SUITE" > "${ROOTFS_DIR}/etc/apt/sources.list"
+{
+    printf 'deb [signed-by=%s] %s %s main\n' "$CHROOT_DEBIAN_KEYRING" "$MIRROR" "$SUITE"
+    if suite_has_security_updates "$SUITE"; then
+        printf 'deb [signed-by=%s] %s %s-updates main\n' "$CHROOT_DEBIAN_KEYRING" "$MIRROR" "$SUITE"
+        printf 'deb [signed-by=%s] %s %s-security main\n' "$CHROOT_DEBIAN_KEYRING" "$SECURITY_MIRROR" "$SUITE"
+    fi
+} > "${ROOTFS_DIR}/etc/apt/sources.list"
 
 printf '[2/6] Enforcing anti-Snap APT pinning and --no-install-recommends...\n'
 mkdir -p "${ROOTFS_DIR}/etc/apt/preferences.d" "${ROOTFS_DIR}/etc/apt/apt.conf.d"
@@ -186,8 +213,9 @@ grep -qxF 'en_US.UTF-8 UTF-8' "${ROOTFS_DIR}/etc/locale.gen" || printf 'en_US.UT
 grep -qxF 'tr_TR.UTF-8 UTF-8' "${ROOTFS_DIR}/etc/locale.gen" || printf 'tr_TR.UTF-8 UTF-8\n' >> "${ROOTFS_DIR}/etc/locale.gen"
 run_in_chroot locale-gen
 
-printf '[3/6] Installing XFCE, pure .deb Firefox ESR, lightweight apps, and dark themes...\n'
+printf '[3/6] Applying Debian security/point updates and installing XFCE, pure .deb Firefox ESR, lightweight apps, and dark themes...\n'
 run_in_chroot apt-get update
+run_in_chroot apt-get upgrade -y --no-install-recommends
 # Install policykit-1-gnome first so apt never pulls gnome-shell / mutter.
 run_in_chroot apt-get install -y --no-install-recommends policykit-1-gnome
 
@@ -334,6 +362,37 @@ pref("browser.shell.checkDefaultBrowser", false);
 pref("datareporting.healthreport.uploadEnabled", false);
 pref("toolkit.telemetry.enabled", false);
 EOF
+
+if [ -z "$REPACK_FROM" ] && suite_has_security_updates "$SUITE"; then
+    for req_repo in "signed-by=" "${SUITE}-updates main" "${SUITE}-security main"; do
+        if ! grep -qF "$req_repo" "${ROOTFS_DIR}/etc/apt/sources.list"; then
+            printf '[FATAL] Required APT security/updates entry missing from /etc/apt/sources.list: %s\n' "$req_repo" >&2
+            exit 1
+        fi
+    done
+fi
+
+BUILD_DATE_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+{
+    printf 'suite=%s\n' "$SUITE"
+    printf 'build_date_utc=%s\n' "$BUILD_DATE_UTC"
+    printf 'compressor=%s\n' "$COMP"
+    printf 'mirror=%s\n' "$MIRROR"
+    if suite_has_security_updates "$SUITE"; then
+        printf 'security_mirror=%s\n' "$SECURITY_MIRROR"
+    fi
+} > "${ROOTFS_DIR}/etc/safebox-rootfs-build.info"
+chmod 0644 "${ROOTFS_DIR}/etc/safebox-rootfs-build.info"
+
+# Intentional single-quoted dpkg-query format string.
+# shellcheck disable=SC2016
+run_in_chroot dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\n' | LC_ALL=C sort > "${ROOTFS_DIR}/etc/safebox-rootfs-manifest.txt"
+chmod 0644 "${ROOTFS_DIR}/etc/safebox-rootfs-manifest.txt"
+if [ -n "$MANIFEST_OUTPUT" ]; then
+    mkdir -p "$(dirname "$MANIFEST_OUTPUT")"
+    cp "${ROOTFS_DIR}/etc/safebox-rootfs-manifest.txt" "$MANIFEST_OUTPUT"
+    chmod 0644 "$MANIFEST_OUTPUT"
+fi
 
 rm -f "${ROOTFS_DIR:?}/usr/sbin/policy-rc.d"
 if [ -z "$REPACK_FROM" ]; then
@@ -498,6 +557,8 @@ for dirpath, dirnames, filenames in os.walk(rootfs, followlinks=False):
                 "etc/hostname",
                 "etc/hosts",
                 "etc/resolv.conf",
+                "etc/safebox-rootfs-build.info",
+                "etc/safebox-rootfs-manifest.txt",
                 ".safebox-rootfs-complete",
             ):
                 mode, uid, gid = "644", 0, 0
