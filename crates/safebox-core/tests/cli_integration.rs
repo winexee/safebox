@@ -3008,7 +3008,11 @@ fn real_multi_uid_userns_chown_tmp_overlay_and_zero_host_artifacts() {
     let out = Command::new(bin_path()).args(&args).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() && stderr.contains("unshare(CLONE_NEWUSER)") && !require_multi_uid {
+    if !out.status.success()
+        && (stderr.contains("unshare(CLONE_NEWUSER)")
+            || stderr.contains("Creating new namespace failed: Operation not permitted"))
+        && !require_multi_uid
+    {
         eprintln!("SKIPPED: real Multi-UID test blocked by host userns policy: {stderr}");
         let _ = fs::remove_dir_all(&tmp);
         return;

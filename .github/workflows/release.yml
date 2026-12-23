@@ -55,6 +55,14 @@ jobs:
       - name: Fetch locked Cargo dependencies
         run: cargo fetch --locked
 
+      - name: Enable unprivileged user namespaces where AppArmor restricts them
+        run: |
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          else
+            echo "kernel.apparmor_restrict_unprivileged_userns sysctl not present; skipping"
+          fi
+
       - name: Run Rust workspace tests
         run: cargo test --offline --locked --workspace
 
