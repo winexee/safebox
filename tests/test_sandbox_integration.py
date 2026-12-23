@@ -705,6 +705,7 @@ print("PY_ISOLATION_SECCOMP_OK", flush=True)
                 gui.language = "en"
                 gui._appearance_index = 0
                 gui._updating_settings = False
+                gui.selected_profile = "balanced"
                 gui.watchdog_enabled = True
                 gui.user_settings = safebox_gui_state.default_user_settings()
                 gui.console_view = object()
@@ -713,12 +714,12 @@ print("PY_ISOLATION_SECCOMP_OK", flush=True)
                 gui.cpu_combo = _FakeSpin(1)
                 gui.ram_combo = _FakeCombo(["1 GB", "2 GB", "4 GB"], 1)
                 gui.res_combo = _FakeCombo(["1280x720", "1366x768"], 0)
-                gui.sandbox_mode_combo = _FakeCombo(["Instant Host", "Isolated RootFS"], 0)
+                gui.sandbox_mode_combo = _FakeCombo(["Instant Host", "Isolated RootFS"], 1)
                 gui.desktop_environment_combo = _FakeCombo(["Auto"], 0)
                 gui.profile_combo = _FakeCombo(["Strict", "Balanced", "Dev"], 1)
                 gui.chk_seccomp = _FakeSwitch(True)
-                gui.chk_net = _FakeSwitch(False)
-                gui.chk_audio = _FakeSwitch(False)
+                gui.chk_net = _FakeSwitch(True)
+                gui.chk_audio = _FakeSwitch(True)
                 gui.chk_share = _FakeSwitch(False)
                 gui.profile_badge = _FakeLabel()
                 gui.seccomp_warning_badge = _FakeLabel()
@@ -753,7 +754,7 @@ print("PY_ISOLATION_SECCOMP_OK", flush=True)
                 gui._on_launcher_mode_changed()
                 self.assertFalse(gui.chk_share.get_active())
                 self.assertFalse(gui.chk_share.sensitive)
-                self.assertEqual(gui.active_profile_name, "balanced")
+                self.assertEqual(gui.active_profile_name, "custom")
 
                 # Verify settings.json persisted only safe launcher fields, never permissions
                 settings_path = os.path.join(config_home, "safebox", "settings.json")
