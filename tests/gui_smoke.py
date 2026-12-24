@@ -136,7 +136,11 @@ def main():
                 assert gui.window_title.get_subtitle() == safebox_gui_state.translate("tr", "subtitle")
 
                 def find_label_with_text(widget, expected_text):
-                    if isinstance(widget, Gtk.Label) and widget.get_text() == expected_text:
+                    if (
+                        isinstance(widget, Gtk.Label)
+                        and widget.get_text() == expected_text
+                        and widget.get_mapped()
+                    ):
                         return widget
                     child = widget.get_first_child()
                     while child is not None:
@@ -158,19 +162,16 @@ def main():
                         if lbl is not None and lbl.get_width() > 0:
                             break
                         time.sleep(0.01)
-                    assert lbl is not None, f"Missing ComboRow label {expected_text!r}"
+                    assert lbl is not None, f"Missing visible ComboRow label {expected_text!r}"
                     _min_w, nat_w, _b1, _b2 = lbl.measure(Gtk.Orientation.HORIZONTAL, -1)
                     alloc_w = lbl.get_width()
                     assert alloc_w >= nat_w, (
                         f"Sandbox mode label {expected_text!r} truncated: alloc={alloc_w} < nat={nat_w}"
                     )
 
-                expected_mode = (
-                    "rootfs"
-                    if safebox_gui_state.has_bundled_rootfs_squashfs()
-                    else "host"
-                )
-                expected_profile = "strict" if expected_mode == "rootfs" else "balanced"
+                # Fail-closed default: Isolated RootFS is always selected unless the user chooses Host RO.
+                expected_mode = "rootfs"
+                assert gui.sandbox_mode_combo.get_selected() == 1
                 gui.nav_list.select_row(gui.nav_rows[4])
                 wait_layout_and_check(
                     safebox_gui_state.translate("tr", f"sandbox_mode_{expected_mode}")

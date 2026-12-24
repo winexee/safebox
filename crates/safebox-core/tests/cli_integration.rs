@@ -3162,13 +3162,13 @@ for p in /opt /snap /var/lib/snapd /var/lib/flatpak /usr/share/applications /roo
         exit 11
     fi
 done
-# 2. Hostname & machine-id must be isolated
-guest_host="$(cat /proc/sys/kernel/hostname)"
+# 2. Hostname & machine-id must be isolated (use bash builtins since minimal rootfs has only bash)
+IFS= read -r guest_host < /proc/sys/kernel/hostname
 [ "$guest_host" = "safebox-sandbox" ] || {{ echo "LEAK_HOSTNAME:$guest_host" >&2; exit 12; }}
 if [ -n "{host_hostname}" ] && [ "{host_hostname}" != "safebox-sandbox" ]; then
     [ "$guest_host" != "{host_hostname}" ] || {{ echo "HOST_HOSTNAME_MATCH" >&2; exit 13; }}
 fi
-guest_mid="$(cat /etc/machine-id)"
+IFS= read -r guest_mid < /etc/machine-id
 [ -n "$guest_mid" ] || {{ echo "EMPTY_MACHINE_ID" >&2; exit 14; }}
 if [ -n "{host_machine_id}" ]; then
     [ "$guest_mid" != "{host_machine_id}" ] || {{ echo "LEAK_MACHINE_ID" >&2; exit 15; }}
@@ -3270,8 +3270,8 @@ echo "LIVE_ROOTFS_ISOLATION_OK"
             "FLATPAK_ID",
             "org.host.App",
             "--setenv",
-            "LD_PRELOAD",
-            "/tmp/evil.so",
+            "LD_LIBRARY_PATH",
+            "/opt/host/lib",
             "--setenv",
             "PYTHONPATH",
             "/opt/host/py",
