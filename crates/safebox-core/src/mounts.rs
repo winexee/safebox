@@ -633,9 +633,18 @@ pub(crate) fn build_bwrap_args_with_features(
         args.extend(["--setenv".into(), "SAFEBOX_MULTI_UID".into(), "1".into()]);
     }
 
+    let host_locale = env::var("LC_ALL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            env::var("LC_MESSAGES")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .or_else(|| env::var("LANG").ok().filter(|v| !v.trim().is_empty()));
     let forwarded_lang = resolve_guest_lang(
         env::var("SAFEBOX_LANG").ok().as_deref(),
-        env::var("LANG").ok().as_deref(),
+        host_locale.as_deref(),
     );
     if let Some(lang) = forwarded_lang.as_deref() {
         args.extend(["--setenv".into(), "SAFEBOX_LANG".into(), lang.into()]);

@@ -4,11 +4,13 @@
 
 import configparser
 import glob
+import hashlib
 import json
 import os
 import py_compile
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2118,6 +2120,207 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
             safebox_gui_state.translate("tr", "high_impact"),
             "Erişim alanı genişler",
         )
+
+    def test_default_desktop_launchers_trust_icon_and_locale(self):
+        guest_apps_dir = os.path.join(REPO_ROOT, "usr", "share", "safebox", "guest-apps")
+        monitor_desktop = os.path.join(guest_apps_dir, "monitor.desktop")
+        with open(monitor_desktop, encoding="utf-8") as fh:
+            monitor_text = fh.read()
+        self.assertIn("Exec=xfce4-taskmanager", monitor_text)
+        self.assertIn("Icon=org.xfce.taskmanager", monitor_text)
+
+        with open(os.path.join(REPO_ROOT, "scripts", "build-rootfs.sh"), encoding="utf-8") as fh:
+            rootfs_script = fh.read()
+        self.assertRegex(rootfs_script, r"(?m)^\s+gvfs\s*$")
+        self.assertRegex(rootfs_script, r"(?m)^\s+libglib2\.0-bin\s*$")
+        self.assertIn("for required_bin in bash gio ", rootfs_script)
+
+        with open(os.path.join(REPO_ROOT, "usr", "share", "safebox", "guest-init"), encoding="utf-8") as fh:
+            guest_init_text = fh.read()
+        self.assertIn('export LANG="$guest_lang"', guest_init_text)
+        self.assertIn('export LC_ALL="$guest_lang"', guest_init_text)
+        self.assertIn('export LC_MESSAGES="$guest_lang"', guest_init_text)
+        self.assertIn("dbus-update-activation-environment LANG LC_ALL LC_MESSAGES", guest_init_text)
+        self.assertIn("trust_default_desktop_files()", guest_init_text)
+        self.assertIn("declare -f trust_default_desktop_files", guest_init_text)
+
+        # Extract the exact trust_default_desktop_files function body from guest-init.
+        func_match = re.search(
+            r"(?ms)^trust_default_desktop_files\(\) \{\n.*?\n\}\n",
+            guest_init_text,
+        )
+        self.assertIsNotNone(func_match, "trust_default_desktop_files() not found in guest-init")
+        func_src = func_match.group(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = os.path.join(tmp, "home")
+            fake_bin = os.path.join(tmp, "bin")
+            store_path = os.path.join(tmp, "gio_store.json")
+            os.makedirs(os.path.join(fake_home, "Desktop"), exist_ok=True)
+            os.makedirs(os.path.join(fake_home, ".local", "share", "applications"), exist_ok=True)
+            for idx in (2, 3, 4):
+                os.makedirs(
+                    os.path.join(fake_home, ".config", "xfce4", "panel", f"launcher-{idx}"),
+                    exist_ok=True,
+                )
+            os.makedirs(fake_bin, exist_ok=True)
+
+            expected_files = []
+            # Copy all default guest-apps/*.desktop into Desktop with 0644 perms.
+            for name in sorted(os.listdir(guest_apps_dir)):
+                if name.endswith(".desktop"):
+                    src = os.path.join(guest_apps_dir, name)
+                    dst = os.path.join(fake_home, "Desktop", name)
+                    shutil.copyfile(src, dst)
+                    os.chmod(dst, 0o644)
+                    expected_files.append(dst)
+            self.assertGreaterEqual(len(expected_files), 6)
+
+            # Simulate an /etc/skel/Desktop default launcher and a ~/.local/share/applications launcher.
+            skel_desktop = os.path.join(fake_home, "Desktop", "skel-default.desktop")
+            with open(skel_desktop, "w", encoding="utf-8") as fh:
+                fh.write("[Desktop Entry]\nType=Application\nName=Skel\nExec=true\n")
+            os.chmod(skel_desktop, 0o644)
+            expected_files.append(skel_desktop)
+
+            local_app = os.path.join(fake_home, ".local", "share", "applications", "default-local.desktop")
+            with open(local_app, "w", encoding="utf-8") as fh:
+                fh.write("[Desktop Entry]\nType=Application\nName=Local\nExec=true\n")
+            os.chmod(local_app, 0o644)
+            expected_files.append(local_app)
+
+            # Simulate the 3 default XFCE panel launchers.
+            for idx, fname in ((2, "terminal.desktop"), (3, "thunar.desktop"), (4, "firefox.desktop")):
+                panel_file = os.path.join(
+                    fake_home, ".config", "xfce4", "panel", f"launcher-{idx}", fname
+                )
+                with open(panel_file, "w", encoding="utf-8") as fh:
+                    fh.write(f"[Desktop Entry]\nType=Application\nName={fname}\nExec=true\n")
+                os.chmod(panel_file, 0o644)
+                expected_files.append(panel_file)
+
+            # Fake gio stub that persists metadata::xfce-exe-checksum to JSON and supports gio info.
+            fake_gio = os.path.join(fake_bin, "gio")
+            with open(fake_gio, "w", encoding="utf-8") as fh:
+                fh.write(
+                    f"#!{sys.executable}\n"
+                    "import json, os, sys\n"
+                    "store = os.environ['FAKE_GIO_STORE']\n"
+                    "data = {}\n"
+                    "if os.path.exists(store):\n"
+                    "    with open(store, encoding='utf-8') as f:\n"
+                    "        data = json.load(f)\n"
+                    "args = sys.argv[1:]\n"
+                    "if args and args[0] == 'set':\n"
+                    "    if os.environ.get('FAKE_GIO_FAIL') == '1':\n"
+                    "        sys.stderr.write('gio: simulated gvfs metadata failure\\n')\n"
+                    "        raise SystemExit(1)\n"
+                    "    # gio set -t string <path> <attr> <val>\n"
+                    "    path, attr, val = args[3], args[4], args[5]\n"
+                    "    data[path] = {attr: val}\n"
+                    "    with open(store, 'w', encoding='utf-8') as f:\n"
+                    "        json.dump(data, f)\n"
+                    "    raise SystemExit(0)\n"
+                    "if args and args[0] == 'info':\n"
+                    "    path = args[-1]\n"
+                    "    val = data.get(path, {}).get('metadata::xfce-exe-checksum')\n"
+                    "    if val:\n"
+                    "        print(f'  metadata::xfce-exe-checksum: {val}')\n"
+                    "    raise SystemExit(0)\n"
+                    "raise SystemExit(2)\n"
+                )
+            os.chmod(fake_gio, 0o755)
+
+            run_env = os.environ.copy()
+            run_env["HOME"] = fake_home
+            run_env["PATH"] = f"{fake_bin}:{run_env.get('PATH', '/usr/bin:/bin')}"
+            run_env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/tmp/fake-dbus"
+            run_env["FAKE_GIO_STORE"] = store_path
+            run_env.pop("GIO_USE_VFS", None)
+
+            res = subprocess.run(
+                ["bash", "-c", f"set -euo pipefail\n{func_src}\ntrust_default_desktop_files\n"],
+                env=run_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"stderr={res.stderr}")
+
+            with open(store_path, encoding="utf-8") as fh:
+                recorded = json.load(fh)
+
+            for path in expected_files:
+                mode = stat.S_IMODE(os.stat(path).st_mode)
+                self.assertEqual(mode, 0o755, f"Expected 0755 on {path}, got {oct(mode)}")
+                with open(path, "rb") as fh:
+                    digest = hashlib.sha256(fh.read()).hexdigest()
+                self.assertIn(path, recorded, f"Default launcher missing from trust store: {path}")
+                self.assertEqual(
+                    recorded[path].get("metadata::xfce-exe-checksum"),
+                    digest,
+                    f"Checksum mismatch for {path}",
+                )
+
+            # Security rule: a later user-dropped .desktop file must NOT be trusted.
+            later_file = os.path.join(fake_home, "Desktop", "downloaded-untrusted.desktop")
+            with open(later_file, "w", encoding="utf-8") as fh:
+                fh.write("[Desktop Entry]\nType=Application\nName=Evil\nExec=id\n")
+            os.chmod(later_file, 0o644)
+            self.assertNotIn(later_file, recorded)
+            self.assertEqual(stat.S_IMODE(os.stat(later_file).st_mode), 0o644)
+
+            # Error path: gio failure must be logged and must NOT be silently swallowed.
+            fail_env = run_env.copy()
+            fail_env["FAKE_GIO_FAIL"] = "1"
+            fail_res = subprocess.run(
+                ["bash", "-c", f"set -euo pipefail\n{func_src}\ntrust_default_desktop_files\n"],
+                env=fail_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(fail_res.returncode, 0)
+            self.assertIn("[WARN] Failed to trust default desktop launcher", fail_res.stderr)
+            self.assertIn("simulated gvfs metadata failure", fail_res.stderr)
+
+            # Live gvfsd-metadata + gio verification when available on host.
+            gio_bin = shutil.which("gio")
+            dbus_run_bin = shutil.which("dbus-run-session")
+            has_gvfs_meta = any(
+                os.access(p, os.X_OK)
+                for p in ("/usr/libexec/gvfsd-metadata", "/usr/lib/gvfs/gvfsd-metadata")
+            )
+            if gio_bin and dbus_run_bin and has_gvfs_meta:
+                live_home = os.path.join(tmp, "live_home")
+                os.makedirs(os.path.join(live_home, "Desktop"), exist_ok=True)
+                os.makedirs(os.path.join(live_home, ".local", "share"), exist_ok=True)
+                live_desktop = os.path.join(live_home, "Desktop", "monitor.desktop")
+                shutil.copyfile(monitor_desktop, live_desktop)
+                os.chmod(live_desktop, 0o644)
+                with open(live_desktop, "rb") as fh:
+                    expected_digest = hashlib.sha256(fh.read()).hexdigest()
+                live_env = os.environ.copy()
+                live_env["HOME"] = live_home
+                live_env["GVFS_DISABLE_FUSE"] = "1"
+                live_env.pop("GIO_USE_VFS", None)
+                live_res = subprocess.run(
+                    [
+                        dbus_run_bin,
+                        "--",
+                        "bash",
+                        "-c",
+                        (
+                            f"set -euo pipefail\n{func_src}\n"
+                            "trust_default_desktop_files\n"
+                            f"gio info -a metadata::xfce-exe-checksum {live_desktop!r}\n"
+                        ),
+                    ],
+                    env=live_env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(live_res.returncode, 0, f"stderr={live_res.stderr}")
+                self.assertEqual(stat.S_IMODE(os.stat(live_desktop).st_mode), 0o755)
+                self.assertIn(f"metadata::xfce-exe-checksum: {expected_digest}", live_res.stdout)
 
     def _expected_package_version(self):
         with open(os.path.join(REPO_ROOT, "debian", "changelog"), encoding="utf-8") as fh:

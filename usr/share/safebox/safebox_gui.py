@@ -2397,6 +2397,11 @@ class SafeBoxGUI:
                 host_tz = host_timezone_name()
                 if host_tz:
                     launch_env["TZ"] = host_tz
+                if not launch_env.get("SAFEBOX_LANG"):
+                    if lang == "tr":
+                        launch_env["SAFEBOX_LANG"] = "tr_TR.UTF-8"
+                    elif lang == "en":
+                        launch_env["SAFEBOX_LANG"] = "en_US.UTF-8"
                 proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,

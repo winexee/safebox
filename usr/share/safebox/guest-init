@@ -26,6 +26,7 @@ if [ -n "${SAFEBOX_LANG:-}" ] && command -v locale >/dev/null 2>&1; then
 fi
 export LANG="$guest_lang"
 export LC_ALL="$guest_lang"
+export LC_MESSAGES="$guest_lang"
 
 export XDG_SESSION_TYPE=x11
 export LIBGL_ALWAYS_SOFTWARE=1
@@ -785,7 +786,7 @@ for app in "${GUEST_APPS[@]}"; do
             if [ -n "$replacement_icon" ]; then
                 sed -i "s|^Icon=.*|Icon=${replacement_icon}|" "$dest_app" 2>/dev/null || true
             fi
-            chmod +x "$dest_app" 2>/dev/null || true
+            chmod 0755 "$dest_app" 2>/dev/null || true
         fi
     fi
 done
@@ -909,6 +910,101 @@ run_guest_session() {
             "$selected_desktop" "$status" "$selected_desktop" "$status" >&2
     fi
     return "$status"
+}
+
+trust_default_desktop_files() {
+    local -a default_desktop_files=()
+    local desktop_dir f
+    for desktop_dir in \
+        "$HOME/Desktop" \
+        "$HOME/.local/share/applications" \
+        "$HOME/.config/xfce4/panel"/launcher-*; do
+        if [ -d "$desktop_dir" ]; then
+            for f in "$desktop_dir"/*.desktop; do
+                if [ -f "$f" ]; then
+                    default_desktop_files+=("$f")
+                fi
+            done
+        fi
+    done
+
+    if [ "${#default_desktop_files[@]}" -eq 0 ]; then
+        return 0
+    fi
+
+    local failed=0
+    for f in "${default_desktop_files[@]}"; do
+        if [ ! -L "$f" ]; then
+            if ! chmod 0755 "$f"; then
+                printf '[WARN] Failed to set 0755 permissions on default desktop launcher: %s\n' "$f" >&2
+                failed=1
+            fi
+        fi
+    done
+
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        printf '[WARN] sha256sum not found; cannot compute metadata::xfce-exe-checksum for default launchers.\n' >&2
+        return 1
+    fi
+    if ! command -v gio >/dev/null 2>&1; then
+        printf '[WARN] gio not found; cannot set metadata::xfce-exe-checksum for default launchers.\n' >&2
+        return 1
+    fi
+    if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+        printf '[WARN] DBUS_SESSION_BUS_ADDRESS is unset; cannot write gvfs metadata::xfce-exe-checksum.\n' >&2
+        return 1
+    fi
+    if [ "${GIO_USE_VFS:-}" = "local" ]; then
+        printf '[WARN] GIO_USE_VFS=local is active (gvfsd unavailable); metadata::xfce-exe-checksum cannot be stored.\n' >&2
+        return 1
+    fi
+
+    mkdir -p "$HOME/.local/share" 2>/dev/null || true
+
+    local _checksum _attempt _gio_err _recorded _line _trusted
+    for f in "${default_desktop_files[@]}"; do
+        _checksum="$(sha256sum "$f" 2>/dev/null || true)"
+        _checksum="${_checksum%% *}"
+        if [ -z "$_checksum" ]; then
+            printf '[WARN] Could not compute sha256 checksum for default launcher: %s\n' "$f" >&2
+            failed=1
+            continue
+        fi
+
+        _trusted=0
+        _gio_err=""
+        _recorded=""
+        for _attempt in 1 2 3 4 5; do
+            if _gio_err="$(gio set -t string "$f" metadata::xfce-exe-checksum "$_checksum" 2>&1)"; then
+                _recorded=""
+                while IFS= read -r _line; do
+                    case "$_line" in
+                        *metadata::xfce-exe-checksum:*)
+                            _recorded="${_line#*metadata::xfce-exe-checksum:}"
+                            _recorded="${_recorded#"${_recorded%%[![:space:]]*}"}"
+                            _recorded="${_recorded%"${_recorded##*[![:space:]]}"}"
+                            break
+                            ;;
+                    esac
+                done < <(gio info -a metadata::xfce-exe-checksum "$f" 2>/dev/null || true)
+                if [ "$_recorded" = "$_checksum" ]; then
+                    _trusted=1
+                    break
+                fi
+            fi
+            if [ "$_attempt" -lt 5 ]; then
+                sleep 0.2
+            fi
+        done
+
+        if [ "$_trusted" -ne 1 ]; then
+            printf '[WARN] Failed to trust default desktop launcher %s (expected=%s recorded=%s err=%s)\n' \
+                "$f" "$_checksum" "${_recorded:-<empty>}" "${_gio_err:-<none>}" >&2
+            failed=1
+        fi
+    done
+
+    return "$failed"
 }
 
 if [ "$selected_desktop" = "xfce" ]; then
@@ -1206,31 +1302,30 @@ Terminal=false
 Categories=Network;WebBrowser;
 EOF
 
-    cat > /tmp/.guest-xfce-session.sh << 'XFCEEOF'
-#!/usr/bin/env bash
+    {
+        printf '%s\n' '#!/usr/bin/env bash'
+        declare -f trust_default_desktop_files
+        cat << 'XFCEEOF'
+export LANG="${LANG:-C.UTF-8}"
+export LC_ALL="${LC_ALL:-$LANG}"
+export LC_MESSAGES="${LC_MESSAGES:-$LANG}"
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    dbus-update-activation-environment LANG LC_ALL LC_MESSAGES >/dev/null 2>&1 || true
+fi
 if [ -n "${SAFEBOX_RESOLUTION:-}" ] && command -v xrandr >/dev/null 2>&1; then
     xrandr -s "$SAFEBOX_RESOLUTION" >/dev/null 2>&1 || true
 fi
 if [ -n "${SAFEBOX_KB_LAYOUT:-}" ] && command -v setxkbmap >/dev/null 2>&1; then
     setxkbmap -layout "$SAFEBOX_KB_LAYOUT" >/dev/null 2>&1 || true
 fi
-if command -v gio >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; then
-    for _desktop_file in /home/safebox/Desktop/*.desktop; do
-        if [ -f "$_desktop_file" ]; then
-            _checksum="$(sha256sum "$_desktop_file" 2>/dev/null || true)"
-            _checksum="${_checksum%% *}"
-            if [ -n "$_checksum" ]; then
-                gio set -t string "$_desktop_file" metadata::xfce-exe-checksum "$_checksum" >/dev/null 2>&1 || true
-            fi
-        fi
-    done
-fi
+trust_default_desktop_files || true
 if command -v startxfce4 >/dev/null 2>&1; then
     exec startxfce4
 else
     exec xfce4-session
 fi
 XFCEEOF
+    } > /tmp/.guest-xfce-session.sh
     chmod +x /tmp/.guest-xfce-session.sh
     session_command=(/tmp/.guest-xfce-session.sh)
 fi

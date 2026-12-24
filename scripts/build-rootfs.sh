@@ -232,6 +232,7 @@ PACKAGES=(
     xdg-utils
     procps
     gvfs
+    libglib2.0-bin
     # XFCE desktop (minimal, lightweight, no Cinnamon)
     xfce4-session
     xfce4-panel
@@ -297,7 +298,7 @@ for ff_wrapper in "${ROOTFS_DIR}/usr/bin/firefox" "${ROOTFS_DIR}/usr/bin/firefox
         exit 1
     fi
 done
-for required_bin in bash xfce4-session startxfce4 xfce4-panel xfwm4 xfdesktop xfce4-terminal thunar firefox-esr mousepad ristretto xarchiver qpdfview galculator xfce4-taskmanager; do
+for required_bin in bash gio xfce4-session startxfce4 xfce4-panel xfwm4 xfdesktop xfce4-terminal thunar firefox-esr mousepad ristretto xarchiver qpdfview galculator xfce4-taskmanager; do
     # Intentional single-quoted subshell; $1 is expanded inside chroot sh -c.
     # shellcheck disable=SC2016
     if ! run_in_chroot sh -c 'command -v "$1" >/dev/null 2>&1' _ "$required_bin"; then
