@@ -133,12 +133,50 @@ fn resolve_guest_timezone(value: Option<&str>) -> Option<String> {
     if value.contains(['\0', '\n', '\r']) {
         return None;
     }
-    let value = value.trim();
-    if value.is_empty() {
-        None
-    } else {
-        Some(value.to_string())
+    let value = value.trim().trim_start_matches(':');
+    if value.is_empty() || value.len() > 64 || value.contains("..") || value.starts_with('/') {
+        return None;
     }
+    let parts: Vec<&str> = value.split('/').collect();
+    if parts.len() > 3
+        || parts.iter().any(|p| {
+            p.is_empty()
+                || !p
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+        })
+    {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+fn resolve_host_resolv_conf(host_root: &Path) -> Option<PathBuf> {
+    let etc_root = fs::canonicalize(host_root.join("etc")).ok()?;
+    let usr_root = fs::canonicalize(host_root.join("usr")).ok();
+    let run_root = fs::canonicalize(host_root.join("run")).ok();
+    let allowed_resolve_run_dirs = run_root
+        .as_ref()
+        .map(|run| {
+            [
+                run.join("systemd/resolve"),
+                run.join("NetworkManager"),
+                run.join("resolvconf"),
+                run.join("connman"),
+            ]
+        })
+        .unwrap_or_default();
+    let resolved = fs::canonicalize(host_root.join("etc/resolv.conf")).ok()?;
+    let meta = fs::metadata(&resolved).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let allowed = resolved.starts_with(&etc_root)
+        || usr_root.as_ref().is_some_and(|u| resolved.starts_with(u))
+        || allowed_resolve_run_dirs
+            .iter()
+            .any(|dir| resolved.starts_with(dir));
+    allowed.then_some(resolved)
 }
 
 pub(crate) fn build_host_mount_args(
@@ -684,13 +722,23 @@ pub(crate) fn build_bwrap_args_with_features(
                 "/etc/resolv.conf",
                 ALLOWED_RESOLV_CONF_SYMLINKS,
             )?;
-            let resolved_dir = Path::new("/run/systemd/resolve");
-            if resolved_dir.is_dir() {
-                push_bind(&mut args, "--ro-bind", resolved_dir, "/run/systemd/resolve");
-            }
-            let resolv_conf = Path::new("/etc/resolv.conf");
-            if resolv_conf.is_file() {
-                push_bind(&mut args, "--ro-bind-try", resolv_conf, "/etc/resolv.conf");
+            if let Some(host_resolv) = resolve_host_resolv_conf(Path::new("/")) {
+                let rootfs_resolv = cfg.rootfs.join("etc/resolv.conf");
+                if fs::symlink_metadata(&rootfs_resolv).is_ok_and(|m| m.file_type().is_symlink()) {
+                    if let Ok(target) = fs::read_link(&rootfs_resolv) {
+                        if let Some(file_name) = target.file_name().and_then(|n| n.to_str()) {
+                            args.extend(["--dir".into(), "/run/systemd/resolve".into()]);
+                            push_bind(
+                                &mut args,
+                                "--ro-bind",
+                                &host_resolv,
+                                &format!("/run/systemd/resolve/{file_name}"),
+                            );
+                        }
+                    }
+                } else {
+                    push_bind(&mut args, "--ro-bind-try", &host_resolv, "/etc/resolv.conf");
+                }
             }
         }
     } else {
@@ -1818,6 +1866,224 @@ mod tests {
         assert!(single_hardened
             .windows(2)
             .any(|w| w == ["--cap-drop", "ALL"]));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn isolated_rootfs_bwrap_args_block_host_apps_run_and_secrets() {
+        let tmp = std::env::temp_dir().join(format!("safebox_rootfs_leak_audit_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(rootfs.join("etc")).unwrap();
+        fs::write(rootfs.join("etc/resolv.conf"), "").unwrap();
+
+        let share_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../usr/share/safebox")
+            .canonicalize()
+            .unwrap();
+        let paths = RuntimePaths::for_test_base(&tmp);
+
+        let polluted_vars = [
+            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
+            ("SSH_AUTH_SOCK", "/run/user/1000/keyring/ssh"),
+            ("GPG_AGENT_INFO", "/run/user/1000/gnupg/S.gpg-agent:0:1"),
+            ("XAUTHORITY", "/home/hostuser/.Xauthority"),
+            ("DISPLAY", ":0"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("KRB5CCNAME", "FILE:/tmp/krb5cc_1000"),
+            ("HISTFILE", "/home/hostuser/.bash_history"),
+            ("GITHUB_TOKEN", "ghp_secret_token_should_not_leak"),
+            ("AWS_SECRET_ACCESS_KEY", "aws_secret_should_not_leak"),
+            ("OPENAI_API_KEY", "sk-secret-should-not-leak"),
+            ("NVIDIA_VISIBLE_DEVICES", "all"),
+            ("SNAP", "/snap/safebox/1"),
+            ("SNAP_NAME", "safebox"),
+            ("FLATPAK_ID", "org.example.HostApp"),
+            ("LD_PRELOAD", "/tmp/evil.so"),
+            ("LD_LIBRARY_PATH", "/opt/host/lib"),
+            ("PYTHONPATH", "/opt/host/py"),
+            ("TZ", "../../etc/shadow"),
+        ];
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = polluted_vars
+            .iter()
+            .map(|(k, _)| (*k, env::var_os(k)))
+            .collect();
+        for (k, v) in polluted_vars {
+            env::set_var(k, v);
+        }
+
+        let features = BwrapFeatures {
+            disable_userns: true,
+            assert_userns_disabled: true,
+            tmp_overlay: true,
+            multi_uid: false,
+        };
+        let strict_cfg = SandboxConfig {
+            mode: SandboxMode::Rootfs,
+            desktop: DesktopEnvironment::Xfce,
+            ram_gb: 2,
+            cpu_cores: 2,
+            resolution: "1280x720".into(),
+            share_folder: false,
+            audio: false,
+            net: false,
+            seccomp: true,
+            rootfs: rootfs.clone(),
+            share_dir: share_dir.clone(),
+            import_file: None,
+            experimental_writable: false,
+            experimental_sudo: false,
+        };
+        let mut balanced_cfg = strict_cfg.clone();
+        balanced_cfg.net = true;
+
+        let mut log = None;
+        let strict_args =
+            build_bwrap_args_with_features(&strict_cfg, &paths, ":17", features, &mut log).unwrap();
+        let balanced_args =
+            build_bwrap_args_with_features(&balanced_cfg, &paths, ":17", features, &mut log)
+                .unwrap();
+
+        for (k, orig) in saved {
+            match orig {
+                Some(v) => env::set_var(k, v),
+                None => env::remove_var(k),
+            }
+        }
+
+        let forbidden_host_sources = [
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/opt",
+            "/snap",
+            "/var",
+            "/var/lib/snapd",
+            "/var/lib/flatpak",
+            "/etc",
+            "/run",
+            "/run/systemd/resolve",
+            "/media",
+            "/mnt",
+            "/srv",
+            "/root",
+            "/home",
+            "/tmp",
+            "/usr/share/applications",
+            "/tmp/.X11-unix/X0",
+            "/dev/dri",
+        ];
+        let forbidden_env_keys = [
+            "DBUS_SESSION_BUS_ADDRESS",
+            "SSH_AUTH_SOCK",
+            "GPG_AGENT_INFO",
+            "WAYLAND_DISPLAY",
+            "KRB5CCNAME",
+            "HISTFILE",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "OPENAI_API_KEY",
+            "NVIDIA_VISIBLE_DEVICES",
+            "SNAP",
+            "SNAP_NAME",
+            "FLATPAK_ID",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "PYTHONPATH",
+            "PULSE_SERVER",
+            "PIPEWIRE_REMOTE",
+            "TZ",
+        ];
+
+        for (label, args) in [("strict", &strict_args), ("balanced", &balanced_args)] {
+            assert_eq!(args.first().map(String::as_str), Some("--clearenv"));
+            assert!(args.contains(&"--unshare-all".to_string()));
+            assert!(args.contains(&"--unshare-user".to_string()));
+            assert!(args.contains(&"--new-session".to_string()));
+            assert!(args.contains(&"--die-with-parent".to_string()));
+            assert!(args.contains(&"--disable-userns".to_string()));
+            assert!(args.contains(&"--assert-userns-disabled".to_string()));
+            assert!(args.windows(2).any(|w| w == ["--cap-drop", "ALL"]));
+            assert!(args
+                .windows(2)
+                .any(|w| w == ["--hostname", "safebox-sandbox"]));
+            assert!(args.windows(2).any(|w| w == ["--proc", "/proc"]));
+            assert!(args.windows(2).any(|w| w == ["--dev", "/dev"]));
+            assert!(args.windows(2).any(|w| w == ["--tmpfs", "/sys"]));
+            assert!(args.windows(2).any(|w| w == ["--tmpfs", "/run"]));
+            assert!(args.windows(2).any(|w| w == ["--tmpfs", "/home"]));
+            assert!(args.windows(2).any(|w| w == ["--tmpfs", "/tmp"]));
+            assert!(args
+                .windows(3)
+                .any(|w| w == ["--setenv", "SAFEBOX_SHARE", "0"]));
+            assert!(!args.iter().any(|a| a.contains("SafeBox-Paylasim")));
+            assert!(!args.iter().any(|a| a.contains("io.systemd.Resolve")));
+
+            // Verify every bind source is strictly isolated
+            for w in args.windows(3) {
+                if matches!(
+                    w[0].as_str(),
+                    "--ro-bind" | "--bind" | "--ro-bind-try" | "--bind-try" | "--dev-bind"
+                ) {
+                    let src = w[1].as_str();
+                    for bad in forbidden_host_sources {
+                        assert_ne!(src, bad, "[{label}] forbidden host path bound: {w:?}");
+                    }
+                    assert!(
+                        !src.contains("/.local/share/applications"),
+                        "[{label}] host user applications leaked: {w:?}"
+                    );
+                    if src.starts_with("/run/systemd/resolve") {
+                        assert!(
+                            label == "balanced"
+                                && (src.ends_with("/resolv.conf")
+                                    || src.ends_with("/stub-resolv.conf")),
+                            "[{label}] unexpected /run/systemd/resolve bind: {w:?}"
+                        );
+                    }
+                }
+            }
+
+            // Verify no secret/host env var is forwarded via --setenv
+            for w in args.windows(3) {
+                if w[0] == "--setenv" {
+                    assert!(
+                        !forbidden_env_keys.contains(&w[1].as_str()),
+                        "[{label}] forbidden env var forwarded: {w:?}"
+                    );
+                    if w[1] == "DISPLAY" {
+                        assert_eq!(w[2], ":17");
+                    }
+                    if w[1] == "XAUTHORITY" {
+                        assert_eq!(w[2], "/run/user/1000/Xauthority");
+                    }
+                }
+            }
+        }
+
+        // Strict must not share network or mount any /run/systemd/resolve file
+        assert!(!strict_args.contains(&"--share-net".to_string()));
+        assert!(!strict_args
+            .iter()
+            .any(|a| a.contains("/run/systemd/resolve")));
+
+        // Balanced shares network, never binds /run/systemd/resolve directory
+        assert!(balanced_args.contains(&"--share-net".to_string()));
+        assert!(!balanced_args
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1] == "/run/systemd/resolve"));
+
+        // Strict timezone validation rejects path traversal and accepts valid IANA names
+        assert_eq!(resolve_guest_timezone(Some("../../etc/shadow")), None);
+        assert_eq!(resolve_guest_timezone(Some("/etc/localtime")), None);
+        assert_eq!(resolve_guest_timezone(Some("UTC;id")), None);
+        assert_eq!(
+            resolve_guest_timezone(Some(":Europe/Istanbul")),
+            Some("Europe/Istanbul".into())
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

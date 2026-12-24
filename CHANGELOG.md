@@ -1,3 +1,31 @@
+# SafeBox v2.4.0
+
+## Türkçe
+
+- **İzolasyon Sıkılaştırmaları (Fail-Closed & Soket/Çekirdek Koruması):**
+  - `rootfs.squashfs` eksik veya bozuk olduğunda `Host Read-Only` moduna sessiz düşüş kaldırıldı; hem `safebox-core` hem GUI varsayılanı koşulsuz `Isolated RootFS` olup eksik/bozuk imajda `EXIT_MISSING_ROOTFS (105)` ile fail-closed durur.
+  - `Isolated RootFS` + `NET=1` modunda ana makine `/run/systemd/resolve` dizini bağlaması kaldırılarak `io.systemd.Resolve` ve `io.systemd.Resolve.Monitor` varlink soketlerinin sızıntısı kapatıldı; yalnızca doğrulanmış düzenli `resolv.conf` dosyası salt-okunur bağlanır.
+  - Seccomp cBPF filtresine `x86_64` ve `aarch64` için `ioctl(TIOCSTI)` (`0x5412`) ve `ioctl(TIOCLINUX)` (`0x541C`) engeli (`EPERM`) eklendi.
+  - `guest-init` içinde savunma derinliği olarak `LD_LIBRARY_PATH`, `LD_PRELOAD`, `PYTHONPATH`, `SNAP*`, `FLATPAK*` ve ana makine oturum/soket değişkenleri sıfırlanıp `PATH`, `XDG_DATA_DIRS` ve `XDG_CONFIG_DIRS` yalnızca RootFS yollarıyla kurulur.
+  - `TZ` ortam değişkeni için sıkı IANA saat dilimi doğrulaması, ses soketlerinde `symlink_metadata` + UID sahiplik denetimi ve kapsamlı izolasyon/sızıntı testleri eklendi.
+- **Varsayılan Başlatıcılar ve Masaüstü Düzeltmeleri:**
+  - Masaüstü, XFCE paneli ve `~/.local/share/applications` altındaki tüm varsayılan `.desktop` kısayolları `0755` izin ve doğrulanmış `gio` `metadata::xfce-exe-checksum` ile güvenilir işaretlenir (`trust_default_desktop_files`).
+  - `monitor.desktop` ikonu `org.xfce.taskmanager` olarak düzeltildi, `scripts/build-rootfs.sh` içine `libglib2.0-bin` eklendi ve `SAFEBOX_LANG`/`LC_ALL`/`LC_MESSAGES` değerlerinin D-Bus/XFCE oturumuna aktarımı sağlandı.
+- **Bilinen Teknik Sınır:** SafeBox ana makinenin Linux çekirdeğini paylaşır (tam donanım sanallaştırması değildir). `NET=1` (`--share-net`) etkin profillerde (`Dengeli`, `Geliştirici`) ana makine ağ ad alanı ile birlikte soyut Unix soketleri ve `localhost` paylaşılır; tam ağ ve soyut soket izolasyonu için `Sıkı` profilini kullanın.
+
+## English
+
+- **Isolation Hardening (Fail-Closed & Socket/Kernel Defense):**
+  - Removed silent fallback to `Host Read-Only` when `rootfs.squashfs` is missing or corrupt; both `safebox-core` and the GUI now default unconditionally to `Isolated RootFS` and fail closed with `EXIT_MISSING_ROOTFS (105)`.
+  - Eliminated host `/run/systemd/resolve` directory bind-mounting in `Isolated RootFS` + `NET=1` mode to prevent leaking `io.systemd.Resolve` and `io.systemd.Resolve.Monitor` varlink sockets; only the canonical regular `resolv.conf` file is mounted read-only.
+  - Added `ioctl(TIOCSTI)` (`0x5412`) and `ioctl(TIOCLINUX)` (`0x541C`) `EPERM` filtering to the Seccomp cBPF program on both `x86_64` and `aarch64`.
+  - Added defense-in-depth environment sanitization in `guest-init` (clearing `LD_LIBRARY_PATH`, `LD_PRELOAD`, `PYTHONPATH`, `SNAP*`, `FLATPAK*`, and host session/socket variables, and rebuilding `PATH`, `XDG_DATA_DIRS`, and `XDG_CONFIG_DIRS` strictly from RootFS paths).
+  - Tightened `TZ` validation to safe IANA timezone names, enforced `symlink_metadata` + UID ownership checks on audio sockets, and added isolation/leakage regression tests.
+- **Default Launchers & Desktop Fixes:**
+  - Trusted all default `.desktop` launchers (Desktop, XFCE panel, and `~/.local/share/applications`) with `0755` permissions and verified `gio` `metadata::xfce-exe-checksum` metadata (`trust_default_desktop_files`).
+  - Fixed `monitor.desktop` icon to `org.xfce.taskmanager`, included `libglib2.0-bin` in `scripts/build-rootfs.sh`, and forwarded `SAFEBOX_LANG`/`LC_ALL`/`LC_MESSAGES` into the D-Bus/XFCE session.
+- **Known Technical Boundary:** SafeBox shares the host Linux kernel (it is not a hardware VM). When `NET=1` (`--share-net`) is enabled (`Balanced`, `Developer`), the host network namespace—including abstract Unix sockets and `localhost`—is shared; use the `Strict` profile for full network and abstract-socket isolation.
+
 # SafeBox v2.3.0
 
 ## Türkçe

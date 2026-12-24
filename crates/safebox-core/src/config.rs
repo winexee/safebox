@@ -435,10 +435,9 @@ where
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let env_mode = env::var("SAFEBOX_MODE").ok();
-    let mode_default = env_mode.as_deref().unwrap_or("host");
+    let mode_default = env_mode.as_deref().unwrap_or("rootfs");
     let desktop_default = env::var("SAFEBOX_DESKTOP").unwrap_or_else(|_| "xfce".into());
     let mut mode = SandboxMode::parse(mode_default)?;
-    let mut mode_explicit = env_mode.is_some();
     let mut desktop = DesktopEnvironment::parse(&desktop_default)?;
     let mut share_dir_override: Option<PathBuf> = None;
     let mut import_file: Option<PathBuf> = None;
@@ -474,7 +473,6 @@ where
                     return Err("[HATA] --mode için host veya rootfs gereklidir.".into());
                 }
                 mode = SandboxMode::parse(&raw[i])?;
-                mode_explicit = true;
             }
             "--desktop" => {
                 i += 1;
@@ -485,7 +483,6 @@ where
             }
             _ if arg.starts_with("--mode=") => {
                 mode = SandboxMode::parse(&arg["--mode=".len()..])?;
-                mode_explicit = true;
             }
             _ if arg.starts_with("--desktop=") => {
                 desktop = DesktopEnvironment::parse(&arg["--desktop=".len()..])?;
@@ -580,9 +577,6 @@ where
 
     let rootfs = rootfs_override.unwrap_or_else(|| PathBuf::from(DEFAULT_ROOTFS));
     let share_dir = share_dir_override.unwrap_or_else(resolve_default_share_dir);
-    if !mode_explicit && find_bundled_squashfs(&share_dir).is_some() {
-        mode = SandboxMode::Rootfs;
-    }
     if experimental_writable && mode != SandboxMode::Rootfs {
         return Err(
             "[HATA] --experimental-writable yalnızca --mode rootfs (Tam İzole RootFS) modunda kullanılabilir; host modunda reddedildi."
@@ -873,7 +867,7 @@ mod tests {
         assert_eq!(cfg.ram_gb, 4);
         assert_eq!(cfg.cpu_cores, 4);
         assert_eq!(cfg.resolution, "1366x768");
-        assert_eq!(cfg.mode, SandboxMode::Host);
+        assert_eq!(cfg.mode, SandboxMode::Rootfs);
         assert_eq!(cfg.desktop, DesktopEnvironment::Xfce);
         assert!(!cfg.share_folder);
         assert!(!cfg.audio);

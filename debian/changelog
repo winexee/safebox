@@ -1,3 +1,21 @@
+safebox (2.4.0-1) stable; urgency=medium
+
+  * Harden Isolated RootFS defaults to fail-closed (EXIT_MISSING_ROOTFS) when
+    rootfs.squashfs is missing or corrupt instead of falling back to Host RO.
+  * Close host /run/systemd/resolve varlink socket exposure (io.systemd.Resolve
+    and io.systemd.Resolve.Monitor) by binding only the canonical resolv.conf
+    regular file when network access is enabled.
+  * Block terminal injection ioctls (TIOCSTI / TIOCLINUX) in Seccomp cBPF on
+    x86_64 and aarch64, tighten TZ validation, verify audio socket ownership
+    without following symlinks, and sanitize loader/package-manager/host env
+    variables in guest-init.
+  * Trust all default .desktop launchers (Desktop, panel, ~/.local/share/applications)
+    with 0755 permissions and verified gio metadata::xfce-exe-checksum, fix
+    monitor.desktop icon to org.xfce.taskmanager, include libglib2.0-bin in
+    build-rootfs.sh, and forward SAFEBOX_LANG/LC_ALL/LC_MESSAGES to D-Bus/XFCE.
+
+ -- Mehmet Akif Şahin <mehmetakifsahin500@gmail.com>  Thu, 24 Dec 2026 22:15:00 +0300
+
 safebox (2.3.0-1) stable; urgency=medium
 
   * Streamline embedded RootFS and GUI desktop selection to XFCE only

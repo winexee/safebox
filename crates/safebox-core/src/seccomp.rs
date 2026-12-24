@@ -16,6 +16,9 @@ const BPF_JMP_JGE_K: u16 = 0x35;
 const BPF_JMP_JSET_K: u16 = 0x45;
 const BPF_RET_K: u16 = 0x06;
 const SECCOMP_DATA_ARGS_OFFSET: u32 = 16;
+const SECCOMP_DATA_ARG1_OFFSET: u32 = 24;
+const IOCTL_TIOCSTI: u32 = 0x5412;
+const IOCTL_TIOCLINUX: u32 = 0x541C;
 const CLONE_NAMESPACE_FLAGS: u32 = 0x0000_0080 // CLONE_NEWTIME
     | 0x0002_0000 // CLONE_NEWNS
     | 0x0200_0000 // CLONE_NEWCGROUP
@@ -68,6 +71,13 @@ impl TargetArch {
         match self {
             Self::X86_64 => 56,
             Self::Aarch64 => 220,
+        }
+    }
+
+    fn ioctl_syscall(self) -> u32 {
+        match self {
+            Self::X86_64 => 16,
+            Self::Aarch64 => 29,
         }
     }
 
@@ -255,9 +265,10 @@ pub fn build_bpf_for_arch(arch: TargetArch) -> Result<Vec<u8>, String> {
 
     // Inspect clone's flags so ordinary fork/thread creation remains available.
     // Return ALLOW immediately for non-namespace clone so A = args[0] never
-    // leaks into subsequent syscall-number checks (clone3, socket, x32, denied table).
+    // leaks into subsequent syscall-number checks (clone3, ioctl, socket, x32, denied table).
     // clone3's flags are behind a userspace pointer, so ENOSYS deliberately
     // asks libc to use the inspectable clone fallback.
+    // Block terminal injection ioctls (TIOCSTI / TIOCLINUX) with EPERM.
     // Restrict socket() domains to AF_UNIX, AF_INET, AF_INET6, and AF_NETLINK.
     let special_insns = [
         SockFilter::new(BPF_JMP_JEQ_K, 0, 4, arch.clone_syscall()),
@@ -267,6 +278,12 @@ pub fn build_bpf_for_arch(arch: TargetArch) -> Result<Vec<u8>, String> {
         SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ALLOW),
         SockFilter::new(BPF_JMP_JEQ_K, 0, 1, 435), // clone3 on x86_64 and aarch64
         SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ERRNO_ENOSYS),
+        SockFilter::new(BPF_JMP_JEQ_K, 0, 5, arch.ioctl_syscall()),
+        SockFilter::new(BPF_LD_W_ABS, 0, 0, SECCOMP_DATA_ARG1_OFFSET),
+        SockFilter::new(BPF_JMP_JEQ_K, 1, 0, IOCTL_TIOCSTI),
+        SockFilter::new(BPF_JMP_JEQ_K, 0, 1, IOCTL_TIOCLINUX),
+        SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ERRNO_EPERM),
+        SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ALLOW),
         SockFilter::new(BPF_JMP_JEQ_K, 0, 7, arch.socket_syscall()),
         SockFilter::new(BPF_LD_W_ABS, 0, 0, SECCOMP_DATA_ARGS_OFFSET),
         SockFilter::new(BPF_JMP_JEQ_K, 4, 0, AF_UNIX),
@@ -356,7 +373,7 @@ mod tests {
             .collect()
     }
 
-    fn eval_bpf(insns: &[SockFilter], arch_val: u32, nr: u32, arg0: u32) -> u32 {
+    fn eval_bpf(insns: &[SockFilter], arch_val: u32, nr: u32, arg0: u32, arg1: u32) -> u32 {
         let mut pc = 0usize;
         let mut acc = 0u32;
         for _step in 0..512 {
@@ -367,6 +384,7 @@ mod tests {
                         0 => nr,
                         4 => arch_val,
                         SECCOMP_DATA_ARGS_OFFSET => arg0,
+                        SECCOMP_DATA_ARG1_OFFSET => arg1,
                         other => panic!("unexpected seccomp_data offset {other}"),
                     };
                     pc += 1;
@@ -431,66 +449,84 @@ mod tests {
             let clone_nr = target.clone_syscall();
 
             // Fail-closed on mismatched architecture or 32-bit compat ABI
-            assert_eq!(eval_bpf(&insns, opposite_arch, 0, 0), SCMP_ACT_KILL);
-            assert_eq!(eval_bpf(&insns, AUDIT_ARCH_I386, 1, 0), SCMP_ACT_KILL);
+            assert_eq!(eval_bpf(&insns, opposite_arch, 0, 0, 0), SCMP_ACT_KILL);
+            assert_eq!(eval_bpf(&insns, AUDIT_ARCH_I386, 1, 0, 0), SCMP_ACT_KILL);
 
             // clone with ordinary fork/thread flags or CLONE_IO (0x8000_0000) or flag values equal to denied nrs stays allowed
-            assert_eq!(eval_bpf(&insns, audit, clone_nr, 17), SCMP_ACT_ALLOW);
+            assert_eq!(eval_bpf(&insns, audit, clone_nr, 17, 0), SCMP_ACT_ALLOW);
             assert_eq!(
-                eval_bpf(&insns, audit, clone_nr, CLONE_VM_THREAD_FLAGS),
+                eval_bpf(&insns, audit, clone_nr, CLONE_VM_THREAD_FLAGS, 0),
                 SCMP_ACT_ALLOW
             );
             assert_eq!(
-                eval_bpf(&insns, audit, clone_nr, CLONE_IO_FLAG),
+                eval_bpf(&insns, audit, clone_nr, CLONE_IO_FLAG, 0),
                 SCMP_ACT_ALLOW
             );
-            assert_eq!(eval_bpf(&insns, audit, clone_nr, 272), SCMP_ACT_ALLOW);
+            assert_eq!(eval_bpf(&insns, audit, clone_nr, 272, 0), SCMP_ACT_ALLOW);
 
             // clone with any namespace flag fails with EPERM
             for shift in [7u32, 17, 25, 26, 27, 28, 29, 30] {
                 assert_eq!(
-                    eval_bpf(&insns, audit, clone_nr, 1u32 << shift),
+                    eval_bpf(&insns, audit, clone_nr, 1u32 << shift, 0),
                     SCMP_ACT_ERRNO_EPERM
                 );
             }
 
             // clone3 returns ENOSYS so libc falls back to inspectable clone()
-            assert_eq!(eval_bpf(&insns, audit, 435, 0), SCMP_ACT_ERRNO_ENOSYS);
+            assert_eq!(eval_bpf(&insns, audit, 435, 0, 0), SCMP_ACT_ERRNO_ENOSYS);
+
+            // ioctl blocks TIOCSTI and TIOCLINUX with EPERM while allowing normal ioctls (e.g. TCGETS)
+            let ioctl_nr = target.ioctl_syscall();
+            assert_eq!(
+                eval_bpf(&insns, audit, ioctl_nr, 0, IOCTL_TIOCSTI),
+                SCMP_ACT_ERRNO_EPERM
+            );
+            assert_eq!(
+                eval_bpf(&insns, audit, ioctl_nr, 0, IOCTL_TIOCLINUX),
+                SCMP_ACT_ERRNO_EPERM
+            );
+            assert_eq!(
+                eval_bpf(&insns, audit, ioctl_nr, 0, 0x5401), // TCGETS
+                SCMP_ACT_ALLOW
+            );
 
             // socket() allows AF_UNIX, AF_INET, AF_INET6, AF_NETLINK and denies exotic domains
             let socket_nr = target.socket_syscall();
             for allowed_domain in [AF_UNIX, AF_INET, AF_INET6, AF_NETLINK] {
                 assert_eq!(
-                    eval_bpf(&insns, audit, socket_nr, allowed_domain),
+                    eval_bpf(&insns, audit, socket_nr, allowed_domain, 0),
                     SCMP_ACT_ALLOW
                 );
             }
             for denied_domain in [0u32, 17, 29, 30, 31, 39, 40] {
                 // AF_UNSPEC, AF_PACKET, AF_CAN, AF_TIPC, AF_BLUETOOTH, AF_NFC, AF_VSOCK
                 assert_eq!(
-                    eval_bpf(&insns, audit, socket_nr, denied_domain),
+                    eval_bpf(&insns, audit, socket_nr, denied_domain, 0),
                     SCMP_ACT_ERRNO_EPERM
                 );
             }
 
             // Every denied syscall fails with EPERM; regular syscalls succeed
             for &denied_nr in target.denied_syscalls() {
-                assert_eq!(eval_bpf(&insns, audit, denied_nr, 0), SCMP_ACT_ERRNO_EPERM);
+                assert_eq!(
+                    eval_bpf(&insns, audit, denied_nr, 0, 0),
+                    SCMP_ACT_ERRNO_EPERM
+                );
             }
             for normal_nr in [0u32, 1, 3, 9, 39, 60] {
                 if !target.denied_syscalls().contains(&normal_nr) {
-                    assert_eq!(eval_bpf(&insns, audit, normal_nr, 0), SCMP_ACT_ALLOW);
+                    assert_eq!(eval_bpf(&insns, audit, normal_nr, 0, 0), SCMP_ACT_ALLOW);
                 }
             }
         }
 
         let x86_insns = decode_insns(&build_bpf_for_arch(TargetArch::X86_64).unwrap());
         assert_eq!(
-            eval_bpf(&x86_insns, AUDIT_ARCH_X86_64, SYSCALL_SKIP_NR, 0),
+            eval_bpf(&x86_insns, AUDIT_ARCH_X86_64, SYSCALL_SKIP_NR, 0, 0),
             SCMP_ACT_ALLOW
         );
         assert_eq!(
-            eval_bpf(&x86_insns, AUDIT_ARCH_X86_64, X32_SYSCALL_BIT | 1, 0),
+            eval_bpf(&x86_insns, AUDIT_ARCH_X86_64, X32_SYSCALL_BIT | 1, 0, 0),
             SCMP_ACT_ERRNO_EPERM
         );
     }
@@ -597,7 +633,12 @@ mod tests {
             "    ctypes.set_errno(0)\n",
             "    r = libc.syscall(sock_nr, fam, 1, 0)\n",
             "    assert r == -1 and ctypes.get_errno() == errno.EPERM, ('socket domain', fam, r, ctypes.get_errno())\n",
-            "print('RUST_SECCOMP_OK: fork, thread, subprocess, clone flags, clone3 fallback, socket domains')\n"
+            "ioctl_nr = {'x86_64': 16, 'aarch64': 29}[platform.machine().lower()]\n",
+            "for req in (0x5412, 0x541C):\n",
+            "    ctypes.set_errno(0)\n",
+            "    r = libc.syscall(ioctl_nr, 0, req, 0)\n",
+            "    assert r == -1 and ctypes.get_errno() == errno.EPERM, ('ioctl terminal injection', hex(req), r, ctypes.get_errno())\n",
+            "print('RUST_SECCOMP_OK: fork, thread, subprocess, clone flags, clone3 fallback, ioctl, socket domains')\n"
         );
 
         let mut cmd = Command::new("bwrap");

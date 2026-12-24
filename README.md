@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
-[![Release](https://img.shields.io/badge/Release-v2.3.0-brightgreen.svg)](https://github.com/winexee/safebox/releases)
+[![Release](https://img.shields.io/badge/Release-v2.4.0-brightgreen.svg)](https://github.com/winexee/safebox/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.82+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
@@ -12,7 +12,7 @@
 
 SafeBox, Linux üzerinde ayrı bir masaüstü oturumu sunan, **Rust** ve **Bubblewrap** tabanlı bir namespace sanal alanıdır. Ana sistem dosyalarını korumaya yardımcı olur; bir sanal makine (VM) değildir ve ana makinenin Linux çekirdeğini paylaşır.
 
-**v2.3.0:** Tek masaüstü olarak **XFCE** (Cinnamon 2D kaldırıldı) sunan gömülü Debian Bookworm `rootfs.squashfs` imajı, Multi-UID kullanıcı ad alanı (`newuidmap`/`newgidmap` + güvenli tek-UID yedeği), genişletilmiş Seccomp + `socket()` adres ailesi filtresi, Xephyr `-tst`/pano temizleme sertleştirmeleri ve Debian security/updates destekli `build-rootfs.sh` ile gelir; yayımlanan `.deb` paketinde RootFS için ayrıca indirme gerekmez. Host Read-Only modunda ana sistemde XFCE yoksa Openbox + `tint2` yedek oturumu kullanılabilir.
+**v2.4.0:** Eksik/bozuk `rootfs.squashfs` durumunda fail-closed (`EXIT_MISSING_ROOTFS`) varsayılanı, `/run/systemd/resolve` varlink soket sızıntısının kapatılması, Seccomp cBPF `TIOCSTI`/`TIOCLINUX` engeli (`x86_64`/`aarch64`), `guest-init` ortam değişkeni hijyeni, sıkı `TZ`/ses soketi doğrulaması, tüm varsayılan `.desktop` başlatıcılarının doğrulanmış `gio` checksum güveni + `org.xfce.taskmanager` ikonu ve `LANG`/`LC_MESSAGES` → D-Bus/XFCE yerel ayar aktarımı ile gelir. Gömülü XFCE `rootfs.squashfs` imajı yayımlanan `.deb` paketine dahildir; `Host Read-Only` yalnızca kullanıcı açıkça seçtiğinde çalışır.
 
 > ⚠️ **İzolasyon sınırı:** SafeBox donanım sanallaştırması sağlamaz. Konuk uygulamalar ana makinenin çekirdeğini paylaşır. Ağ, ses ve yazılabilir paylaşım izinleri ayrıca açılabilir; özellikle şüpheli yazılımlar için aşağıdaki sınırlamaları okuyun.
 

@@ -196,8 +196,12 @@ pub fn is_executable_file(path: &Path) -> bool {
 
 pub fn is_socket_file(path: &Path) -> bool {
     use std::os::unix::fs::FileTypeExt;
-    match std::fs::metadata(path) {
-        Ok(meta) => meta.file_type().is_socket(),
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            !meta.file_type().is_symlink()
+                && meta.file_type().is_socket()
+                && meta.uid() == current_euid()
+        }
         Err(_) => false,
     }
 }

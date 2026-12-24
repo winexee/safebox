@@ -40,7 +40,7 @@ ACTIVE_POLL_INTERVAL_SECONDS = 2
 IDLE_POLL_INTERVAL_SECONDS = 10
 MIN_CPU_SAMPLE_WINDOW_SECONDS = 0.75
 MAX_IMPORT_FILE_BYTES = 256 * 1024 * 1024
-FALLBACK_APP_VERSION = "2.3.0"
+FALLBACK_APP_VERSION = "2.4.0"
 
 
 @dataclass(frozen=True)
@@ -566,7 +566,7 @@ def default_user_settings(share_dir=None):
         "cpu_limit": max(1, allowed_cpu_count() // 2),
         "ram_limit": min(4, max(available_ram_limits())),
         "resolution": "1024x576",
-        "sandbox_mode": "rootfs" if has_bundled_rootfs_squashfs(share_dir) else "host",
+        "sandbox_mode": "rootfs",
         "desktop_environment": "xfce",
         "watchdog_enabled": True,
     }

@@ -3026,3 +3026,270 @@ fn real_multi_uid_userns_chown_tmp_overlay_and_zero_host_artifacts() {
     assert!(!Path::new("/etc/safebox-tmp-overlay-probe").exists());
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn missing_or_corrupt_squashfs_fails_closed_without_host_fallback() {
+    let bin = bin_path();
+    let tmp = std::env::temp_dir().join(format!("safebox_fail_closed_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let home = tmp.join("home");
+    let xdg = tmp.join("xdg");
+    let empty_share = tmp.join("empty_share");
+    let corrupt_share = tmp.join("corrupt_share");
+    let missing_rootfs = tmp.join("missing_rootfs");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&xdg).unwrap();
+    fs::create_dir_all(&empty_share).unwrap();
+    fs::create_dir_all(&corrupt_share).unwrap();
+    // Corrupt squashfs image (invalid magic header)
+    fs::write(corrupt_share.join("rootfs.squashfs"), b"NOT_SQUASHFS_DATA_000000000000000000000000000000000000000000000000000000000000000000000000000000000000").unwrap();
+
+    for (label, share) in [("missing", &empty_share), ("corrupt", &corrupt_share)] {
+        let out = Command::new(&bin)
+            .args([
+                "--rootfs",
+                missing_rootfs.to_str().unwrap(),
+                "--share-dir",
+                share.to_str().unwrap(),
+                "2",
+                "1",
+                "1280x720",
+                "0",
+                "0",
+                "0",
+                "1",
+            ])
+            .env("HOME", &home)
+            .env("XDG_RUNTIME_DIR", &xdg)
+            .env_remove("SAFEBOX_MODE")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(105),
+            "[{label}] missing/corrupt squashfs must fail closed with EXIT_MISSING_ROOTFS (105), never fall back to host mode; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn real_isolated_rootfs_blocks_host_apps_env_hostname_and_sockets() {
+    if !ensure_bwrap_available() {
+        return;
+    }
+
+    let tmp = std::env::temp_dir().join(format!("safebox_live_rootfs_iso_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let home = tmp.join("home");
+    let xdg = tmp.join("xdg");
+    let mock_bin = tmp.join("mock_bin");
+    let share_dir = tmp.join("share");
+    let rootfs = tmp.join("rootfs");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&xdg).unwrap();
+    copy_dir_recursive(&repo_share_dir(), &share_dir);
+
+    // Build a minimal self-contained RootFS with ONLY /bin/bash + shared libs (no host /opt, /snap, /usr/share/applications)
+    for rel in [
+        "bin", "usr/bin", "etc", "tmp", "var", "run", "proc", "sys", "dev", "home",
+    ] {
+        fs::create_dir_all(rootfs.join(rel)).unwrap();
+    }
+    fs::write(rootfs.join(".safebox-rootfs-complete"), b"").unwrap();
+    for stub in [
+        "etc/passwd",
+        "etc/group",
+        "etc/shadow",
+        "etc/nsswitch.conf",
+        "etc/hostname",
+        "etc/hosts",
+        "etc/machine-id",
+        "etc/os-release",
+        "etc/resolv.conf",
+    ] {
+        fs::write(rootfs.join(stub), b"").unwrap();
+    }
+    make_executable(&rootfs.join("usr/bin/xfce4-session"), "#!/bin/sh\nexit 0\n");
+
+    let copy_elf = |host_bin: &Path, guest_rel: &str| {
+        let dst = rootfs.join(guest_rel.trim_start_matches('/'));
+        if let Some(p) = dst.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::copy(host_bin, &dst).unwrap();
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
+        let ldd = Command::new("ldd").arg(host_bin).output().unwrap();
+        let text = String::from_utf8_lossy(&ldd.stdout);
+        for tok in text.split_whitespace() {
+            if tok.starts_with('/') && Path::new(tok).exists() {
+                let lib_dst = rootfs.join(tok.trim_start_matches('/'));
+                if !lib_dst.exists() {
+                    if let Some(p) = lib_dst.parent() {
+                        fs::create_dir_all(p).unwrap();
+                    }
+                    fs::copy(tok, &lib_dst).unwrap();
+                    fs::set_permissions(&lib_dst, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+            }
+        }
+    };
+    let bash_bin = find_in_host_path("bash").expect("host bash");
+    copy_elf(&bash_bin, "/bin/bash");
+    let _ = std::os::unix::fs::symlink("/bin/bash", rootfs.join("bin/sh"));
+
+    // Read host machine-id and hostname to verify zero identity leakage inside guest
+    let host_hostname = fs::read_to_string("/proc/sys/kernel/hostname")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let host_machine_id = fs::read_to_string("/etc/machine-id")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    make_executable(
+        &share_dir.join("guest-init"),
+        &format!(
+            r#"#!/bin/bash
+set -euo pipefail
+# 1. Host application & data paths must not exist in Isolated RootFS
+for p in /opt /snap /var/lib/snapd /var/lib/flatpak /usr/share/applications /root /media /mnt /srv /run/systemd/resolve /tmp/.X11-unix/X0 /dev/dri; do
+    if [ -e "$p" ]; then
+        echo "LEAK_PATH:$p" >&2
+        exit 11
+    fi
+done
+# 2. Hostname & machine-id must be isolated
+guest_host="$(cat /proc/sys/kernel/hostname)"
+[ "$guest_host" = "safebox-sandbox" ] || {{ echo "LEAK_HOSTNAME:$guest_host" >&2; exit 12; }}
+if [ -n "{host_hostname}" ] && [ "{host_hostname}" != "safebox-sandbox" ]; then
+    [ "$guest_host" != "{host_hostname}" ] || {{ echo "HOST_HOSTNAME_MATCH" >&2; exit 13; }}
+fi
+guest_mid="$(cat /etc/machine-id)"
+[ -n "$guest_mid" ] || {{ echo "EMPTY_MACHINE_ID" >&2; exit 14; }}
+if [ -n "{host_machine_id}" ]; then
+    [ "$guest_mid" != "{host_machine_id}" ] || {{ echo "LEAK_MACHINE_ID" >&2; exit 15; }}
+fi
+# 3. Polluted host secrets and package-manager env vars must be absent
+for v in GITHUB_TOKEN AWS_SECRET_ACCESS_KEY OPENAI_API_KEY SSH_AUTH_SOCK DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY KRB5CCNAME HISTFILE SNAP SNAP_NAME FLATPAK_ID LD_PRELOAD LD_LIBRARY_PATH PYTHONPATH PULSE_SERVER PIPEWIRE_REMOTE; do
+    if [ -n "${{!v:-}}" ]; then
+        echo "LEAK_ENV:$v" >&2
+        exit 16
+    fi
+done
+[ "$DISPLAY" != ":0" ] || {{ echo "LEAK_DISPLAY_0" >&2; exit 17; }}
+[ "$SAFEBOX_SHARE" = "0" ] || {{ echo "BAD_SHARE" >&2; exit 18; }}
+[ ! -e /home/safebox/Paylasim ] || {{ echo "LEAK_SHARE_DIR" >&2; exit 19; }}
+echo "LIVE_ROOTFS_ISOLATION_OK"
+"#,
+            host_hostname = host_hostname,
+            host_machine_id = host_machine_id,
+        ),
+    );
+
+    compile_mock_xephyr(&mock_bin.join("Xephyr"));
+    make_executable(
+        &mock_bin.join("xlsclients"),
+        "#!/usr/bin/env bash\nexit 0\n",
+    );
+    make_executable(&mock_bin.join("systemctl"), "#!/usr/bin/env bash\nexit 0\n");
+    make_executable(
+        &mock_bin.join("systemd-run"),
+        "#!/usr/bin/env bash\n\
+         while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--exec-bwrap\" ] && [[ \"$1\" != *\"safebox-core\" ]]; do shift; done\n\
+         exec \"$@\"\n",
+    );
+
+    let bin = bin_path();
+    let script = format!(
+        "\"{bin}\" --mode rootfs --rootfs \"{rootfs}\" --share-dir \"{share}\" 2 1 1280x720 0 0 0 1",
+        bin = bin.display(),
+        rootfs = rootfs.display(),
+        share = share_dir.display(),
+    );
+
+    let out = Command::new("bwrap")
+        .args([
+            "--die-with-parent",
+            "--unshare-user",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--dir",
+            "/tmp/.X11-unix",
+            "--bind",
+            tmp.to_str().unwrap(),
+            tmp.to_str().unwrap(),
+            "--bind",
+            bin.parent().unwrap().to_str().unwrap(),
+            bin.parent().unwrap().to_str().unwrap(),
+            "--setenv",
+            "HOME",
+            home.to_str().unwrap(),
+            "--setenv",
+            "XDG_RUNTIME_DIR",
+            xdg.to_str().unwrap(),
+            "--setenv",
+            "SAFEBOX_ALLOW_PATH_OVERRIDE",
+            "1",
+            "--setenv",
+            "PATH",
+            &format!("{}:/usr/bin:/bin", mock_bin.display()),
+            "--setenv",
+            "GITHUB_TOKEN",
+            "ghp_live_secret",
+            "--setenv",
+            "AWS_SECRET_ACCESS_KEY",
+            "aws_live_secret",
+            "--setenv",
+            "SSH_AUTH_SOCK",
+            "/run/user/1000/ssh",
+            "--setenv",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/run/user/1000/bus",
+            "--setenv",
+            "WAYLAND_DISPLAY",
+            "wayland-0",
+            "--setenv",
+            "DISPLAY",
+            ":0",
+            "--setenv",
+            "SNAP",
+            "/snap/safebox/1",
+            "--setenv",
+            "FLATPAK_ID",
+            "org.host.App",
+            "--setenv",
+            "LD_PRELOAD",
+            "/tmp/evil.so",
+            "--setenv",
+            "PYTHONPATH",
+            "/opt/host/py",
+            "/bin/bash",
+            "-ec",
+            &script,
+        ])
+        .output()
+        .unwrap();
+
+    let log = fs::read_to_string(home.join(".local/share/safebox/safebox-engine.log"))
+        .unwrap_or_default();
+    assert!(
+        out.status.success(),
+        "live Isolated RootFS isolation test failed ({:?}): stderr={}\nlog={log}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(log.contains("LIVE_ROOTFS_ISOLATION_OK"), "log={log}");
+    let _ = fs::remove_dir_all(&tmp);
+}

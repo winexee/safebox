@@ -1,6 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
+
+# Defense-in-depth environment hygiene: strip any loader/runtime/host/package-manager
+# variables and rebuild search paths exclusively from RootFS locations.
+unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT PYTHONPATH PYTHONHOME PYTHONSTARTUP \
+    PERL5LIB RUBYLIB NODE_PATH APPIMAGE APPDIR \
+    DBUS_SESSION_BUS_ADDRESS SSH_AUTH_SOCK GPG_AGENT_INFO WAYLAND_DISPLAY \
+    KRB5CCNAME HISTFILE
+for _safebox_var in "${!SNAP@}" "${!FLATPAK@}"; do
+    unset "$_safebox_var"
+done
+unset _safebox_var
+
 export HOME=/home/safebox
+export PATH="/home/safebox/.local/bin:/usr/local/bin:/usr/bin:/bin"
+export XDG_DATA_DIRS="/usr/local/share:/usr/share"
+export XDG_CONFIG_DIRS="/etc/xdg"
 if [ "${SAFEBOX_EXPERIMENTAL_SUDO:-0}" = "1" ] && [ "${EUID:-1000}" -eq 0 ]; then
     export USER=root
     export LOGNAME=root
@@ -16,7 +31,6 @@ if [ -z "${SHELL:-}" ] || [ ! -x "${SHELL:-}" ] || [ "${SHELL##*/}" = "nologin" 
     fi
 fi
 
-export XDG_DATA_DIRS=/usr/local/share:/usr/share
 guest_lang="C.UTF-8"
 if [ -n "${SAFEBOX_LANG:-}" ] && command -v locale >/dev/null 2>&1; then
     req_norm="${SAFEBOX_LANG%.UTF-8}.utf8"

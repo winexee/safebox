@@ -202,14 +202,21 @@ class TestSafeBoxUserSettings(unittest.TestCase):
             safebox_gui_state.is_host_desktop_installed("xfce", which=lambda _name: None)
         )
 
-    def test_bundled_squashfs_switches_default_mode_to_rootfs(self):
+    def test_default_mode_stays_rootfs_fail_closed_without_squashfs(self):
         with tempfile.TemporaryDirectory() as share_dir:
             self.assertFalse(safebox_gui_state.has_bundled_rootfs_squashfs(share_dir))
             self.assertEqual(
                 safebox_gui_state.default_user_settings(share_dir)["sandbox_mode"],
-                "host",
+                "rootfs",
             )
             sq_path = os.path.join(share_dir, "rootfs.squashfs")
+            with open(sq_path, "wb") as fh:
+                fh.write(b"CORRUPT_HEADER" + b"\x00" * 128)
+            self.assertFalse(safebox_gui_state.has_bundled_rootfs_squashfs(share_dir))
+            self.assertEqual(
+                safebox_gui_state.default_user_settings(share_dir)["sandbox_mode"],
+                "rootfs",
+            )
             with open(sq_path, "wb") as fh:
                 fh.write(b"hsqs" + b"\x00" * 128)
             self.assertEqual(
@@ -220,6 +227,25 @@ class TestSafeBoxUserSettings(unittest.TestCase):
                 safebox_gui_state.default_user_settings(share_dir)["sandbox_mode"],
                 "rootfs",
             )
+
+    def test_guest_init_sanitizes_host_env_and_preserves_desktop_fixes(self):
+        guest_init_path = os.path.join(SHARE_DIR, "guest-init")
+        with open(guest_init_path, "r", encoding="utf-8") as fh:
+            content = fh.read()
+        for expected in (
+            "unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT PYTHONPATH",
+            'for _safebox_var in "${!SNAP@}" "${!FLATPAK@}"; do',
+            'export PATH="/home/safebox/.local/bin:/usr/local/bin:/usr/bin:/bin"',
+            'export XDG_DATA_DIRS="/usr/local/share:/usr/share"',
+            'export XDG_CONFIG_DIRS="/etc/xdg"',
+            "trust_default_desktop_files()",
+            'export LANG="$guest_lang"',
+            'export LC_MESSAGES="$guest_lang"',
+        ):
+            self.assertIn(expected, content)
+        monitor_desktop = os.path.join(SHARE_DIR, "guest-apps", "monitor.desktop")
+        with open(monitor_desktop, "r", encoding="utf-8") as fh:
+            self.assertIn("Icon=org.xfce.taskmanager", fh.read())
 
     def test_profile_index_for_state_and_no_placeholder_label(self):
         for lang in ("en", "tr"):
