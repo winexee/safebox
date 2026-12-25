@@ -306,7 +306,7 @@ class SafeBoxGUI:
         if hasattr(provider, "load_from_string"):
             provider.load_from_string(APP_CSS)
         else:
-            provider.load_from_data(APP_CSS)
+            provider.load_from_data(APP_CSS.encode("utf-8"))
         self.Gtk.StyleContext.add_provider_for_display(
             self.Gdk.Display.get_default(),
             provider,
