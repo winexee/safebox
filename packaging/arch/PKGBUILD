@@ -84,6 +84,10 @@ package() {
     "$pkgdir/usr/share/applications/safebox.desktop"
   install -Dm644 usr/share/icons/hicolor/scalable/apps/safebox.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/safebox.svg"
+  for _sz in 16 22 24 32 48 64 96 128 256 512; do
+    install -Dm644 "usr/share/icons/hicolor/${_sz}x${_sz}/apps/safebox.png" \
+      "$pkgdir/usr/share/icons/hicolor/${_sz}x${_sz}/apps/safebox.png"
+  done
   install -Dm644 usr/share/metainfo/com.winexe.safebox.metainfo.xml \
     "$pkgdir/usr/share/metainfo/com.winexe.safebox.metainfo.xml"
 }

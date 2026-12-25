@@ -11,6 +11,8 @@ pub const DEFAULT_HOSTNAME: &str = "safebox-sandbox";
 pub const DEFAULT_PIDS_MAX: u32 = 1536;
 pub const MIN_PIDS_MAX: u32 = 64;
 pub const MAX_PIDS_MAX: u32 = 65536;
+pub const MIN_RAM_MB: u32 = 256;
+pub const MAX_RAM_MB: u32 = 1024 * 1024;
 pub const SQUASHFS_FILENAME: &str = "rootfs.squashfs";
 pub const MAX_IMPORT_FILE_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 pub const IMPORT_FREE_SPACE_HEADROOM_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
@@ -85,8 +87,10 @@ pub struct SandboxConfig {
     pub mode: SandboxMode,
     pub desktop: DesktopEnvironment,
     pub ram_gb: u32,
+    pub ram_mb: u32,
     pub cpu_cores: u32,
     pub resolution: String,
+    pub fullscreen: bool,
     pub share_folder: bool,
     pub audio: bool,
     pub net: bool,
@@ -536,6 +540,19 @@ where
             ));
         }
     };
+    let mut fullscreen = match env::var("SAFEBOX_FULLSCREEN").ok().as_deref() {
+        None | Some("") | Some("0") => false,
+        Some("1") => true,
+        Some(other) => {
+            return Err(format!(
+                "[HATA] Geçersiz SAFEBOX_FULLSCREEN değeri: {other} (0 veya 1 olmalı)"
+            ));
+        }
+    };
+    let mut ram_mb_override: Option<u32> = match env::var("SAFEBOX_RAM_MB").ok().as_deref() {
+        None | Some("") => None,
+        Some(val) => Some(parse_ram_mb(val)?),
+    };
     let mut positionals: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -618,6 +635,20 @@ where
             "--non-dumpable" => {
                 non_dumpable = true;
             }
+            "--fullscreen" => {
+                fullscreen = true;
+            }
+            "--ram-mb" => {
+                i += 1;
+                if i >= raw.len() || raw[i].is_empty() {
+                    return Err("[HATA] --ram-mb için bir sayı gereklidir.".into());
+                }
+                ram_mb_override = Some(parse_ram_mb(&raw[i])?);
+            }
+            _ if arg.starts_with("--ram-mb=") => {
+                let val = &arg["--ram-mb=".len()..];
+                ram_mb_override = Some(parse_ram_mb(val)?);
+            }
             "--share-dir" => {
                 i += 1;
                 if i >= raw.len() || raw[i].is_empty() {
@@ -671,8 +702,16 @@ where
     let net_raw = positionals.get(5).map(String::as_str).unwrap_or("0");
     let seccomp_raw = positionals.get(6).map(String::as_str).unwrap_or("1");
 
-    let ram_gb = parse_positive_int(ram_raw)
+    let parsed_ram_gb = parse_positive_int(ram_raw)
         .ok_or_else(|| format!("[HATA] Geçersiz RAM değeri: {ram_raw}"))?;
+    let ram_mb = match ram_mb_override {
+        Some(mb) => mb,
+        None => parsed_ram_gb
+            .checked_mul(1024)
+            .filter(|&mb| mb <= MAX_RAM_MB)
+            .ok_or_else(|| format!("[HATA] RAM değeri desteklenen sınırı aşıyor: {ram_raw}"))?,
+    };
+    let ram_gb = ram_mb.div_ceil(1024).max(1);
     let cpu_cores = parse_positive_int(cpu_raw)
         .ok_or_else(|| format!("[HATA] Geçersiz CPU çekirdek değeri: {cpu_raw}"))?;
     if !is_valid_resolution(res_raw) {
@@ -703,8 +742,10 @@ where
         mode,
         desktop,
         ram_gb,
+        ram_mb,
         cpu_cores,
         resolution: res_raw.to_string(),
+        fullscreen,
         share_folder,
         audio,
         net,
@@ -843,6 +884,60 @@ fn parse_pids_max(s: &str) -> Result<u32, String> {
         ));
     }
     Ok(val)
+}
+
+fn parse_ram_mb(s: &str) -> Result<u32, String> {
+    let val = parse_positive_int(s).ok_or_else(|| {
+        format!(
+            "[HATA] Geçersiz --ram-mb değeri: {s} ({MIN_RAM_MB}-{MAX_RAM_MB} arası tam sayı olmalı)"
+        )
+    })?;
+    if !(MIN_RAM_MB..=MAX_RAM_MB).contains(&val) {
+        return Err(format!(
+            "[HATA] --ram-mb aralığı dışında: {val} ({MIN_RAM_MB}-{MAX_RAM_MB} arası olmalı)"
+        ));
+    }
+    Ok(val)
+}
+
+pub fn parse_memtotal_mb(meminfo: &str) -> Option<u32> {
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            let mb = kb / 1024;
+            if mb == 0 {
+                return None;
+            }
+            return u32::try_from(mb).ok();
+        }
+    }
+    None
+}
+
+pub fn host_total_ram_mb() -> Option<u32> {
+    let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
+    parse_memtotal_mb(&raw)
+}
+
+pub fn clamp_resource_limits(
+    requested_cpu: u32,
+    requested_ram_mb: u32,
+    host_cpus: usize,
+    host_ram_mb: Option<u32>,
+) -> (u32, u32, bool, bool) {
+    let max_cpu = u32::try_from(host_cpus.max(1)).unwrap_or(u32::MAX);
+    let clamped_cpu = requested_cpu.clamp(1, max_cpu);
+    let cpu_clamped = clamped_cpu != requested_cpu;
+
+    let min_ram = match host_ram_mb {
+        Some(total) if total > 0 => MIN_RAM_MB.min(total),
+        _ => MIN_RAM_MB,
+    };
+    let max_ram = host_ram_mb.filter(|&v| v > 0).unwrap_or(MAX_RAM_MB);
+    let clamped_ram_mb = requested_ram_mb.clamp(min_ram, max_ram);
+    let ram_clamped = clamped_ram_mb != requested_ram_mb;
+
+    (clamped_cpu, clamped_ram_mb, cpu_clamped, ram_clamped)
 }
 
 fn is_valid_resolution(s: &str) -> bool {
@@ -1397,5 +1492,39 @@ mod tests {
         assert!(parse_args(["--pids-max", "10"]).is_err());
         assert!(parse_args(["--pids-max", "999999"]).is_err());
         assert!(parse_args(["--pids-max", "abc"]).is_err());
+    }
+
+    #[test]
+    fn parses_ram_mb_fullscreen_and_clamps_to_host_limits() {
+        let CliAction::Run(cfg) = parse_args([
+            "--ram-mb",
+            "1536",
+            "--fullscreen",
+            "--share-dir=/tmp/nonexistent",
+        ])
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.ram_mb, 1536);
+        assert_eq!(cfg.ram_gb, 2);
+        assert!(cfg.fullscreen);
+        assert!(parse_args(["--ram-mb", "128"]).is_err());
+        assert!(parse_args(["--ram-mb", "abc"]).is_err());
+
+        let meminfo = "MemTotal:        8192000 kB\nMemFree:         4096000 kB\n";
+        assert_eq!(parse_memtotal_mb(meminfo), Some(8000));
+        assert_eq!(parse_memtotal_mb("MemFree: 1000 kB\n"), None);
+
+        let (cpu, ram, cpu_clamped, ram_clamped) = clamp_resource_limits(8, 12000, 4, Some(8000));
+        assert_eq!(cpu, 4);
+        assert_eq!(ram, 8000);
+        assert!(cpu_clamped);
+        assert!(ram_clamped);
+
+        let (cpu_ok, ram_ok, c2, r2) = clamp_resource_limits(2, 2048, 4, Some(8000));
+        assert_eq!(cpu_ok, 2);
+        assert_eq!(ram_ok, 2048);
+        assert!(!c2);
+        assert!(!r2);
     }
 }

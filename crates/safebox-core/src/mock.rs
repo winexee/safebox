@@ -26,18 +26,26 @@ pub fn generate_ephemeral_hostname() -> io::Result<String> {
     Ok(format!("safebox-{}", &id[..8]))
 }
 
+// Canonical 114-byte RFC 8536 TZif2 binary for UTC (/usr/share/zoneinfo/UTC).
+const UTC_TZIF2: &[u8] = &[
+    84, 90, 105, 102, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 85, 84, 67, 0, 84, 90, 105, 102,
+    50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 85, 84, 67, 0, 10, 85, 84, 67, 48, 10,
+];
+
 #[cfg(test)]
 pub fn write_mock_environment(
     paths: &RuntimePaths,
     ram_gb: u32,
     effective_cores: usize,
 ) -> io::Result<()> {
-    write_mock_environment_with_hostname(paths, ram_gb, effective_cores, DEFAULT_HOSTNAME)
+    write_mock_environment_with_ram_mb(paths, ram_gb * 1024, effective_cores, DEFAULT_HOSTNAME)
 }
 
-pub fn write_mock_environment_with_hostname(
+pub fn write_mock_environment_with_ram_mb(
     paths: &RuntimePaths,
-    ram_gb: u32,
+    ram_mb: u32,
     effective_cores: usize,
     guest_hostname: &str,
 ) -> io::Result<()> {
@@ -85,8 +93,12 @@ pub fn write_mock_environment_with_hostname(
     );
     sys::write_secure_file(&paths.etc_mock_dir.join("hosts"), hosts.as_bytes())
         .map_err(io::Error::other)?;
+    sys::write_secure_file(&paths.etc_mock_dir.join("localtime"), UTC_TZIF2)
+        .map_err(io::Error::other)?;
+    sys::write_secure_file(&paths.etc_mock_dir.join("timezone"), b"UTC\n")
+        .map_err(io::Error::other)?;
 
-    let meminfo = build_meminfo(ram_gb);
+    let meminfo = build_meminfo_mb(ram_mb);
     sys::write_secure_file(&paths.proc_mock_dir.join("meminfo"), meminfo.as_bytes())
         .map_err(io::Error::other)?;
 
@@ -142,8 +154,13 @@ fn generate_machine_id() -> io::Result<String> {
     ))
 }
 
+#[cfg(test)]
 pub fn build_meminfo(ram_gb: u32) -> String {
-    let total_kb = u64::from(ram_gb) * 1024 * 1024;
+    build_meminfo_mb(ram_gb.saturating_mul(1024))
+}
+
+pub fn build_meminfo_mb(ram_mb: u32) -> String {
+    let total_kb = u64::from(ram_mb.max(256)) * 1024;
     let free_kb = total_kb * 80 / 100;
     let avail_kb = total_kb * 82 / 100;
     format!(

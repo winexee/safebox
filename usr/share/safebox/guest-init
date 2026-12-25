@@ -843,17 +843,59 @@ gtk-icon-theme-name="${GUEST_ICON_THEME}"
 gtk-font-name="${GUEST_FONT_NAME}"
 EOF
 
-if [ -n "${SAFEBOX_RESOLUTION:-}" ] && command -v xrandr >/dev/null 2>&1; then
+if [ "${SAFEBOX_FULLSCREEN:-0}" != "1" ] && [ -n "${SAFEBOX_RESOLUTION:-}" ] && command -v xrandr >/dev/null 2>&1; then
     xrandr -s "$SAFEBOX_RESOLUTION" >/dev/null 2>&1 || true
 fi
 if [ -n "${SAFEBOX_KB_LAYOUT:-}" ] && command -v setxkbmap >/dev/null 2>&1; then
     setxkbmap -layout "$SAFEBOX_KB_LAYOUT" >/dev/null 2>&1 || true
 fi
 
+# Lightweight RandR resize watcher so resizing a -resizeable Xephyr window
+# updates the guest framebuffer, panel, and clickable desktop area without black dead strips.
+XRANDR_WATCHER_PID=""
+start_xrandr_resize_watcher() {
+    command -v xrandr >/dev/null 2>&1 || return 0
+    (
+        set +e
+        while true; do
+            sleep 1
+            query_out="$(xrandr --query 2>/dev/null)" || continue
+            out_name=""
+            pref_mode=""
+            cur_mode=""
+            while IFS= read -r line; do
+                case "$line" in
+                    *" connected"*)
+                        out_name="${line%% *}"
+                        ;;
+                    "   "*)
+                        mode_tok="${line#"${line%%[![:space:]]*}"}"
+                        mode_tok="${mode_tok%% *}"
+                        case "$line" in
+                            *"*"*) cur_mode="$mode_tok" ;;
+                        esac
+                        case "$line" in
+                            *"+"*) pref_mode="$mode_tok" ;;
+                        esac
+                        ;;
+                esac
+            done <<< "$query_out"
+            if [ -n "$out_name" ] && [ -n "$pref_mode" ] && [ "$pref_mode" != "$cur_mode" ]; then
+                xrandr --output "$out_name" --auto >/dev/null 2>&1 || xrandr -s 0 >/dev/null 2>&1 || true
+            fi
+        done
+    ) &
+    XRANDR_WATCHER_PID=$!
+}
+start_xrandr_resize_watcher
+
 # Host izolasyonunu sağlamak için sahte (mock) bir System DBus başlat (XFCE ve masaüstü bileşenlerinin çökmesini engeller)
 # --session yerine özel adres ile başlatılır; --fork soket dinlemeye hazır olana kadar bekler
 SYS_DBUS_PID=""
 cleanup_guest() {
+    if [ -n "${XRANDR_WATCHER_PID:-}" ]; then
+        kill "$XRANDR_WATCHER_PID" 2>/dev/null || true
+    fi
     if [ -r /tmp/.guest-panel-pids ]; then
         local panel_pid watcher_pid
         read -r panel_pid watcher_pid < /tmp/.guest-panel-pids || true
@@ -1324,9 +1366,9 @@ export LANG="${LANG:-C.UTF-8}"
 export LC_ALL="${LC_ALL:-$LANG}"
 export LC_MESSAGES="${LC_MESSAGES:-$LANG}"
 if command -v dbus-update-activation-environment >/dev/null 2>&1; then
-    dbus-update-activation-environment LANG LC_ALL LC_MESSAGES >/dev/null 2>&1 || true
+    dbus-update-activation-environment LANG LC_ALL LC_MESSAGES${TZ:+ TZ} >/dev/null 2>&1 || true
 fi
-if [ -n "${SAFEBOX_RESOLUTION:-}" ] && command -v xrandr >/dev/null 2>&1; then
+if [ "${SAFEBOX_FULLSCREEN:-0}" != "1" ] && [ -n "${SAFEBOX_RESOLUTION:-}" ] && command -v xrandr >/dev/null 2>&1; then
     xrandr -s "$SAFEBOX_RESOLUTION" >/dev/null 2>&1 || true
 fi
 if [ -n "${SAFEBOX_KB_LAYOUT:-}" ] && command -v setxkbmap >/dev/null 2>&1; then

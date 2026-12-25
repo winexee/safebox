@@ -312,7 +312,22 @@ TRANSLATIONS = {
         "pids_usage": "Sandbox running tasks",
         "strict_seccomp": "Block local network connections too",
         "strict_seccomp_description": "When network is off, also stops apps inside from opening even local (localhost) connections. Can stay off for daily use.",
-        "strict_seccomp_net_note": "Network access is on — this option only applies when network access is off.",
+        "strict_seccomp_net_note": "Not applied while network access is enabled.",
+        "landlock_sudo_disabled": "Not applied while experimental sudo is enabled.",
+        "share_quarantine_overlap_note": "Note: While the writable shared folder is active, it bypasses the quarantine export boundary.",
+        "cpu_description": "Maximum processor cores the sandbox can use (1–{max_cpu}).",
+        "cpu_limit_clamped_max": "Adjusted to system maximum ({max_val} cores).",
+        "cpu_limit_clamped_min": "Adjusted to minimum allowed value ({min_val} core).",
+        "cpu_limit_invalid": "Enter a valid number between {min_val} and {max_val}.",
+        "memory_mb_description": "RAM limit in MB (system total: {total} MB). /home/safebox uses temporary memory and resets on exit.",
+        "memory_mb_high_warning": "Warning: {selected} MB exceeds 80% of system RAM ({total} MB) and may slow down your computer.",
+        "memory_limit_clamped_max": "Adjusted to system RAM maximum ({max_val} MB).",
+        "memory_limit_clamped_min": "Adjusted to minimum allowed value ({min_val} MB).",
+        "memory_limit_invalid": "Enter a valid number between {min_val} and {max_val} MB.",
+        "fullscreen_enter": "Fullscreen (F11)",
+        "fullscreen_exit": "Exit Fullscreen (F11 / Esc)",
+        "start_fullscreen": "Start fullscreen",
+        "start_fullscreen_description": "Opens the sandbox desktop in fullscreen mode. To leave, close the window or press Ctrl+Shift to release input grab and switch windows.",
         "clipboard_size_limit": "Clipboard size limit",
         "clipboard_size_limit_description": "Maximum plain-text payload transferred per clipboard sync.",
         "clipboard_size_64k": "64 KiB",
@@ -577,7 +592,22 @@ TRANSLATIONS = {
         "pids_usage": "Çalışan görev sayısı",
         "strict_seccomp": "Yerel ağ bağlantılarını da tamamen kes",
         "strict_seccomp_description": "Ağ kapalıyken içerideki programların kendi içinde (localhost) bile bağlantı açmasını engeller. Günlük kullanım için kapalı kalabilir.",
-        "strict_seccomp_net_note": "Ağ erişimi açık — bu seçenek yalnızca ağ kapalıyken uygulanır.",
+        "strict_seccomp_net_note": "Ağ erişimi açık olduğu için bu koruma uygulanmıyor.",
+        "landlock_sudo_disabled": "Deneysel sudo açık olduğu için bu koruma uygulanmıyor.",
+        "share_quarantine_overlap_note": "Not: Doğrudan yazılabilir paylaşılan klasör açıkken karantina klasörünün tek yönlü koruma sınırı aşılabilir.",
+        "cpu_description": "Sanal alanın kullanabileceği en fazla işlemci çekirdeği (1–{max_cpu}).",
+        "cpu_limit_clamped_max": "Sistem sınırına ({max_val} çekirdek) indirildi.",
+        "cpu_limit_clamped_min": "En düşük izin verilen değere ({min_val} çekirdek) ayarlandı.",
+        "cpu_limit_invalid": "{min_val} ile {max_val} arasında geçerli bir sayı girin.",
+        "memory_mb_description": "MB cinsinden RAM sınırı (sistem toplamı: {total} MB). /home/safebox geçici bellekte tutulur ve kapanınca sıfırlanır.",
+        "memory_mb_high_warning": "Uyarı: {selected} MB, sistem RAM miktarının ({total} MB) %80'ini aşıyor; bilgisayarınız yavaşlayabilir.",
+        "memory_limit_clamped_max": "Sistem RAM sınırına ({max_val} MB) indirildi.",
+        "memory_limit_clamped_min": "En düşük izin verilen değere ({min_val} MB) ayarlandı.",
+        "memory_limit_invalid": "{min_val} ile {max_val} MB arasında geçerli bir sayı girin.",
+        "fullscreen_enter": "Tam Ekran (F11)",
+        "fullscreen_exit": "Tam Ekrandan Çık (F11 / Esc)",
+        "start_fullscreen": "Tam ekran başlat",
+        "start_fullscreen_description": "Sanal masaüstünü tam ekran açar. Çıkmak için pencereyi kapatın veya Ctrl+Shift ile fare/klavye odağını bırakıp masaüstünüzden geçin.",
         "clipboard_size_limit": "Pano boyut sınırı",
         "clipboard_size_limit_description": "Her pano aktarımında izin verilen en büyük düz metin boyutu.",
         "clipboard_size_64k": "64 KiB",
@@ -633,12 +663,17 @@ def has_bundled_rootfs_squashfs(share_dir=None):
 
 def default_user_settings(share_dir=None):
     """Return safe launcher preferences without any sandbox permission state."""
+    default_ram_gb = min(4, max(available_ram_limits()))
+    min_mb, max_mb = ram_mb_bounds()
+    default_ram_mb = max(min_mb, min(max_mb, default_ram_gb * 1024))
     return {
         "language": "tr",
         "theme": "system",
         "cpu_limit": max(1, allowed_cpu_count() // 2),
-        "ram_limit": min(4, max(available_ram_limits())),
+        "ram_limit": default_ram_gb,
+        "ram_limit_mb": default_ram_mb,
         "resolution": "1024x576",
+        "start_fullscreen": False,
         "sandbox_mode": "rootfs",
         "desktop_environment": "xfce",
         "watchdog_enabled": True,
@@ -768,6 +803,48 @@ def ram_limit_exceeds_safe_headroom(selected_gib, memory_bytes=None):
     return None
 
 
+def total_memory_mb(memory_bytes=None):
+    """Return real host total RAM in MiB from /proc/meminfo (fallback 4096)."""
+    if memory_bytes is None:
+        memory_bytes = total_memory_bytes()
+    if not isinstance(memory_bytes, int) or memory_bytes <= 0:
+        return 4096
+    return max(256, memory_bytes // (1024 * 1024))
+
+
+def ram_mb_bounds(memory_bytes=None, allow_low_min=False):
+    """Return (min_mb, max_mb) derived from host MemTotal."""
+    max_mb = total_memory_mb(memory_bytes)
+    if allow_low_min or max_mb < 512:
+        min_mb = min(256, max_mb)
+    else:
+        min_mb = 512
+    return (min_mb, max_mb)
+
+
+def ram_mb_exceeds_safe_headroom(selected_mb, memory_bytes=None):
+    """Return host total MiB when selected RAM is >= 80% of host MemTotal."""
+    if not isinstance(selected_mb, int) or selected_mb <= 0:
+        return None
+    total_mb = total_memory_mb(memory_bytes)
+    if selected_mb * 100 >= total_mb * 80:
+        return total_mb
+    return None
+
+
+def clamp_stepper_value(raw_text, min_val, max_val, current_val):
+    """Validate and clamp typed integer stepper input; returns (value, status)."""
+    text = (raw_text or "").strip()
+    if not text or not text.isdigit():
+        return (max(min_val, min(max_val, int(current_val))), "invalid")
+    parsed = int(text)
+    if parsed < min_val:
+        return (min_val, "below_min")
+    if parsed > max_val:
+        return (max_val, "above_max")
+    return (parsed, None)
+
+
 def _settings_path(config_home=None):
     if config_home is None:
         config_home = os.environ.get("XDG_CONFIG_HOME")
@@ -785,7 +862,9 @@ def _validated_settings(settings):
     theme = settings.get("theme")
     cpu_limit = settings.get("cpu_limit")
     ram_limit = settings.get("ram_limit")
+    ram_limit_mb = settings.get("ram_limit_mb")
     resolution = settings.get("resolution")
+    start_fullscreen = settings.get("start_fullscreen", defaults["start_fullscreen"])
     sandbox_mode = settings.get("sandbox_mode")
     desktop_environment = settings.get("desktop_environment")
     watchdog_enabled = settings.get("watchdog_enabled", defaults["watchdog_enabled"])
@@ -801,8 +880,15 @@ def _validated_settings(settings):
         ram_limit = defaults["ram_limit"]
     if ram_limit not in available_ram_limits():
         ram_limit = defaults["ram_limit"]
+    low_min_mb, max_mb = ram_mb_bounds(allow_low_min=True)
+    if isinstance(ram_limit_mb, bool) or not isinstance(ram_limit_mb, int):
+        ram_limit_mb = max(low_min_mb, min(max_mb, ram_limit * 1024))
+    else:
+        ram_limit_mb = max(low_min_mb, min(max_mb, ram_limit_mb))
     if resolution not in RESOLUTIONS:
         resolution = defaults["resolution"]
+    if not isinstance(start_fullscreen, bool):
+        start_fullscreen = defaults["start_fullscreen"]
     if sandbox_mode not in SANDBOX_MODES:
         sandbox_mode = defaults["sandbox_mode"]
     if desktop_environment not in DESKTOP_ENVIRONMENTS:
@@ -814,7 +900,9 @@ def _validated_settings(settings):
         "theme": theme,
         "cpu_limit": cpu_limit,
         "ram_limit": ram_limit,
+        "ram_limit_mb": ram_limit_mb,
         "resolution": resolution,
+        "start_fullscreen": start_fullscreen,
         "sandbox_mode": sandbox_mode,
         "desktop_environment": desktop_environment,
         "watchdog_enabled": watchdog_enabled,

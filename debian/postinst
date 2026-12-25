@@ -6,6 +6,9 @@ case "$1" in
         if [ -f /usr/share/safebox/rootfs.squashfs ]; then
             chmod 0644 /usr/share/safebox/rootfs.squashfs
         fi
+        if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d /usr/share/icons/hicolor ]; then
+            gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+        fi
         ;;
 esac
 

@@ -537,6 +537,20 @@ pub(crate) fn build_bwrap_args_with_options(
         &paths.etc_mock_dir.join("os-release"),
         "/etc/os-release",
     );
+    if cfg.identity_mask {
+        push_bind(
+            &mut args,
+            "--ro-bind",
+            &paths.etc_mock_dir.join("localtime"),
+            "/etc/localtime",
+        );
+        push_bind(
+            &mut args,
+            "--ro-bind",
+            &paths.etc_mock_dir.join("timezone"),
+            "/etc/timezone",
+        );
+    }
 
     args.extend(["--dev".into(), "/dev".into()]);
     for dev in [
@@ -716,6 +730,9 @@ pub(crate) fn build_bwrap_args_with_options(
     }
     if cfg.non_dumpable {
         args.extend(["--setenv".into(), "SAFEBOX_NON_DUMPABLE".into(), "1".into()]);
+    }
+    if cfg.fullscreen {
+        args.extend(["--setenv".into(), "SAFEBOX_FULLSCREEN".into(), "1".into()]);
     }
 
     if cfg.identity_mask {
@@ -1169,8 +1186,10 @@ mod tests {
             mode: SandboxMode::Rootfs,
             desktop: DesktopEnvironment::Xfce,
             ram_gb: 2,
+            ram_mb: 2048,
             cpu_cores: 2,
             resolution: "1280x720".into(),
+            fullscreen: false,
             share_folder: false,
             audio: false,
             net: false,
@@ -1243,8 +1262,10 @@ mod tests {
             mode: SandboxMode::Host,
             desktop: DesktopEnvironment::Auto,
             ram_gb: 2,
+            ram_mb: 2048,
             cpu_cores: 2,
             resolution: "1280x720".into(),
+            fullscreen: false,
             share_folder: true,
             audio: false,
             net: false,
@@ -1605,8 +1626,10 @@ mod tests {
             mode: SandboxMode::Rootfs,
             desktop: DesktopEnvironment::Xfce,
             ram_gb: 2,
+            ram_mb: 2048,
             cpu_cores: 1,
             resolution: "1280x720".into(),
+            fullscreen: false,
             share_folder: false,
             audio: false,
             net: false,
@@ -1694,8 +1717,10 @@ mod tests {
             mode: SandboxMode::Rootfs,
             desktop: DesktopEnvironment::Xfce,
             ram_gb: 2,
+            ram_mb: 2048,
             cpu_cores: 1,
             resolution: "1280x720".into(),
+            fullscreen: false,
             share_folder: false,
             audio: false,
             net: false,
@@ -1804,8 +1829,10 @@ mod tests {
             mode: SandboxMode::Rootfs,
             desktop: DesktopEnvironment::Xfce,
             ram_gb: 2,
+            ram_mb: 2048,
             cpu_cores: 1,
             resolution: "1280x720".into(),
+            fullscreen: false,
             share_folder: true,
             audio: false,
             net: false,
@@ -1852,8 +1879,10 @@ mod tests {
             mode: SandboxMode::Rootfs,
             desktop: DesktopEnvironment::Xfce,
             ram_gb: 2,
+            ram_mb: 2048,
             cpu_cores: 2,
             resolution: "1280x720".into(),
+            fullscreen: false,
             share_folder: false,
             audio: false,
             net: false,
@@ -2047,8 +2076,10 @@ mod tests {
             mode: SandboxMode::Rootfs,
             desktop: DesktopEnvironment::Xfce,
             ram_gb: 2,
+            ram_mb: 2048,
             cpu_cores: 2,
             resolution: "1280x720".into(),
+            fullscreen: false,
             share_folder: false,
             audio: false,
             net: false,
@@ -2234,8 +2265,10 @@ mod tests {
             mode: SandboxMode::Rootfs,
             desktop: DesktopEnvironment::Xfce,
             ram_gb: 2,
+            ram_mb: 2048,
             cpu_cores: 2,
             resolution: "1280x720".into(),
+            fullscreen: false,
             share_folder: false,
             audio: false,
             net: false,
@@ -2281,6 +2314,12 @@ mod tests {
             ]
         }));
         assert!(args.windows(3).any(|w| w == ["--setenv", "TZ", "UTC"]));
+        assert!(args.windows(3).any(|w| w[0] == "--ro-bind"
+            && w[2] == "/etc/localtime"
+            && w[1].ends_with("/localtime")));
+        assert!(args.windows(3).any(|w| w[0] == "--ro-bind"
+            && w[2] == "/etc/timezone"
+            && w[1].ends_with("/timezone")));
         assert!(args
             .windows(3)
             .any(|w| w == ["--setenv", "SAFEBOX_LANG", "C.UTF-8"]));
@@ -2302,8 +2341,10 @@ mod tests {
             mode: SandboxMode::Rootfs,
             desktop: DesktopEnvironment::Xfce,
             ram_gb: 2,
+            ram_mb: 2048,
             cpu_cores: 2,
             resolution: "1280x720".into(),
+            fullscreen: false,
             share_folder: false,
             audio: false,
             net: false,

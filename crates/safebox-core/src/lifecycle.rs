@@ -1170,30 +1170,85 @@ fn remove_display_files_if_owned(lock_path: &Path, socket_path: &Path, pid: u32)
     }
 }
 
-fn launch_and_wait_xephyr(guard: &mut RuntimeGuard, disp: &str, resolution: &str) -> bool {
+fn xephyr_supports_flag(xephyr_bin: &Path, flag: &str) -> bool {
+    let Ok(output) = Command::new(xephyr_bin)
+        .arg("-help")
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stdout.contains(flag) || stderr.contains(flag)
+}
+
+fn build_xephyr_args(
+    disp: &str,
+    xauthority: &Path,
+    resolution: &str,
+    fullscreen: bool,
+    resizeable_supported: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        disp.to_string(),
+        "-auth".to_string(),
+        xauthority.to_string_lossy().into_owned(),
+        "-nolisten".to_string(),
+        "tcp".to_string(),
+        "-noreset".to_string(),
+        "-tst".to_string(),
+    ];
+    if fullscreen {
+        args.push("-fullscreen".to_string());
+    } else {
+        if resizeable_supported {
+            args.push("-resizeable".to_string());
+        }
+        args.push("-screen".to_string());
+        args.push(resolution.to_string());
+    }
+    args.extend([
+        "-title".to_string(),
+        format!("SafeBox Secure Workspace ({disp})"),
+        "-extension".to_string(),
+        "MIT-SHM".to_string(),
+    ]);
+    args
+}
+
+fn launch_and_wait_xephyr(
+    guard: &mut RuntimeGuard,
+    disp: &str,
+    resolution: &str,
+    fullscreen: bool,
+) -> bool {
     guard.log_line(&format!("[BİLGİ] Xephyr başlatılıyor: {disp}"));
 
     let Some(xephyr_bin) = find_in_path("Xephyr") else {
         guard.log_line("[HATA] Gerekli sistem aracı bulunamadı: Xephyr");
         return false;
     };
-    let mut cmd = Command::new(xephyr_bin);
-    cmd.arg(disp);
-    cmd.arg("-auth");
-    cmd.arg(&guard.paths.xauthority);
-    cmd.args([
-        "-nolisten",
-        "tcp",
-        "-noreset",
-        "-tst",
-        "-resizeable",
-        "-screen",
+    let resizeable_supported = if fullscreen {
+        false
+    } else {
+        xephyr_supports_flag(&xephyr_bin, "-resizeable")
+    };
+    if fullscreen {
+        guard.log_line("[BİLGİ] Xephyr tam ekran (-fullscreen) modunda başlatılıyor.");
+    } else if !resizeable_supported {
+        guard.log_line(
+            "[BİLGİ] Sistemdeki Xephyr -resizeable parametresini desteklemiyor; dinamik pencere boyutlandırma devre dışı.",
+        );
+    }
+    let mut cmd = Command::new(&xephyr_bin);
+    cmd.args(build_xephyr_args(
+        disp,
+        &guard.paths.xauthority,
         resolution,
-        "-title",
-        &format!("SafeBox Secure Workspace ({disp})"),
-        "-extension",
-        "MIT-SHM",
-    ]);
+        fullscreen,
+        resizeable_supported,
+    ));
 
     if let Some(log_file) = guard.log.as_ref().and_then(EngineLog::try_clone_file) {
         cmd.stdout(Stdio::from(log_file));
@@ -2125,16 +2180,22 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
         }
         match detect_multi_uid_support() {
             Ok(spec) => {
-                guard.log_line(&format!(
-                    "[BİLGİ] Multi-UID kullanıcı ad alanı etkinleştiriliyor (newuidmap/newgidmap, subuid={}:{}, subgid={}:{}).",
-                    spec.subuid_start, spec.subuid_count, spec.subgid_start, spec.subgid_count
-                ));
-                if cfg.experimental_writable && bwrap_features.tmp_overlay {
+                if !fuse_overlay_binds.is_empty() {
                     guard.log_line(
-                        "[BİLGİ] Multi-UID yazılabilir katman bellek içi --tmp-overlay ile başlatılıyor.",
+                        "[UYARI] fuse-overlayfs yedek motoru ile Multi-UID deneysel sudo birlikte çalışırken alt kullanıcı (_apt vb.) izin/chown kısıtları yaşanabilir; oturum güvenli tek-UID sarmalayıcısına geçiriliyor. Tam Multi-UID yazılabilir katman için bwrap >= 0.9 (--overlay-src) önerilir.",
                     );
+                } else {
+                    guard.log_line(&format!(
+                        "[BİLGİ] Multi-UID kullanıcı ad alanı etkinleştiriliyor (newuidmap/newgidmap, subuid={}:{}, subgid={}:{}).",
+                        spec.subuid_start, spec.subuid_count, spec.subgid_start, spec.subgid_count
+                    ));
+                    if cfg.experimental_writable && bwrap_features.tmp_overlay {
+                        guard.log_line(
+                            "[BİLGİ] Multi-UID yazılabilir katman bellek içi --tmp-overlay ile başlatılıyor.",
+                        );
+                    }
+                    multi_uid_spec = Some(spec);
                 }
-                multi_uid_spec = Some(spec);
             }
             Err(reason) => {
                 guard.log_line(&format!(
@@ -2173,11 +2234,31 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
         return sys::EXIT_CGROUP_POLICY_FAILED;
     };
 
-    let (effective_cores, cpu_affinity) = resolve_cpu_affinity(
-        Path::new("/proc/self/status"),
-        cfg.cpu_cores,
-        sys::online_cpu_count(),
-    );
+    let host_cpus = sys::online_cpu_count();
+    let host_ram_mb = crate::config::host_total_ram_mb();
+    let (clamped_cpu, effective_ram_mb, cpu_clamped, ram_clamped) =
+        crate::config::clamp_resource_limits(cfg.cpu_cores, cfg.ram_mb, host_cpus, host_ram_mb);
+    if cpu_clamped {
+        guard.log_line(&format!(
+            "[UYARI] İstenen CPU çekirdek sayısı ({}) sistem sınırını ({host_cpus}) aşıyor; {clamped_cpu} çekirdek olarak sınırlandı.",
+            cfg.cpu_cores
+        ));
+    }
+    if ram_clamped {
+        let host_label = host_ram_mb
+            .map(|mb| format!("{mb} MB"))
+            .unwrap_or_else(|| "sistem sınırı".to_string());
+        guard.log_line(&format!(
+            "[UYARI] İstenen bellek sınırı ({} MB) sistem sınırını ({host_label}) aşıyor; {effective_ram_mb} MB olarak sınırlandı.",
+            cfg.ram_mb
+        ));
+    }
+    cfg.cpu_cores = clamped_cpu;
+    cfg.ram_mb = effective_ram_mb;
+    cfg.ram_gb = effective_ram_mb.div_ceil(1024).max(1);
+
+    let (effective_cores, cpu_affinity) =
+        resolve_cpu_affinity(Path::new("/proc/self/status"), cfg.cpu_cores, host_cpus);
 
     let guest_hostname = if cfg.identity_mask {
         match mock::generate_ephemeral_hostname() {
@@ -2196,9 +2277,9 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
         DEFAULT_HOSTNAME.to_string()
     };
 
-    if let Err(e) = mock::write_mock_environment_with_hostname(
+    if let Err(e) = mock::write_mock_environment_with_ram_mb(
         &paths,
-        cfg.ram_gb,
+        effective_ram_mb,
         effective_cores,
         &guest_hostname,
     ) {
@@ -2318,7 +2399,7 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
         }
     };
 
-    if !launch_and_wait_xephyr(&mut guard, &disp, &cfg.resolution) {
+    if !launch_and_wait_xephyr(&mut guard, &disp, &cfg.resolution, cfg.fullscreen) {
         return sys::EXIT_MISSING_TOOL_OR_XEPHYR;
     }
 
@@ -2350,7 +2431,7 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
     cmd.arg(systemd_run_bin);
     cmd.args(["--user", "--scope", "--unit=safebox-app.scope"]);
     cmd.args(["-p", "TimeoutStopSec=3s"]);
-    cmd.args(["-p", &format!("MemoryMax={}G", cfg.ram_gb)]);
+    cmd.args(["-p", &format!("MemoryMax={}M", effective_ram_mb)]);
     if cfg.disable_swap {
         cmd.args(["-p", "MemorySwapMax=0"]);
     }
@@ -3892,5 +3973,23 @@ mod tests {
         assert!(ovl_dir.join("etc/merged").is_dir());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn xephyr_args_respect_resizeable_and_fullscreen() {
+        let auth = Path::new("/tmp/safebox-xauth");
+        let resizeable = build_xephyr_args(":15", auth, "1280x720", false, true);
+        assert!(resizeable.contains(&"-resizeable".to_string()));
+        assert!(resizeable.windows(2).any(|w| w == ["-screen", "1280x720"]));
+        assert!(!resizeable.contains(&"-fullscreen".to_string()));
+
+        let no_resize = build_xephyr_args(":15", auth, "1280x720", false, false);
+        assert!(!no_resize.contains(&"-resizeable".to_string()));
+        assert!(no_resize.windows(2).any(|w| w == ["-screen", "1280x720"]));
+
+        let full = build_xephyr_args(":15", auth, "1280x720", true, true);
+        assert!(full.contains(&"-fullscreen".to_string()));
+        assert!(!full.contains(&"-resizeable".to_string()));
+        assert!(!full.contains(&"-screen".to_string()));
     }
 }

@@ -124,7 +124,7 @@ def main():
                     safebox_gui_state.fit_resolution_to_workarea("1366x768", 1366, 669)
                     == "1024x576"
                 )
-                assert gui.ram_limits == safebox_gui_state.available_ram_limits()
+                assert (gui.ram_min_mb, gui.ram_max_mb) == safebox_gui_state.ram_mb_bounds()
 
                 expected_pages = ("overview", "resources", "permissions", "console", "settings", "about")
                 for name in expected_pages:
@@ -206,8 +206,39 @@ def main():
                 assert gui.chk_seccomp.get_active()
                 assert gui.clipboard_combo.get_selected() == 0
                 assert not gui.clipboard_warning_badge.get_visible()
-                assert "RAM" in (gui.ram_combo.get_subtitle() or "")
-                assert "tmpfs" in (gui.ram_combo.get_subtitle() or "")
+                assert "RAM" in (gui.ram_row.get_subtitle() or "")
+                assert gui.cpu_combo.get_value() >= 1
+                assert gui.ram_stepper.get_value() >= gui.ram_min_mb
+                assert gui.btn_fullscreen is not None
+                assert not gui.chk_start_fullscreen.get_active()
+
+                # Verify conflict gating: Network ON disables & clears strict-seccomp, restores when OFF.
+                gui.chk_net.set_active(False)
+                gui.chk_strict_seccomp.set_active(True)
+                gui.chk_net.set_active(True)
+                assert not gui.chk_strict_seccomp.get_sensitive()
+                assert not gui.chk_strict_seccomp.get_active()
+                gui.chk_net.set_active(False)
+                assert gui.chk_strict_seccomp.get_sensitive()
+                assert gui.chk_strict_seccomp.get_active()
+                gui.chk_strict_seccomp.set_active(False)
+
+                # Verify conflict gating: experimental_sudo ON disables & clears landlock, restores when OFF.
+                gui.chk_landlock.set_active(True)
+                gui.chk_experimental_sudo.set_active(True)
+                assert not gui.chk_landlock.get_sensitive()
+                assert not gui.chk_landlock.get_active()
+                gui.chk_experimental_sudo.set_active(False)
+                assert gui.chk_landlock.get_sensitive()
+                assert gui.chk_landlock.get_active()
+                gui.chk_landlock.set_active(False)
+
+                # Verify share + quarantine overlap note.
+                gui.chk_share.set_active(True)
+                gui.chk_quarantine_export.set_active(True)
+                assert "karantina" in (gui.chk_quarantine_export._row.get_subtitle() or "").lower()
+                gui.chk_share.set_active(False)
+                gui.chk_quarantine_export.set_active(False)
 
                 # Verify 4-mode clipboard sharing dropdown and risky-mode warning badge.
                 clip_model = gui.clipboard_combo.get_model()

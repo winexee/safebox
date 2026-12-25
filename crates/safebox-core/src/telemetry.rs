@@ -58,6 +58,7 @@ pub(crate) fn write_state_json(
          \x20 \"display\": \"{}\",\n\
          \x20 \"hostname\": \"{}\",\n\
          \x20 \"ram_gb\": {},\n\
+         \x20 \"ram_mb\": {},\n\
          \x20 \"cpu_cores\": {},\n\
          \x20 \"resolution\": \"{}\",\n\
          \x20 \"share_folder\": {},\n\
@@ -82,6 +83,7 @@ pub(crate) fn write_state_json(
         json_escape(disp),
         json_escape(guest_hostname),
         cfg.ram_gb,
+        cfg.ram_mb,
         effective_cores,
         json_escape(&cfg.resolution),
         cfg.share_folder,
@@ -616,6 +618,11 @@ fn try_build_status_json_payload(
     } else {
         None
     };
+    let ram_mb = if running {
+        extract_json_u32(&state_raw, "ram_mb").or_else(|| ram_gb.map(|g| g.saturating_mul(1024)))
+    } else {
+        None
+    };
     let cpu_cores = if running {
         extract_json_u32(&state_raw, "cpu_cores")
     } else {
@@ -709,6 +716,7 @@ fn try_build_status_json_payload(
          \x20 \"hostname\": {},\n\
          \x20 \"resolution\": {},\n\
          \x20 \"ram_gb\": {},\n\
+         \x20 \"ram_mb\": {},\n\
          \x20 \"cpu_cores\": {},\n\
          \x20 \"net\": {},\n\
          \x20 \"seccomp\": {},\n\
@@ -754,6 +762,7 @@ fn try_build_status_json_payload(
         opt_str(hostname),
         opt_str(resolution),
         opt_u32(ram_gb),
+        opt_u32(ram_mb),
         opt_u32(cpu_cores),
         opt_bool(net),
         opt_bool(seccomp_cfg),
@@ -1082,8 +1091,10 @@ mod tests {
             mode: SandboxMode::Host,
             desktop: DesktopEnvironment::Auto,
             ram_gb: 2,
+            ram_mb: 2048,
             cpu_cores: 2,
             resolution: "1280x720".into(),
+            fullscreen: false,
             share_folder: false,
             audio: false,
             net: false,

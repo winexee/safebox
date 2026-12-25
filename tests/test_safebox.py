@@ -99,12 +99,15 @@ class TestSafeBoxUserSettings(unittest.TestCase):
             previous = os.environ.get("XDG_CONFIG_HOME")
             os.environ["XDG_CONFIG_HOME"] = config_home
             try:
+                max_ram_gb = max(safebox_gui_state.available_ram_limits())
                 expected = {
                     "language": "en",
                     "theme": "dark",
                     "cpu_limit": 1,
-                    "ram_limit": max(safebox_gui_state.available_ram_limits()),
+                    "ram_limit": max_ram_gb,
+                    "ram_limit_mb": max_ram_gb * 1024,
                     "resolution": "1920x1080",
+                    "start_fullscreen": False,
                     "sandbox_mode": "rootfs",
                     "desktop_environment": "xfce",
                     "watchdog_enabled": True,
@@ -165,14 +168,17 @@ class TestSafeBoxUserSettings(unittest.TestCase):
             with open(settings_path, "w", encoding="utf-8") as settings_file:
                 json.dump(injected, settings_file)
             loaded = safebox_gui_state.load_user_settings(config_home)
+            min_ram_gb = min(safebox_gui_state.available_ram_limits())
             self.assertEqual(
                 loaded,
                 {
                     "language": "en",
                     "theme": "light",
                     "cpu_limit": 1,
-                    "ram_limit": min(safebox_gui_state.available_ram_limits()),
+                    "ram_limit": min_ram_gb,
+                    "ram_limit_mb": min_ram_gb * 1024,
                     "resolution": "1024x768",
+                    "start_fullscreen": False,
                     "sandbox_mode": "host",
                     "desktop_environment": "xfce",
                     "watchdog_enabled": True,
@@ -325,6 +331,13 @@ class TestSafeBoxUserSettings(unittest.TestCase):
             def wait(self):
                 return 0
 
+        class _Stepper:
+            def __init__(self, val):
+                self._val = val
+
+            def get_value(self):
+                return self._val
+
         gui = safebox_gui.SafeBoxGUI.__new__(safebox_gui.SafeBoxGUI)
         gui.language = "tr"
         gui.selected_profile = "strict"
@@ -333,9 +346,10 @@ class TestSafeBoxUserSettings(unittest.TestCase):
         gui._busy_installing = False
         gui._busy_stopping = False
         gui.screen_workarea = (1366, 669)
-        gui.ram_combo = _Combo("4 GB", 0)
+        gui.ram_stepper = _Stepper(4096)
         gui.cpu_combo = _Spin()
         gui.res_combo = _Combo("1280x720", 0)
+        gui.chk_start_fullscreen = _Switch(False)
         gui.chk_net = _Switch(False)
         gui.chk_audio = _Switch(False)
         gui.chk_share = _Switch(False)
@@ -372,7 +386,38 @@ class TestSafeBoxUserSettings(unittest.TestCase):
         cmd = captured["cmd"]
         mode_idx = cmd.index("--mode")
         self.assertEqual(cmd[mode_idx + 1], "rootfs")
-        self.assertEqual(cmd[mode_idx + 6], "1024x576")
+        self.assertIn("--ram-mb", cmd)
+        self.assertEqual(cmd[cmd.index("--ram-mb") + 1], "4096")
+        self.assertIn("1024x576", cmd)
+        self.assertNotIn("--fullscreen", cmd)
+
+        # Fullscreen toggle must pass --fullscreen cleanly without breaking resolution selection.
+        captured.clear()
+        gui._busy_starting = False
+        gui.chk_start_fullscreen = _Switch(True)
+        with mock.patch.object(safebox_gui.subprocess, "Popen", side_effect=fake_popen):
+            with mock.patch.object(safebox_gui.threading, "Thread", _SyncThread):
+                gui.on_start_sandbox(None)
+        self.assertIn("--fullscreen", captured["cmd"])
+
+    def test_resource_stepper_clamping_and_ram_mb_bounds(self):
+        # CPU stepper clamping
+        self.assertEqual(safebox_gui_state.clamp_stepper_value("5", 1, 4, 2), (4, "above_max"))
+        self.assertEqual(safebox_gui_state.clamp_stepper_value("0", 1, 4, 2), (1, "below_min"))
+        self.assertEqual(safebox_gui_state.clamp_stepper_value("abc", 1, 4, 2), (2, "invalid"))
+        self.assertEqual(safebox_gui_state.clamp_stepper_value("3", 1, 4, 2), (3, None))
+
+        # RAM MB bounds & ~80% headroom warning
+        eight_gib = 8 * 1024 * 1024 * 1024
+        self.assertEqual(safebox_gui_state.ram_mb_bounds(memory_bytes=eight_gib), (512, 8192))
+        self.assertIsNone(safebox_gui_state.ram_mb_exceeds_safe_headroom(4096, memory_bytes=eight_gib))
+        self.assertEqual(
+            safebox_gui_state.ram_mb_exceeds_safe_headroom(7000, memory_bytes=eight_gib),
+            8192,
+        )
+        # Low-RAM compatibility (256 MB)
+        small_ram = 384 * 1024 * 1024
+        self.assertEqual(safebox_gui_state.ram_mb_bounds(memory_bytes=small_ram), (256, 384))
 
     def test_start_sandbox_requires_profile_selection_and_clipboard_bridge_modes(self):
         # 1. Starting without a selected profile must block launch and warn.
@@ -1858,7 +1903,7 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         self.assertNotIn("subprocess.run(cmd, timeout=", gui_text)
         self.assertIn("Adw.Leaflet", gui_text)
         self.assertIn("Adw.PreferencesGroup", gui_text)
-        self.assertIn("Gtk.SpinButton", gui_text)
+        self.assertIn("_CenteredStepper", gui_text)
         self.assertIn("query_core_status", gui_text)
         self.assertIn("_allowed_cpu_count", gui_text)
         self.assertNotIn('"/var/lib/safebox/rootfs/.safebox-rootfs-complete"', gui_text)

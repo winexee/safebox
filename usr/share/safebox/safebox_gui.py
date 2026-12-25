@@ -23,10 +23,14 @@ from safebox_gui_state import (
     PIDS_LIMIT_OPTIONS,
     available_ram_limits,
     available_resolutions,
+    clamp_stepper_value,
     detect_cgroup_event_deltas,
     detect_clipboard_tool,
     host_timezone_name,
+    ram_mb_bounds,
+    ram_mb_exceeds_safe_headroom,
     resolution_exceeds_workarea,
+    total_memory_mb,
     DEFAULT_PERMISSIONS,
     DESKTOP_ENVIRONMENTS,
     IDLE_POLL_INTERVAL_SECONDS,
@@ -96,6 +100,8 @@ window.safebox-main popover.background > arrow {
 .console-frame { background-color: @view_bg_color; border: 1px solid @borders; border-radius: 12px; }
 .console { background-color: @view_bg_color; color: @view_fg_color; }
 button.suggested-action { background-color: @accent_bg_color; color: @accent_fg_color; }
+.stepper-box button { min-width: 32px; padding-left: 8px; padding-right: 8px; }
+.stepper-box entry { min-width: 48px; }
 """
 
 
@@ -210,6 +216,135 @@ class _CompatSwitchRow:
         return self._row.connect(signal, callback, *args)
 
 
+class _CenteredStepper:
+    """Reusable GTK4 linked [-][centered numeric entry][+] stepper widget."""
+
+    def __init__(
+        self,
+        Gtk,
+        *,
+        min_val,
+        max_val,
+        step,
+        value,
+        width_chars=4,
+        unit_label=None,
+        on_change=None,
+    ):
+        self.Gtk = Gtk
+        self.min_val = int(min_val)
+        self.max_val = max(self.min_val, int(max_val))
+        self.step = max(1, int(step))
+        self._value = max(self.min_val, min(self.max_val, int(value)))
+        self._on_change = on_change
+        self._syncing = False
+
+        self.widget = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.widget.set_valign(Gtk.Align.CENTER)
+
+        self.linked_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self.linked_box.add_css_class("linked")
+        self.linked_box.add_css_class("stepper-box")
+        self.linked_box.set_valign(Gtk.Align.CENTER)
+
+        self.btn_minus = Gtk.Button(label="−")
+        self.btn_minus.connect("clicked", lambda _b: self._step_by(-self.step))
+
+        self.entry = Gtk.Entry()
+        self.entry.set_alignment(0.5)
+        self.entry.set_width_chars(width_chars)
+        self.entry.set_max_width_chars(width_chars + 1)
+        self.entry.set_input_purpose(Gtk.InputPurpose.DIGITS)
+        self.entry.set_text(str(self._value))
+        self.entry.connect("changed", self._on_entry_changed)
+        self.entry.connect("activate", self._on_entry_commit)
+
+        focus_ctrl = Gtk.EventControllerFocus()
+        focus_ctrl.connect("leave", self._on_entry_commit)
+        self.entry.add_controller(focus_ctrl)
+
+        self.btn_plus = Gtk.Button(label="+")
+        self.btn_plus.connect("clicked", lambda _b: self._step_by(self.step))
+
+        self.linked_box.append(self.btn_minus)
+        self.linked_box.append(self.entry)
+        self.linked_box.append(self.btn_plus)
+        self.widget.append(self.linked_box)
+
+        self.unit_widget = None
+        if unit_label:
+            self.unit_widget = Gtk.Label(label=unit_label)
+            self.unit_widget.add_css_class("muted")
+            self.unit_widget.set_valign(Gtk.Align.CENTER)
+            self.widget.append(self.unit_widget)
+
+        self._update_button_sensitivity()
+
+    def _update_button_sensitivity(self):
+        self.btn_minus.set_sensitive(self._value > self.min_val)
+        self.btn_plus.set_sensitive(self._value < self.max_val)
+
+    def _on_entry_changed(self, entry):
+        if self._syncing:
+            return
+        text = entry.get_text()
+        digits = "".join(ch for ch in text if ch.isdigit())
+        if digits != text:
+            self._syncing = True
+            try:
+                entry.set_text(digits)
+                entry.set_position(len(digits))
+            finally:
+                self._syncing = False
+
+    def _on_entry_commit(self, *_args):
+        if self._syncing:
+            return
+        new_val, status = clamp_stepper_value(
+            self.entry.get_text(), self.min_val, self.max_val, self._value
+        )
+        changed = new_val != self._value
+        self._value = new_val
+        self._syncing = True
+        try:
+            self.entry.set_text(str(self._value))
+        finally:
+            self._syncing = False
+        self._update_button_sensitivity()
+        if (changed or status is not None) and self._on_change is not None:
+            self._on_change(self._value, status)
+
+    def _step_by(self, delta):
+        target = max(self.min_val, min(self.max_val, self._value + delta))
+        if target == self._value:
+            self._update_button_sensitivity()
+            return
+        self._value = target
+        self._syncing = True
+        try:
+            self.entry.set_text(str(self._value))
+        finally:
+            self._syncing = False
+        self._update_button_sensitivity()
+        if self._on_change is not None:
+            self._on_change(self._value, None)
+
+    def get_value(self):
+        return self._value
+
+    def set_value(self, value, notify=False):
+        clamped = max(self.min_val, min(self.max_val, int(value)))
+        self._value = clamped
+        self._syncing = True
+        try:
+            self.entry.set_text(str(self._value))
+        finally:
+            self._syncing = False
+        self._update_button_sensitivity()
+        if notify and self._on_change is not None:
+            self._on_change(self._value, None)
+
+
 class SafeBoxGUI:
     def __init__(self, application):
         Gtk, Adw, GLib, Gdk = _GTK
@@ -228,6 +363,10 @@ class SafeBoxGUI:
         self._busy_starting = False
         self._busy_importing = False
         self._busy_installing = False
+        self._saved_strict_seccomp = None
+        self._saved_landlock = None
+        self._cpu_clamp_status = None
+        self._ram_clamp_status = None
         self._busy_stopping = False
         self._stop_requested = False
         self.selected_profile = None
@@ -289,6 +428,16 @@ class SafeBoxGUI:
         self.navigation_button.set_visible(False)
         self.navigation_button.connect("toggled", self._toggle_navigation_panel)
         header.pack_start(self.navigation_button)
+        self.btn_fullscreen = Gtk.Button.new_from_icon_name("view-fullscreen-symbolic")
+        self.btn_fullscreen.set_tooltip_text(
+            translate(self.language, "fullscreen_enter")
+        )
+        self.btn_fullscreen.connect("clicked", self._toggle_window_fullscreen)
+        header.pack_end(self.btn_fullscreen)
+        self.window.connect("notify::fullscreened", self._sync_window_fullscreen_ui)
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", self._on_window_key_pressed)
+        self.window.add_controller(key_ctrl)
         root_box.append(header)
         nav_content = self._create_navigation()
         nav_content.set_vexpand(True)
@@ -465,32 +614,49 @@ class SafeBoxGUI:
         Gtk, Adw = self.Gtk, self.Adw
         page = self._page_box()
         resources = self._preferences_group(page, "resource_settings")
-        cpu_count = max(1, allowed_cpu_count())
-        adjustment = Gtk.Adjustment(
-            lower=1,
-            upper=cpu_count,
-            step_increment=1,
-            page_increment=1,
+        self.max_cpu_count = max(1, allowed_cpu_count())
+        self.cpu_row = Adw.ActionRow()
+        self._bind(self.cpu_row, "set_title", "cpu")
+        self.cpu_combo = _CenteredStepper(
+            Gtk,
+            min_val=1,
+            max_val=self.max_cpu_count,
+            step=1,
             value=self.user_settings["cpu_limit"],
+            width_chars=3,
+            on_change=self._on_cpu_stepper_changed,
         )
-        cpu_row = Adw.ActionRow()
-        self._bind(cpu_row, "set_title", "cpu")
-        self.cpu_combo = Gtk.SpinButton.new(adjustment, 1, 0)
-        self.cpu_combo.set_digits(0)
-        self.cpu_combo.set_valign(Gtk.Align.CENTER)
-        self.cpu_combo.connect("value-changed", self._on_resource_setting_changed)
-        cpu_row.add_suffix(self.cpu_combo)
-        resources.add(cpu_row)
-        self.ram_limits = available_ram_limits()
-        if self.user_settings["ram_limit"] not in self.ram_limits:
-            self.user_settings["ram_limit"] = max(self.ram_limits)
-        self.ram_combo = self._combo_row(
-            resources,
-            "memory",
-            [f"{limit} GB" for limit in self.ram_limits],
-            self.ram_limits.index(self.user_settings["ram_limit"]),
+        self.cpu_row.add_suffix(self.cpu_combo.widget)
+        resources.add(self.cpu_row)
+        self._update_cpu_hint()
+
+        low_compat = self.user_settings.get("ram_limit_mb", 512) < 512
+        self.ram_min_mb, self.ram_max_mb = ram_mb_bounds(allow_low_min=low_compat)
+        initial_ram_mb = max(
+            self.ram_min_mb,
+            min(
+                self.ram_max_mb,
+                int(
+                    self.user_settings.get(
+                        "ram_limit_mb", self.user_settings["ram_limit"] * 1024
+                    )
+                ),
+            ),
         )
-        self.ram_combo.connect("notify::selected", self._on_resource_setting_changed)
+        self.ram_row = Adw.ActionRow()
+        self._bind(self.ram_row, "set_title", "memory")
+        self.ram_stepper = _CenteredStepper(
+            Gtk,
+            min_val=self.ram_min_mb,
+            max_val=self.ram_max_mb,
+            step=256,
+            value=initial_ram_mb,
+            width_chars=6,
+            unit_label="MB",
+            on_change=self._on_ram_stepper_changed,
+        )
+        self.ram_row.add_suffix(self.ram_stepper.widget)
+        resources.add(self.ram_row)
         self._update_memory_hint()
         self.resolutions = available_resolutions(
             *self.screen_workarea, monitor_size=getattr(self, "screen_monitor_size", None)
@@ -549,6 +715,16 @@ class SafeBoxGUI:
             setattr(self, attribute, value)
 
         display = self._preferences_group(page, "display_settings")
+        self.chk_start_fullscreen = self._compat_switch_row(
+            display,
+            "chk_start_fullscreen",
+            "start_fullscreen",
+            "start_fullscreen_description",
+            bool(self.user_settings.get("start_fullscreen", False)),
+        )
+        self.chk_start_fullscreen.connect(
+            "notify::active", self._on_resource_setting_changed
+        )
         self.hardware_acceleration = self._compat_switch_row(
             display,
             "hardware_acceleration",
@@ -1406,6 +1582,25 @@ class SafeBoxGUI:
         )
         if hasattr(self, "chk_strict_seccomp"):
             net_active = self.chk_net.get_active()
+            self._updating_settings = True
+            try:
+                if net_active:
+                    if self._saved_strict_seccomp is None:
+                        self._saved_strict_seccomp = (
+                            self.chk_strict_seccomp.get_active()
+                        )
+                    if self.chk_strict_seccomp.get_active():
+                        self.chk_strict_seccomp.set_active(False)
+                    self.chk_strict_seccomp.set_sensitive(False)
+                else:
+                    self.chk_strict_seccomp.set_sensitive(True)
+                    if self._saved_strict_seccomp is not None:
+                        self.chk_strict_seccomp.set_active(
+                            self._saved_strict_seccomp
+                        )
+                        self._saved_strict_seccomp = None
+            finally:
+                self._updating_settings = False
             self.chk_strict_seccomp.set_subtitle(
                 translate(
                     self.language,
@@ -1414,6 +1609,45 @@ class SafeBoxGUI:
                     else "strict_seccomp_description",
                 )
             )
+        if hasattr(self, "chk_landlock"):
+            sudo_active = (
+                hasattr(self, "chk_experimental_sudo")
+                and self.chk_experimental_sudo.get_active()
+            )
+            self._updating_settings = True
+            try:
+                if sudo_active:
+                    if self._saved_landlock is None:
+                        self._saved_landlock = self.chk_landlock.get_active()
+                    if self.chk_landlock.get_active():
+                        self.chk_landlock.set_active(False)
+                    self.chk_landlock.set_sensitive(False)
+                else:
+                    self.chk_landlock.set_sensitive(True)
+                    if self._saved_landlock is not None:
+                        self.chk_landlock.set_active(self._saved_landlock)
+                        self._saved_landlock = None
+            finally:
+                self._updating_settings = False
+            self.chk_landlock.set_subtitle(
+                translate(
+                    self.language,
+                    "landlock_sudo_disabled"
+                    if sudo_active
+                    else "landlock_lsm_description",
+                )
+            )
+        if hasattr(self, "chk_quarantine_export"):
+            overlap = (
+                self.chk_share.get_active()
+                and self.chk_quarantine_export.get_active()
+            )
+            base_desc = translate(self.language, "quarantine_export_description")
+            if overlap:
+                note = translate(self.language, "share_quarantine_overlap_note")
+                self.chk_quarantine_export.set_subtitle(f"{base_desc} {note}")
+            else:
+                self.chk_quarantine_export.set_subtitle(base_desc)
         self._update_active_profile_display()
 
     def _set_theme(self, selected):
@@ -1442,47 +1676,159 @@ class SafeBoxGUI:
         else:
             combo.set_subtitle("")
 
-    def _update_memory_hint(self):
-        combo = getattr(self, "ram_combo", None)
-        if combo is None:
+    def _toggle_window_fullscreen(self, *_args):
+        if self.window.is_fullscreen():
+            self.window.unfullscreen()
+        else:
+            self.window.fullscreen()
+
+    def _sync_window_fullscreen_ui(self, *_args):
+        btn = getattr(self, "btn_fullscreen", None)
+        if btn is None:
             return
-        ram_text = self._combo_value(combo)
-        selected_gib = None
-        if ram_text:
-            try:
-                selected_gib = int(ram_text.split()[0])
-            except (ValueError, IndexError):
-                selected_gib = None
-        total_gib = (
-            ram_limit_exceeds_safe_headroom(selected_gib)
-            if selected_gib is not None
-            else None
+        is_full = self.window.is_fullscreen()
+        btn.set_icon_name(
+            "view-restore-symbolic" if is_full else "view-fullscreen-symbolic"
         )
-        if total_gib is not None and selected_gib is not None:
-            combo.set_subtitle(
+        btn.set_tooltip_text(
+            translate(
+                self.language,
+                "fullscreen_exit" if is_full else "fullscreen_enter",
+            )
+        )
+
+    def _on_window_key_pressed(self, _ctrl, keyval, _keycode, _state):
+        if keyval == self.Gdk.KEY_F11:
+            self._toggle_window_fullscreen()
+            return True
+        if keyval == self.Gdk.KEY_Escape and self.window.is_fullscreen():
+            self.window.unfullscreen()
+            return True
+        return False
+
+    def _update_cpu_hint(self):
+        row = getattr(self, "cpu_row", None)
+        if row is None:
+            return
+        status = getattr(self, "_cpu_clamp_status", None)
+        if status == "above_max":
+            row.set_subtitle(
                 translate(
                     self.language,
-                    "memory_high_warning",
-                    selected=selected_gib,
-                    total=total_gib,
+                    "cpu_limit_clamped_max",
+                    max_val=self.max_cpu_count,
+                )
+            )
+        elif status == "below_min":
+            row.set_subtitle(
+                translate(self.language, "cpu_limit_clamped_min", min_val=1)
+            )
+        elif status == "invalid":
+            row.set_subtitle(
+                translate(
+                    self.language,
+                    "cpu_limit_invalid",
+                    min_val=1,
+                    max_val=self.max_cpu_count,
                 )
             )
         else:
-            combo.set_subtitle(translate(self.language, "memory_description"))
+            row.set_subtitle(
+                translate(
+                    self.language,
+                    "cpu_description",
+                    max_cpu=self.max_cpu_count,
+                )
+            )
+
+    def _on_cpu_stepper_changed(self, _value, status):
+        self._cpu_clamp_status = status
+        self._update_cpu_hint()
+        if not self._updating_settings:
+            self._save_user_settings()
+
+    def _on_ram_stepper_changed(self, _value, status):
+        self._ram_clamp_status = status
+        self._update_memory_hint()
+        if not self._updating_settings:
+            self._save_user_settings()
+
+    def _update_memory_hint(self):
+        row = getattr(self, "ram_row", None)
+        stepper = getattr(self, "ram_stepper", None)
+        if row is None or stepper is None:
+            return
+        selected_mb = int(stepper.get_value())
+        total_mb = total_memory_mb()
+        status = getattr(self, "_ram_clamp_status", None)
+        if status == "above_max":
+            row.set_subtitle(
+                translate(
+                    self.language,
+                    "memory_limit_clamped_max",
+                    max_val=self.ram_max_mb,
+                )
+            )
+            return
+        if status == "below_min":
+            row.set_subtitle(
+                translate(
+                    self.language,
+                    "memory_limit_clamped_min",
+                    min_val=self.ram_min_mb,
+                )
+            )
+            return
+        if status == "invalid":
+            row.set_subtitle(
+                translate(
+                    self.language,
+                    "memory_limit_invalid",
+                    min_val=self.ram_min_mb,
+                    max_val=self.ram_max_mb,
+                )
+            )
+            return
+        warn_total = ram_mb_exceeds_safe_headroom(selected_mb)
+        if warn_total is not None:
+            row.set_subtitle(
+                translate(
+                    self.language,
+                    "memory_mb_high_warning",
+                    selected=selected_mb,
+                    total=warn_total,
+                )
+            )
+        else:
+            row.set_subtitle(
+                translate(
+                    self.language,
+                    "memory_mb_description",
+                    total=total_mb,
+                )
+            )
 
     def _on_resource_setting_changed(self, *_args):
+        self._update_cpu_hint()
         self._update_memory_hint()
         self._update_resolution_hint()
         if not self._updating_settings:
             self._save_user_settings()
 
     def _save_user_settings(self):
+        ram_mb = int(self.ram_stepper.get_value())
+        ram_gb = max(1, (ram_mb + 1023) // 1024)
         settings = {
             "language": self.language,
             "theme": ("system", "dark", "light")[self._appearance_index],
             "cpu_limit": int(self.cpu_combo.get_value()),
-            "ram_limit": int(self._combo_value(self.ram_combo).split()[0]),
+            "ram_limit": ram_gb,
+            "ram_limit_mb": ram_mb,
             "resolution": self._combo_value(self.res_combo),
+            "start_fullscreen": (
+                hasattr(self, "chk_start_fullscreen")
+                and self.chk_start_fullscreen.get_active()
+            ),
             "sandbox_mode": SANDBOX_MODES[self.sandbox_mode_combo.get_selected()],
             "desktop_environment": DESKTOP_ENVIRONMENTS[
                 self.desktop_environment_combo.get_selected()
@@ -1502,10 +1848,12 @@ class SafeBoxGUI:
         self.window_title.set_title(translate(self.language, "app_title"))
         self.window_title.set_subtitle(translate(self.language, "subtitle"))
         self.navigation_button.set_label(translate(self.language, "navigation"))
+        self._sync_window_fullscreen_ui()
         for key in ("overview", "resources", "permissions", "console", "settings", "about"):
             child = self.pages.get_child_by_name(key)
             self.pages.get_page(child).set_title(translate(self.language, key))
         self._refresh_settings_choices()
+        self._update_cpu_hint()
         self._update_memory_hint()
         self._update_resolution_hint()
         self._update_permission_availability()
@@ -2388,9 +2736,9 @@ class SafeBoxGUI:
                 return
 
             is_ultra = (cmd == "test ultra")
-            ram_text = self._combo_value(self.ram_combo) or "4 GB"
+            ram_mb_val = int(self.ram_stepper.get_value())
             cpu_text = str(int(self.cpu_combo.get_value()))
-            expected_ram_gb = int(ram_text.split()[0])
+            expected_ram_gb = max(1, (ram_mb_val + 1023) // 1024)
             expected_cpu_cores = int(cpu_text.split()[0])
             net_shared = self.chk_net.get_active()
             seccomp_enabled = self.chk_seccomp.get_active()
@@ -2532,14 +2880,19 @@ class SafeBoxGUI:
             )
             self._show_profile_required_dialog()
             return
-        ram_text = self._combo_value(self.ram_combo)
+        ram_mb = int(self.ram_stepper.get_value())
+        ram_gb_val = max(1, (ram_mb + 1023) // 1024)
         cpu_text = str(int(self.cpu_combo.get_value()))
         requested_res = self._combo_value(self.res_combo)
+        start_fullscreen = (
+            hasattr(self, "chk_start_fullscreen")
+            and self.chk_start_fullscreen.get_active()
+        )
         res = self._fit_sandbox_resolution(requested_res)
-        if not ram_text or not cpu_text or not res:
+        if ram_mb <= 0 or not cpu_text or not res:
             self.append_log(translate(self.language, "start_select_resources"), is_error=True)
             return
-        if res != requested_res:
+        if not start_fullscreen and res != requested_res:
             self.append_log(
                 translate(
                     self.language,
@@ -2549,7 +2902,7 @@ class SafeBoxGUI:
                 )
             )
 
-        ram = ram_text.split()[0]
+        ram = str(ram_gb_val)
         cpu = cpu_text.split()[0]
         net = "1" if self.chk_net.get_active() else "0"
         audio = "1" if self.chk_audio.get_active() else "0"
@@ -2616,7 +2969,11 @@ class SafeBoxGUI:
                 sandbox_mode,
                 "--desktop",
                 desktop_environment,
+                "--ram-mb",
+                str(ram_mb),
             ]
+            if start_fullscreen:
+                cmd.append("--fullscreen")
             if experimental_writable:
                 cmd.append("--experimental-writable")
             if experimental_sudo:

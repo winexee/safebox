@@ -189,6 +189,10 @@ jobs:
               ./usr/bin/safebox-setup \
               ./usr/share/applications/safebox.desktop \
               ./usr/share/icons/hicolor/scalable/apps/safebox.svg \
+              ./usr/share/icons/hicolor/48x48/apps/safebox.png \
+              ./usr/share/icons/hicolor/128x128/apps/safebox.png \
+              ./usr/share/icons/hicolor/256x256/apps/safebox.png \
+              ./usr/share/icons/hicolor/512x512/apps/safebox.png \
               ./usr/share/safebox/guest-init \
               ./usr/share/safebox/guest_landlock.py \
               ./usr/share/safebox/rootfs.squashfs; do
@@ -327,6 +331,9 @@ jobs:
           safebox-core --version | grep -qF "${VER}"
           test -f /usr/share/applications/safebox.desktop
           test -f /usr/share/icons/hicolor/scalable/apps/safebox.svg
+          test -f /usr/share/icons/hicolor/48x48/apps/safebox.png
+          test -f /usr/share/icons/hicolor/256x256/apps/safebox.png
+          test -f /usr/share/icons/hicolor/512x512/apps/safebox.png
           test -f /usr/share/safebox/guest_landlock.py
           test -s /usr/share/safebox/rootfs.squashfs
           python3 -m py_compile /usr/share/safebox/*.py
