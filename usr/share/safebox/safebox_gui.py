@@ -23,7 +23,6 @@ from safebox_gui_state import (
     PIDS_LIMIT_OPTIONS,
     available_ram_limits,
     available_resolutions,
-    calculate_isolation_score,
     detect_cgroup_event_deltas,
     detect_clipboard_tool,
     host_timezone_name,
@@ -419,12 +418,9 @@ class SafeBoxGUI:
         self.rootfs_badge.add_css_class("warning-pill")
         self.profile_badge = Gtk.Label()
         self.profile_badge.add_css_class("status-pill")
-        self.isolation_score_badge = Gtk.Label()
-        self.isolation_score_badge.add_css_class("status-pill")
         status_line.append(self.status_badge)
         status_line.append(self.rootfs_badge)
         status_line.append(self.profile_badge)
-        status_line.append(self.isolation_score_badge)
         hero.append(status_line)
         self.host_mode_notice = Gtk.Label(xalign=0, wrap=True)
         self.host_mode_notice.add_css_class("muted")
@@ -442,12 +438,6 @@ class SafeBoxGUI:
         self.btn_install_rootfs.connect("clicked", self._start_rootfs_install)
         hero.append(self.btn_install_rootfs)
         page.append(hero)
-
-        score_group = self._preferences_group(page, "isolation_score_group")
-        self.overview_score_row = self.Adw.ActionRow()
-        if hasattr(self.overview_score_row, "set_subtitle_lines"):
-            self.overview_score_row.set_subtitle_lines(6)
-        score_group.add(self.overview_score_row)
 
         security = self._preferences_group(page, "security_summary")
         for title_key, subtitle_key in (
@@ -598,12 +588,6 @@ class SafeBoxGUI:
 
     def _build_permissions(self):
         page = self._page_box()
-        score_group = self._preferences_group(page, "isolation_score_group")
-        self.permissions_score_row = self.Adw.ActionRow()
-        if hasattr(self.permissions_score_row, "set_subtitle_lines"):
-            self.permissions_score_row.set_subtitle_lines(6)
-        score_group.add(self.permissions_score_row)
-
         group = self._preferences_group(page, "permission_settings")
         self.chk_seccomp = self._permission_row(
             group, "chk_seccomp", "seccomp", "seccomp_description",
@@ -1203,61 +1187,6 @@ class SafeBoxGUI:
         sw = getattr(self, "chk_non_dumpable", None)
         return bool(sw.get_active()) if sw is not None else DEFAULT_PERMISSIONS.non_dumpable
 
-    def _update_isolation_score_display(self):
-        mode = (
-            SANDBOX_MODES[self.sandbox_mode_combo.get_selected()]
-            if hasattr(self, "sandbox_mode_combo")
-            else "rootfs"
-        )
-        result = calculate_isolation_score(
-            sandbox_mode=mode,
-            seccomp=self.chk_seccomp.get_active() if hasattr(self, "chk_seccomp") else True,
-            strict_seccomp=self._current_strict_seccomp(),
-            network=self.chk_net.get_active() if hasattr(self, "chk_net") else False,
-            audio=self.chk_audio.get_active() if hasattr(self, "chk_audio") else False,
-            shared_folder=self.chk_share.get_active() if hasattr(self, "chk_share") else False,
-            quarantine_export=self._current_quarantine_export(),
-            overlayfs=(
-                hasattr(self, "chk_experimental_writable")
-                and self.chk_experimental_writable.get_active()
-            ),
-            experimental_sudo=(
-                hasattr(self, "chk_experimental_sudo")
-                and self.chk_experimental_sudo.get_active()
-            ),
-            clipboard_mode=self._current_clipboard_mode(),
-            pids_max=self._current_pids_max(),
-            disable_swap=self._current_disable_swap(),
-            identity_mask=self._current_identity_mask(),
-            landlock=self._current_landlock(),
-            non_dumpable=self._current_non_dumpable(),
-            language=self.language,
-        )
-        self._last_isolation_score = result
-        badge_text = result["badge_text"]
-        if hasattr(self, "isolation_score_badge"):
-            self.isolation_score_badge.set_text(badge_text)
-            if result["level"] == "high":
-                self.isolation_score_badge.remove_css_class("warning-pill")
-                self.isolation_score_badge.add_css_class("status-pill")
-            else:
-                self.isolation_score_badge.remove_css_class("status-pill")
-                self.isolation_score_badge.add_css_class("warning-pill")
-        factor_lines = []
-        for item in result["factors"]:
-            prefix = "•" if item["kind"] == "protective" else "⚠"
-            factor_lines.append(f"{prefix} {item['text']}")
-        subtitle = (
-            translate(self.language, "isolation_score_subtitle")
-            + "\n"
-            + "\n".join(factor_lines)
-        )
-        for row_attr in ("overview_score_row", "permissions_score_row"):
-            row = getattr(self, row_attr, None)
-            if row is not None:
-                row.set_title(badge_text)
-                row.set_subtitle(subtitle)
-
     def _on_clipboard_mode_changed(self, *_args):
         if self._updating_settings:
             return
@@ -1486,7 +1415,6 @@ class SafeBoxGUI:
                 )
             )
         self._update_active_profile_display()
-        self._update_isolation_score_display()
 
     def _set_theme(self, selected):
         scheme = (
@@ -3127,6 +3055,9 @@ def main():
     from gi.repository import Adw, Gdk, GLib, Gtk
 
     _GTK = (Gtk, Adw, GLib, Gdk)
+    GLib.set_prgname("com.winexe.safebox")
+    GLib.set_application_name("SafeBox")
+    Gtk.Window.set_default_icon_name("safebox")
     app = Adw.Application(application_id="com.winexe.safebox")
 
     def on_activate(application):

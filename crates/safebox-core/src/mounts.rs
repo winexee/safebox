@@ -337,12 +337,25 @@ pub(crate) fn build_bwrap_args_with_features(
     build_bwrap_args_with_hostname(cfg, paths, disp, DEFAULT_HOSTNAME, features, log)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_bwrap_args_with_hostname(
     cfg: &SandboxConfig,
     paths: &RuntimePaths,
     disp: &str,
     guest_hostname: &str,
     features: BwrapFeatures,
+    log: &mut Option<EngineLog>,
+) -> Result<Vec<String>, String> {
+    build_bwrap_args_with_options(cfg, paths, disp, guest_hostname, features, &[], log)
+}
+
+pub(crate) fn build_bwrap_args_with_options(
+    cfg: &SandboxConfig,
+    paths: &RuntimePaths,
+    disp: &str,
+    guest_hostname: &str,
+    features: BwrapFeatures,
+    fuse_overlay_binds: &[(PathBuf, String)],
     log: &mut Option<EngineLog>,
 ) -> Result<Vec<String>, String> {
     let mut emit = |msg: &str| {
@@ -443,7 +456,14 @@ pub(crate) fn build_bwrap_args_with_hostname(
                 "/var/lib/dbus/machine-id",
             )?;
             if cfg.experimental_writable {
-                if features.multi_uid && features.tmp_overlay {
+                if !fuse_overlay_binds.is_empty() {
+                    // Fallback engine for older bwrap without --overlay-src:
+                    // bind rootfs read-only and layer host-mounted fuse-overlayfs merged dirs on top.
+                    push_bind(&mut args, "--ro-bind", &cfg.rootfs, "/");
+                    for (merged_host, guest_target) in fuse_overlay_binds {
+                        push_bind(&mut args, "--bind", merged_host, guest_target);
+                    }
+                } else if features.multi_uid && features.tmp_overlay {
                     // Option A: in-memory --tmp-overlay leaves zero subuid-owned files on host disk.
                     args.extend([
                         "--overlay-src".into(),
@@ -2264,6 +2284,77 @@ mod tests {
         assert!(args
             .windows(3)
             .any(|w| w == ["--setenv", "SAFEBOX_LANG", "C.UTF-8"]));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fuse_overlay_binds_replace_native_bwrap_overlay_flags() {
+        let tmp = std::env::temp_dir().join(format!("safebox_fuse_ovl_args_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(rootfs.join("etc")).unwrap();
+        let share_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../usr/share/safebox")
+            .canonicalize()
+            .unwrap();
+        let paths = RuntimePaths::for_test_base(&tmp);
+        let cfg = SandboxConfig {
+            mode: SandboxMode::Rootfs,
+            desktop: DesktopEnvironment::Xfce,
+            ram_gb: 2,
+            cpu_cores: 2,
+            resolution: "1280x720".into(),
+            share_folder: false,
+            audio: false,
+            net: false,
+            seccomp: true,
+            rootfs: rootfs.clone(),
+            share_dir,
+            import_file: None,
+            experimental_writable: true,
+            experimental_sudo: false,
+            pids_max: crate::config::DEFAULT_PIDS_MAX,
+            disable_swap: true,
+            strict_seccomp: false,
+            identity_mask: false,
+            quarantine_export: false,
+            landlock: false,
+            non_dumpable: false,
+        };
+        let binds = vec![
+            (paths.overlay_dir.join("etc/merged"), "/etc".to_string()),
+            (paths.overlay_dir.join("usr/merged"), "/usr".to_string()),
+        ];
+        let mut log = None;
+        let args = build_bwrap_args_with_options(
+            &cfg,
+            &paths,
+            ":10",
+            DEFAULT_HOSTNAME,
+            BwrapFeatures::default(),
+            &binds,
+            &mut log,
+        )
+        .unwrap();
+        assert!(!args.iter().any(|a| a == "--overlay-src"));
+        assert!(!args.iter().any(|a| a == "--overlay"));
+        assert!(args
+            .windows(3)
+            .any(|w| w == ["--ro-bind", rootfs.to_str().unwrap(), "/"]));
+        assert!(args.windows(3).any(|w| {
+            w == [
+                "--bind",
+                paths.overlay_dir.join("etc/merged").to_str().unwrap(),
+                "/etc",
+            ]
+        }));
+        assert!(args.windows(3).any(|w| {
+            w == [
+                "--bind",
+                paths.overlay_dir.join("usr/merged").to_str().unwrap(),
+                "/usr",
+            ]
+        }));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

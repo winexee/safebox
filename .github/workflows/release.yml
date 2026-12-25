@@ -177,6 +177,7 @@ jobs:
             deps="$(dpkg-deb -f "$deb_file" Depends)"
             echo "Package Depends: $deps"
             printf '%s\n' "$deps" | grep -Eq '(^|, )fuse3([ ,(|]|$)'
+            printf '%s\n' "$deps" | grep -Eq '(^|, )fuse-overlayfs([ ,(|]|$)'
             info="$(dpkg-deb -I "$deb_file")"
             printf '%s\n' "$info" | grep -qE '^ Package: safebox$'
             printf '%s\n' "$info" | grep -qE "^ Version: ${VER}-1$"
@@ -186,6 +187,8 @@ jobs:
               ./usr/bin/safebox \
               ./usr/bin/safebox-core \
               ./usr/bin/safebox-setup \
+              ./usr/share/applications/safebox.desktop \
+              ./usr/share/icons/hicolor/scalable/apps/safebox.svg \
               ./usr/share/safebox/guest-init \
               ./usr/share/safebox/guest_landlock.py \
               ./usr/share/safebox/rootfs.squashfs; do
@@ -218,7 +221,7 @@ jobs:
         run: |
           export DEBIAN_FRONTEND=noninteractive
           apt-get install -y --no-install-recommends xvfb xauth
-          xvfb-run -a dbus-run-session -- python3 tests/gui_smoke.py
+          GTK_A11Y=none xvfb-run -a dbus-run-session -- python3 tests/gui_smoke.py
 
       - name: Upload Debian package artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -320,7 +323,10 @@ jobs:
         run: |
           pacman -U --noconfirm "./arch-out/safebox-${VER}-1-x86_64.pkg.tar.zst"
           pacman -Qi safebox
+          pacman -Q fuse-overlayfs
           safebox-core --version | grep -qF "${VER}"
+          test -f /usr/share/applications/safebox.desktop
+          test -f /usr/share/icons/hicolor/scalable/apps/safebox.svg
           test -f /usr/share/safebox/guest_landlock.py
           test -s /usr/share/safebox/rootfs.squashfs
           python3 -m py_compile /usr/share/safebox/*.py

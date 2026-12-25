@@ -34,6 +34,7 @@ Depends: ${misc:Depends},
          x11-utils,
          x11-xserver-utils,
          fuse3,
+         fuse-overlayfs,
          squashfuse | squashfs-tools,
          systemd
 Recommends: squashfuse, squashfs-tools, pulseaudio-utils | pipewire-pulse

@@ -2354,60 +2354,8 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
         self.assertIsNotNone(match)
         return match.group(1).split("-", 1)[0]
 
-    def test_wave1_isolation_score_cgroup_events_and_clipboard_events(self):
-        # 1. Live isolation score: baseline, bonuses, deductions, clamping, TR/EN
-        strict = safebox_gui_state.calculate_isolation_score(
-            sandbox_mode="rootfs",
-            seccomp=True,
-            strict_seccomp=True,
-            network=False,
-            pids_max=512,
-            disable_swap=True,
-            identity_mask=True,
-            language="tr",
-        )
-        self.assertEqual(strict["score"], 100)
-        self.assertEqual(strict["level"], "high")
-        self.assertIn("100/100", strict["badge_text"])
-        self.assertTrue(
-            any(f["key"] == "isolation_factor_strict_seccomp" for f in strict["factors"])
-        )
-        self.assertTrue(
-            any(f["key"] == "isolation_factor_identity_mask" for f in strict["factors"])
-        )
-
-        # strict_seccomp bonus does NOT apply when network=True
-        with_net = safebox_gui_state.calculate_isolation_score(
-            sandbox_mode="rootfs",
-            seccomp=True,
-            strict_seccomp=True,
-            network=True,
-            language="en",
-        )
-        self.assertFalse(
-            any(f["key"] == "isolation_factor_strict_seccomp" for f in with_net["factors"])
-        )
-        self.assertEqual(with_net["score"], 75)
-        self.assertEqual(with_net["level"], "medium")
-
-        # High-risk combination clamps >= 0 and reports low level without blocking anything
-        risky = safebox_gui_state.calculate_isolation_score(
-            sandbox_mode="host",
-            seccomp=False,
-            network=True,
-            audio=True,
-            shared_folder=True,
-            overlayfs=True,
-            experimental_sudo=True,
-            clipboard_mode="bidirectional",
-            pids_max=2048,
-            disable_swap=False,
-            language="tr",
-        )
-        self.assertGreaterEqual(risky["score"], 0)
-        self.assertEqual(risky["level"], "low")
-
-        # 2. Watchdog cgroup v2 event deltas
+    def test_wave1_cgroup_events_and_clipboard_events(self):
+        # 1. Watchdog cgroup v2 event deltas
         counters, events = safebox_gui_state.detect_cgroup_event_deltas(
             {
                 "running": True,
@@ -2472,34 +2420,8 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
         self.assertIn("watchdog_event_clip_sanitized", event_keys)
         self.assertEqual(written, ["helloworld-"])
 
-    def test_wave2_quarantine_score_and_guest_init_c_utf8_locale(self):
-        # 1. Isolation score accounts for quarantine_export (-4) without altering SafeBox-Paylasim (-12)
-        quar = safebox_gui_state.calculate_isolation_score(
-            sandbox_mode="rootfs",
-            seccomp=True,
-            quarantine_export=True,
-            language="tr",
-        )
-        self.assertEqual(quar["score"], 86)
-        self.assertTrue(
-            any(f["key"] == "isolation_factor_quarantine" for f in quar["factors"])
-        )
-        both = safebox_gui_state.calculate_isolation_score(
-            sandbox_mode="rootfs",
-            seccomp=True,
-            shared_folder=True,
-            quarantine_export=True,
-            language="en",
-        )
-        self.assertEqual(both["score"], 74)
-        self.assertTrue(
-            any(f["key"] == "isolation_factor_share" for f in both["factors"])
-        )
-        self.assertTrue(
-            any(f["key"] == "isolation_factor_quarantine" for f in both["factors"])
-        )
-
-        # 2. Verify guest-init enforces LANG=C.UTF-8 / LC_ALL=C.UTF-8 / LC_MESSAGES=C.UTF-8
+    def test_wave2_guest_init_c_utf8_locale(self):
+        # Verify guest-init enforces LANG=C.UTF-8 / LC_ALL=C.UTF-8 / LC_MESSAGES=C.UTF-8
         # when SAFEBOX_LANG=C.UTF-8 (used by --identity-mask) even if host had tr_TR.UTF-8.
         guest_init_path = os.path.join(REPO_ROOT, "usr", "share", "safebox", "guest-init")
         with open(guest_init_path, "r", encoding="utf-8") as fh:
@@ -2661,33 +2583,7 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
         )
         self.assertIn("NON_DUMPABLE_OK", res_nd.stdout)
         self.assertIn("PR_SET_DUMPABLE=0", res_nd.stderr)
-
-        # 6. Isolation score reflects landlock (+5, or 0 under experimental_sudo) and non_dumpable (+1)
-        ll_score = safebox_gui_state.calculate_isolation_score(
-            sandbox_mode="rootfs",
-            seccomp=True,
-            landlock=True,
-            non_dumpable=True,
-            language="tr",
-        )
-        self.assertEqual(ll_score["score"], 96)
-        self.assertTrue(
-            any(f["key"] == "isolation_factor_landlock" for f in ll_score["factors"])
-        )
-        self.assertTrue(
-            any(f["key"] == "isolation_factor_non_dumpable" for f in ll_score["factors"])
-        )
-        sudo_ll = safebox_gui_state.calculate_isolation_score(
-            sandbox_mode="rootfs",
-            seccomp=True,
-            experimental_sudo=True,
-            landlock=True,
-            language="en",
-        )
-        self.assertEqual(sudo_ll["score"], 75)
-        self.assertTrue(
-            any(f["key"] == "isolation_factor_landlock_sudo" for f in sudo_ll["factors"])
-        )
+        self.assertFalse(hasattr(safebox_gui_state, "calculate_isolation_score"))
 
     def test_distro_portability_diagnostics_and_adw12_gui_compatibility(self):
         import safebox_diagnostics

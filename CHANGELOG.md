@@ -1,3 +1,17 @@
+# SafeBox v2.6.0
+
+## Türkçe
+
+- **Eski Bubblewrap İçin Gerçek `fuse-overlayfs` Yedek Motoru:** `--overlay-src` desteği bulunmayan eski `bwrap` sürümlerinde (Debian 12 / Pardus 23) oturumluk yazılabilir katman (`--experimental-writable`) için gerçek `fuse-overlayfs` yedek motoru eklendi; yeni `bwrap` sürümlerinde (Debian 13, Ubuntu 24.04+, Arch Linux) yerel `bwrap --overlay` yolu korunur. Oturum kapanışında ve hata/durdurma yollarında `fusermount3` ile güvenli ayırma ve temizlik uygulanır; `fuse-overlayfs` hem `.deb` hem Arch `PKGBUILD` bağımlılıklarına eklendi.
+- **Sadeleştirilmiş Arayüz ve Metinler:** Canlı İzolasyon Skoru arayüz öğeleri ve hesaplayıcısı kaldırılırken arka plandaki tüm gerçek güvenlik özellikleri ve Watchdog olay günlüğü korundu. Yeni güvenlik ayarlarının Türkçe ve İngilizce başlık ve açıklamaları günlük, anlaşılır dile sadeleştirildi.
+- **Uygulama Kimliği ve Simge Düzeltmesi:** Masaüstü panelinde `python3` olarak görünme ve eksik pencere simgesi sorunu `GLib.set_prgname("com.winexe.safebox")`, `GLib.set_application_name("SafeBox")`, `Gtk.Window.set_default_icon_name("safebox")` ve `StartupWMClass=com.winexe.safebox` eşleşmesiyle giderildi.
+
+## English
+
+- **Real `fuse-overlayfs` Fallback Engine for Older Bubblewrap:** Added a `fuse-overlayfs` fallback engine for ephemeral writable overlays (`--experimental-writable`) on systems with older `bwrap` lacking `--overlay-src` (e.g., Debian 12 / Pardus 23), while keeping native `bwrap --overlay` on Debian 13, Ubuntu 24.04+, and Arch Linux. Includes safe `fusermount3` unmounting/cleanup on exit, errors, and `stop`, and declares `fuse-overlayfs` in both `.deb` and Arch `PKGBUILD` dependencies.
+- **Simplified UI & Everyday Wording:** Removed the Live Isolation Score UI and helper while keeping all real underlying security controls and Watchdog event logging intact. Simplified Turkish and English titles and descriptions for the layered security toggles.
+- **Application Name & Icon Fix:** Fixed the `python3` taskbar name and missing icon by setting `GLib.set_prgname("com.winexe.safebox")`, `GLib.set_application_name("SafeBox")`, `Gtk.Window.set_default_icon_name("safebox")`, and `StartupWMClass=com.winexe.safebox`.
+
 # SafeBox v2.5.0
 
 ## Türkçe

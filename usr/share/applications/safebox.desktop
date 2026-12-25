@@ -6,6 +6,7 @@ GenericName=Guvenli Sanal Alan
 Comment=Izole ve guvenli sanal masaustu ortami
 Exec=safebox
 Icon=safebox
+StartupWMClass=com.winexe.safebox
 Terminal=false
 Categories=Utility;Security;System;
 Keywords=sandbox;guvenlik;izolasyon;safebox;

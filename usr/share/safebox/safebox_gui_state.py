@@ -43,7 +43,7 @@ ACTIVE_POLL_INTERVAL_SECONDS = 2
 IDLE_POLL_INTERVAL_SECONDS = 10
 MIN_CPU_SAMPLE_WINDOW_SECONDS = 0.75
 MAX_IMPORT_FILE_BYTES = 256 * 1024 * 1024
-FALLBACK_APP_VERSION = "2.5.0"
+FALLBACK_APP_VERSION = "2.6.0"
 
 
 @dataclass(frozen=True)
@@ -302,59 +302,30 @@ TRANSLATIONS = {
         "sandbox_error_dialog_no_detail": "Check the session log for more details.",
         "sandbox_error_dialog_log_read_failed": "Could not read the engine log: {error}",
         "close": "Close",
-        "isolation_score_group": "Live Isolation Score and Risk Breakdown",
-        "isolation_score_badge": "Isolation: {score}/100 ({level})",
-        "isolation_level_high": "High",
-        "isolation_level_medium": "Medium",
-        "isolation_level_low": "Low",
-        "isolation_score_subtitle": "Informational only — never blocks any toggle or profile.",
-        "isolation_factor_rootfs": "Isolated RootFS active (host files separated).",
-        "isolation_factor_host_mode": "Host Read-Only mode exposes host /usr apps & libraries (-10).",
-        "isolation_factor_seccomp_on": "Seccomp BPF syscall filter active.",
-        "isolation_factor_seccomp_off": "Seccomp disabled: kernel syscall attack surface expanded (-30).",
-        "isolation_factor_strict_seccomp": "Strict Seccomp active: AF_INET/AF_INET6 blocked including localhost (+4).",
-        "isolation_factor_network": "Host network & abstract Unix sockets shared (-15).",
-        "isolation_factor_audio": "Host audio socket shared; microphone may be reachable (-8).",
-        "isolation_factor_share": "Writable ~/SafeBox-Paylasim folder bound (-12).",
-        "isolation_factor_quarantine": "Controlled quarantine outbox enabled (exported on exit as 0600 non-exec to ~/SafeBox-Karantina) (-4).",
-        "isolation_factor_overlayfs": "Temporary writable system layer (OverlayFS) enabled (-6).",
-        "isolation_factor_sudo": "Experimental sudo (container uid=0 + extra caps) enabled (-15).",
-        "isolation_factor_clip_h2g": "One-way clipboard (Host → Sandbox) enabled (-3).",
-        "isolation_factor_clip_g2h": "Sandbox → Host clipboard can leak/inject text (-10).",
-        "isolation_factor_clip_bi": "Bidirectional clipboard sharing enabled (-12).",
-        "isolation_factor_swap_off": "Cgroup swap disabled (MemorySwapMax=0).",
-        "isolation_factor_swap_on": "Cgroup swap limit disabled; memory may spill to host swap (-4).",
-        "isolation_factor_pids_strict": "Strict fork-bomb limit active (TasksMax={pids}) (+3).",
-        "isolation_factor_pids_default": "Cgroup PID limit active (TasksMax={pids}).",
-        "isolation_factor_pids_high": "Higher PID limit selected (TasksMax={pids}) (-3).",
-        "isolation_factor_identity_mask": "Identity/trace masking active (random hostname, UTC, C.UTF-8) (+3).",
-        "isolation_factor_landlock": "Landlock LSM additional kernel lock enabled (+5).",
-        "isolation_factor_landlock_sudo": "Landlock LSM enabled (FS rules gracefully skipped under experimental sudo).",
-        "isolation_factor_non_dumpable": "Pre-exec PR_SET_DUMPABLE=0 wrapper active (post-exec core dumps blocked by RLIMIT_CORE=0, ptrace by PID ns + Seccomp) (+1).",
-        "pids_limit": "Process limit (Cgroup pids.max)",
-        "pids_limit_description": "Limits maximum concurrent processes/threads to mitigate fork bombs.",
+        "pids_limit": "Maximum concurrent apps and tasks",
+        "pids_limit_description": "Prevents a single app from spawning hundreds of copies and freezing your computer.",
         "pids_limit_512": "512 (Strict)",
         "pids_limit_1536": "1536 (Default)",
         "pids_limit_2048": "2048 (Dev)",
-        "disable_swap": "Disable cgroup swap (MemorySwapMax=0)",
-        "disable_swap_description": "Prevents sandbox memory from spilling into host swap.",
-        "pids_usage": "Sandbox processes (PIDs)",
-        "strict_seccomp": "Strict Seccomp (block AF_INET/AF_INET6)",
-        "strict_seccomp_description": "When network is off, also blocks IPv4/IPv6 sockets including localhost (127.0.0.1 / ::1). Keeps sudo/Dev syscalls intact.",
-        "strict_seccomp_net_note": "Network is enabled — Strict Seccomp IP socket blocking applies only when network access is off.",
+        "disable_swap": "Do not use disk swap",
+        "disable_swap_description": "Stops the sandbox from writing overflow memory to your computer's disk and slowing it down.",
+        "pids_usage": "Sandbox running tasks",
+        "strict_seccomp": "Block local network connections too",
+        "strict_seccomp_description": "When network is off, also stops apps inside from opening even local (localhost) connections. Can stay off for daily use.",
+        "strict_seccomp_net_note": "Network access is on — this option only applies when network access is off.",
         "clipboard_size_limit": "Clipboard size limit",
         "clipboard_size_limit_description": "Maximum plain-text payload transferred per clipboard sync.",
         "clipboard_size_64k": "64 KiB",
         "clipboard_size_256k": "256 KiB (Default)",
         "clipboard_size_1m": "1 MiB",
-        "identity_mask": "Identity / trace masking",
-        "identity_mask_description": "Uses a random per-session hostname (safebox-xxxxxxxx), TZ=UTC, and C.UTF-8 locale.",
-        "quarantine_export": "Controlled exit / quarantine folder",
-        "quarantine_export_description": "Mounts /home/safebox/Karantina-Cikis; on exit, exports verified regular files (O_NOFOLLOW, no hardlinks/symlinks/special files, quotas) as 0600 non-exec into ~/SafeBox-Karantina.",
-        "landlock_lsm": "Landlock LSM extra lock",
-        "landlock_lsm_description": "Applies an additional kernel Landlock LSM policy inside the guest (FS + ABI v4 TCP block when network is off and Strict Seccomp is on). Gracefully falls back if unsupported or under experimental sudo.",
-        "non_dumpable": "Non-dumpable pre-exec wrapper (PR_SET_DUMPABLE=0)",
-        "non_dumpable_description": "Sets PR_SET_DUMPABLE=0 on the pre-exec guest wrapper layer (Linux resets dumpable on execve of readable binaries; post-exec core dumps stay blocked by RLIMIT_CORE=0 and ptrace by PID namespace + Seccomp).",
+        "identity_mask": "Hide computer name and time zone",
+        "identity_mask_description": "Assigns a random computer name on each launch, sets the clock to UTC and language to English to reduce tracking.",
+        "quarantine_export": "Safe file export folder",
+        "quarantine_export_description": "Moves only regular files out to ~/SafeBox-Karantina when you close the session and prevents them from running as programs.",
+        "landlock_lsm": "Extra file access lock",
+        "landlock_lsm_description": "Restricts apps inside to only allowed folders. Automatically skipped if unsupported by your system or when experimental sudo is on.",
+        "non_dumpable": "Extra startup memory protection",
+        "non_dumpable_description": "Adds extra memory protection during the startup wrapper step. Standard runtime protection is already enabled automatically.",
         "watchdog_event_pids_max": "[WATCHDOG] Cgroup PID limit hit (+{delta}, total: {total}) — fork/process creation blocked.",
         "watchdog_event_mem_high": "[WATCHDOG] Cgroup memory high threshold hit (+{delta}, total: {total}).",
         "watchdog_event_mem_max": "[WATCHDOG] Cgroup memory limit reached (+{delta}, total: {total}).",
@@ -596,59 +567,30 @@ TRANSLATIONS = {
         "sandbox_error_dialog_no_detail": "Ayrıntılar için oturum günlüğünü kontrol edin.",
         "sandbox_error_dialog_log_read_failed": "Engine günlüğü okunamadı: {error}",
         "close": "Kapat",
-        "isolation_score_group": "Canlı İzolasyon Skoru ve Risk Açıklaması",
-        "isolation_score_badge": "İzolasyon: {score}/100 ({level})",
-        "isolation_level_high": "Yüksek",
-        "isolation_level_medium": "Orta",
-        "isolation_level_low": "Düşük",
-        "isolation_score_subtitle": "Yalnızca bilgilendirme amaçlıdır — hiçbir anahtarı veya profili kısıtlamaz.",
-        "isolation_factor_rootfs": "Tam İzole RootFS etkin (ana sistem dosyaları ayrık).",
-        "isolation_factor_host_mode": "Ana Sistem Salt-Okunur modu /usr uygulamalarını gösterir (-10).",
-        "isolation_factor_seccomp_on": "Seccomp BPF sistem çağrısı filtresi etkin.",
-        "isolation_factor_seccomp_off": "Seccomp kapalı: çekirdek saldırı yüzeyi genişledi (-30).",
-        "isolation_factor_strict_seccomp": "Ek Sıkı Seccomp etkin: localhost dahil AF_INET/AF_INET6 engelli (+4).",
-        "isolation_factor_network": "Ana sistem ağı ve soyut Unix soketleri paylaşılıyor (-15).",
-        "isolation_factor_audio": "Ana sistem ses soketi paylaşılıyor; mikrofona erişilebilir (-8).",
-        "isolation_factor_share": "Yazılabilir ~/SafeBox-Paylasim klasörü bağlı (-12).",
-        "isolation_factor_quarantine": "Kontrollü çıkış/karantina klasörü etkin (kapanışta 0600/non-exec olarak ~/SafeBox-Karantina altına aktarılır) (-4).",
-        "isolation_factor_overlayfs": "Geçici yazılabilir sistem katmanı (OverlayFS) etkin (-6).",
-        "isolation_factor_sudo": "Deneysel sudo (konteyner uid=0 + ek yetenekler) etkin (-15).",
-        "isolation_factor_clip_h2g": "Tek yönlü pano (Bilgisayar → Sanal Alan) etkin (-3).",
-        "isolation_factor_clip_g2h": "Sanal Alandan Bilgisayara pano sızıntı/enjekte riski taşır (-10).",
-        "isolation_factor_clip_bi": "Çift yönlü pano paylaşımı etkin (-12).",
-        "isolation_factor_swap_off": "Cgroup swap kapalı (MemorySwapMax=0).",
-        "isolation_factor_swap_on": "Cgroup swap sınırı kapalı; bellek ana sistem swap alanına taşabilir (-4).",
-        "isolation_factor_pids_strict": "Sıkı fork-bomb sınırı etkin (TasksMax={pids}) (+3).",
-        "isolation_factor_pids_default": "Cgroup PID sınırı etkin (TasksMax={pids}).",
-        "isolation_factor_pids_high": "Yüksek PID sınırı seçili (TasksMax={pids}) (-3).",
-        "isolation_factor_identity_mask": "Kimlik/iz maskeleme etkin (rastgele hostname, UTC, C.UTF-8) (+3).",
-        "isolation_factor_landlock": "Landlock LSM ek çekirdek kilidi etkin (+5).",
-        "isolation_factor_landlock_sudo": "Landlock LSM etkin (deneysel sudo nedeniyle FS kuralları zarifçe atlanır).",
-        "isolation_factor_non_dumpable": "Exec öncesi PR_SET_DUMPABLE=0 sarmalayıcısı etkin (exec sonrası core dump RLIMIT_CORE=0, ptrace PID ad alanı + Seccomp ile engellenir) (+1).",
-        "pids_limit": "Süreç sınırı (Cgroup pids.max)",
-        "pids_limit_description": "Fork bomb saldırılarına karşı eşzamanlı süreç/iş parçacığı sayısını sınırlar.",
+        "pids_limit": "Aynı anda açılabilecek program sayısı",
+        "pids_limit_description": "Bir programın yüzlerce kopya açıp bilgisayarı kilitlemesini engeller.",
         "pids_limit_512": "512 (Sıkı)",
         "pids_limit_1536": "1536 (Varsayılan)",
         "pids_limit_2048": "2048 (Geliştirici)",
-        "disable_swap": "Cgroup swap kapat (MemorySwapMax=0)",
-        "disable_swap_description": "Sanal alan belleğinin ana sistem swap alanına yazılmasını engeller.",
-        "pids_usage": "Sanal alan süreç sayısı (PID)",
-        "strict_seccomp": "Ek Sıkı Seccomp (AF_INET/AF_INET6 engeli)",
-        "strict_seccomp_description": "Ağ kapalıyken localhost (127.0.0.1 / ::1) içi iletişim dahil tüm IPv4/IPv6 soketlerini EPERM ile engeller. sudo/Geliştirici çağrıları açık kalır.",
-        "strict_seccomp_net_note": "Ağ erişimi açık — Ek Sıkı Seccomp IP soket engeli yalnızca ağ kapalıyken uygulanır.",
+        "disable_swap": "Disk belleğini (swap) kullanmasın",
+        "disable_swap_description": "Bellek dolduğunda sanal alanın ana bilgisayarın diskini kullanıp sistemi yavaşlatmasını önler.",
+        "pids_usage": "Çalışan görev sayısı",
+        "strict_seccomp": "Yerel ağ bağlantılarını da tamamen kes",
+        "strict_seccomp_description": "Ağ kapalıyken içerideki programların kendi içinde (localhost) bile bağlantı açmasını engeller. Günlük kullanım için kapalı kalabilir.",
+        "strict_seccomp_net_note": "Ağ erişimi açık — bu seçenek yalnızca ağ kapalıyken uygulanır.",
         "clipboard_size_limit": "Pano boyut sınırı",
         "clipboard_size_limit_description": "Her pano aktarımında izin verilen en büyük düz metin boyutu.",
         "clipboard_size_64k": "64 KiB",
         "clipboard_size_256k": "256 KiB (Varsayılan)",
         "clipboard_size_1m": "1 MiB",
-        "identity_mask": "Kimlik / iz maskeleme",
-        "identity_mask_description": "Her oturumda rastgele hostname (safebox-xxxxxxxx), TZ=UTC ve C.UTF-8 yerel ayarı kullanır.",
-        "quarantine_export": "Kontrollü çıkış / karantina klasörü",
-        "quarantine_export_description": "/home/safebox/Karantina-Cikis klasörünü bağlar; kapanışta yalnızca doğrulanmış normal dosyaları (O_NOFOLLOW, symlink/hardlink/özel dosya reddi, kota) 0600 (çalıştırma bitsiz) olarak ~/SafeBox-Karantina altına aktarır.",
-        "landlock_lsm": "Landlock LSM ek çekirdek kilidi",
-        "landlock_lsm_description": "Guest içinde ek Landlock LSM dosya sistemi (ve ağ kapalı + Ek Sıkı Seccomp açıkken ABI v4 TCP) kilidi uygular. Çekirdek desteklemezse veya deneysel sudo açıksa zarif geri düşüş yapar.",
-        "non_dumpable": "Exec öncesi döküm kilidi (PR_SET_DUMPABLE=0)",
-        "non_dumpable_description": "Exec öncesi guest sarmalayıcı katmanında PR_SET_DUMPABLE=0 uygular (Linux çekirdeği okunabilir ikilinin execve çağrısında dumpable bayrağını 1'e sıfırlar; exec sonrası core dump koruması RLIMIT_CORE=0, ptrace koruması PID ad alanı + Seccomp ile sağlanır).",
+        "identity_mask": "Bilgisayar adını ve saat dilimini gizle",
+        "identity_mask_description": "Her açılışta rastgele bir bilgisayar adı verir, saati UTC ve dili İngilizce yaparak takip edilmeyi zorlaştırır.",
+        "quarantine_export": "Güvenli dosya çıkarma klasörü",
+        "quarantine_export_description": "İçeriden dışarı dosya alırken yalnızca normal dosyaları ~/SafeBox-Karantina klasörüne taşır ve program gibi çalıştırılmalarını engeller.",
+        "landlock_lsm": "Ek dosya erişim kilidi",
+        "landlock_lsm_description": "İçerideki programların yalnızca izin verilen klasörlere dokunmasına izin verir. Sisteminiz desteklemiyorsa veya deneysel sudo açıksa otomatik atlanır.",
+        "non_dumpable": "Başlangıç aşaması bellek korumasını artır",
+        "non_dumpable_description": "Program başlamadan önceki hazırlık aşamasını ekstra korur. Çalışma sırasındaki temel koruma zaten otomatik etkindir.",
         "watchdog_event_pids_max": "[WATCHDOG] Cgroup PID sınırı aşıldı (+{delta}, toplam: {total}) — yeni süreç oluşturma engellendi.",
         "watchdog_event_mem_high": "[WATCHDOG] Cgroup bellek yüksek eşiği aşıldı (+{delta}, toplam: {total}).",
         "watchdog_event_mem_max": "[WATCHDOG] Cgroup bellek sınırı aşıldı (+{delta}, toplam: {total}).",
@@ -975,141 +917,6 @@ def profile_index_for_state(
     if network or audio or shared_folder:
         return SECURITY_PROFILES.index("balanced")
     return SECURITY_PROFILES.index("strict")
-
-
-def calculate_isolation_score(
-    *,
-    sandbox_mode="rootfs",
-    seccomp=True,
-    strict_seccomp=False,
-    network=False,
-    audio=False,
-    shared_folder=False,
-    quarantine_export=False,
-    overlayfs=False,
-    experimental_sudo=False,
-    clipboard_mode="off",
-    pids_max=DEFAULT_PIDS_MAX,
-    disable_swap=True,
-    identity_mask=False,
-    landlock=False,
-    non_dumpable=False,
-    language="tr",
-):
-    """Compute a non-blocking 0-100 live isolation score and per-setting explanations."""
-    score = 90
-    factors = []
-
-    def add_factor(kind, delta, key, **kw):
-        factors.append(
-            {
-                "kind": kind,
-                "delta": delta,
-                "key": key,
-                "text": translate(language, key, **kw),
-            }
-        )
-
-    if sandbox_mode == "host":
-        score -= 10
-        add_factor("risk", -10, "isolation_factor_host_mode")
-    else:
-        add_factor("protective", 0, "isolation_factor_rootfs")
-
-    if seccomp:
-        add_factor("protective", 0, "isolation_factor_seccomp_on")
-        if strict_seccomp and not network:
-            score += 4
-            add_factor("protective", 4, "isolation_factor_strict_seccomp")
-    else:
-        score -= 30
-        add_factor("risk", -30, "isolation_factor_seccomp_off")
-
-    if network:
-        score -= 15
-        add_factor("risk", -15, "isolation_factor_network")
-
-    if audio:
-        score -= 8
-        add_factor("risk", -8, "isolation_factor_audio")
-
-    if shared_folder:
-        score -= 12
-        add_factor("risk", -12, "isolation_factor_share")
-
-    if quarantine_export:
-        score -= 4
-        add_factor("risk", -4, "isolation_factor_quarantine")
-
-    if overlayfs:
-        score -= 6
-        add_factor("risk", -6, "isolation_factor_overlayfs")
-
-    if experimental_sudo:
-        score -= 15
-        add_factor("risk", -15, "isolation_factor_sudo")
-
-    if clipboard_mode == "host_to_guest":
-        score -= 3
-        add_factor("risk", -3, "isolation_factor_clip_h2g")
-    elif clipboard_mode == "guest_to_host":
-        score -= 10
-        add_factor("risk", -10, "isolation_factor_clip_g2h")
-    elif clipboard_mode == "bidirectional":
-        score -= 12
-        add_factor("risk", -12, "isolation_factor_clip_bi")
-
-    if disable_swap:
-        add_factor("protective", 0, "isolation_factor_swap_off")
-    else:
-        score -= 4
-        add_factor("risk", -4, "isolation_factor_swap_on")
-
-    try:
-        pids_val = int(pids_max)
-    except (TypeError, ValueError):
-        pids_val = DEFAULT_PIDS_MAX
-    if pids_val <= 512:
-        score += 3
-        add_factor("protective", 3, "isolation_factor_pids_strict", pids=pids_val)
-    elif pids_val > DEFAULT_PIDS_MAX:
-        score -= 3
-        add_factor("risk", -3, "isolation_factor_pids_high", pids=pids_val)
-    else:
-        add_factor("protective", 0, "isolation_factor_pids_default", pids=pids_val)
-
-    if identity_mask:
-        score += 3
-        add_factor("protective", 3, "isolation_factor_identity_mask")
-
-    if landlock:
-        if experimental_sudo:
-            add_factor("protective", 0, "isolation_factor_landlock_sudo")
-        else:
-            score += 5
-            add_factor("protective", 5, "isolation_factor_landlock")
-
-    if non_dumpable:
-        score += 1
-        add_factor("protective", 1, "isolation_factor_non_dumpable")
-
-    score = max(0, min(100, score))
-    if score >= 80:
-        level = "high"
-    elif score >= 50:
-        level = "medium"
-    else:
-        level = "low"
-    level_label = translate(language, f"isolation_level_{level}")
-    return {
-        "score": score,
-        "level": level,
-        "level_label": level_label,
-        "badge_text": translate(
-            language, "isolation_score_badge", score=score, level=level_label
-        ),
-        "factors": factors,
-    }
 
 
 _CGROUP_EVENT_FIELDS = (

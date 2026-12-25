@@ -299,6 +299,7 @@ pub struct RuntimePaths {
     pub imported_file: PathBuf,
     pub imported_file_tmp: PathBuf,
     pub quarantine_staging_dir: PathBuf,
+    pub fuse_overlay_mounts_file: PathBuf,
 }
 
 impl RuntimePaths {
@@ -338,6 +339,7 @@ impl RuntimePaths {
         let imported_file = runtime_dir.join("safebox-imported-file");
         let imported_file_tmp = runtime_dir.join(".safebox-imported-file.tmp");
         let quarantine_staging_dir = runtime_dir.join("quarantine-staging");
+        let fuse_overlay_mounts_file = runtime_dir.join("safebox-fuse-overlays.txt");
 
         Self {
             log_dir,
@@ -360,6 +362,7 @@ impl RuntimePaths {
             imported_file,
             imported_file_tmp,
             quarantine_staging_dir,
+            fuse_overlay_mounts_file,
         }
     }
 
@@ -386,6 +389,7 @@ impl RuntimePaths {
             imported_file: runtime_dir.join("safebox-imported-file"),
             imported_file_tmp: runtime_dir.join(".safebox-imported-file.tmp"),
             quarantine_staging_dir: runtime_dir.join("quarantine-staging"),
+            fuse_overlay_mounts_file: runtime_dir.join("safebox-fuse-overlays.txt"),
             runtime_dir,
         }
     }

@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
-[![Release](https://img.shields.io/badge/Release-v2.5.0-brightgreen.svg)](https://github.com/winexee/safebox/releases)
+[![Release](https://img.shields.io/badge/Release-v2.6.0-brightgreen.svg)](https://github.com/winexee/safebox/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.82+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
@@ -12,7 +12,7 @@
 
 SafeBox is a **Rust** and **Bubblewrap**-based Linux namespace sandbox that provides a separate desktop session. It helps protect host files, but it is not a virtual machine (VM) and shares the host's Linux kernel.
 
-**v2.5.0:** Adds opt-in layered security controls (Live Isolation Score & Watchdog event log, configurable `pids.max` / `MemorySwapMax=0`, `RLIMIT_CORE=0`, `--strict-seccomp`, `--identity-mask`, clipboard size selector, FD-based `O_NOFOLLOW` `--quarantine-export`, guest `--landlock` LSM, and `--non-dumpable`), Libadwaita `>= 1.2` UI compatibility, `-Zxz` `.deb` compression, and verified multi-distro packages for Debian 12, Pardus 23, Debian 13, Ubuntu 24.04+, and Arch Linux. The published packages bundle the XFCE `rootfs.squashfs` image; `Host Read-Only` runs only when explicitly selected.
+**v2.6.0:** Adds a real `fuse-overlayfs` fallback engine for older `bwrap` releases (Debian 12 / Pardus 23), simplifies Turkish and English security toggle copy, fixes the `SafeBox` app name and window icon, and ships verified multi-distro packages for Debian 12, Pardus 23, Debian 13, Ubuntu 24.04+, and Arch Linux. All layered security controls (Watchdog event log, configurable `pids.max` / `MemorySwapMax=0`, `RLIMIT_CORE=0`, `--strict-seccomp`, `--identity-mask`, clipboard size selector, `--quarantine-export`, `--landlock`, and `--non-dumpable`) remain enabled. The published packages bundle the XFCE `rootfs.squashfs` image; `Host Read-Only` runs only when explicitly selected.
 
 > ⚠️ **Isolation boundary:** SafeBox does not provide hardware virtualization. Guest applications share the host kernel. Network, audio, and writable sharing are separate permissions; read the limitations below, especially before inspecting suspicious software.
 
@@ -52,24 +52,30 @@ SafeBox is a **Rust** and **Bubblewrap**-based Linux namespace sandbox that prov
 
 | System | Status |
 |---|---|
-| Ubuntu 24.04 LTS and later | GUI and runtime supported; Rust MSRV is `1.82` (verified on `1.82.0` in CI). An optional `debian/apparmor/safebox-core` draft is provided in the source tree for `apparmor_restrict_unprivileged_userns=1`. |
-| Debian 13 (Trixie) and later | GUI and runtime supported. |
-| Ubuntu 22.04 LTS | Core/CLI supported; the repository's Libadwaita version does not meet the GUI's `>= 1.4` requirement. |
+| Debian 12 (Bookworm) / Pardus 23 / Debian 13 (Trixie) | GUI (`Libadwaita >= 1.2`) and runtime supported (`fuse-overlayfs` fallback for older `bwrap`). |
+| Ubuntu 22.04 LTS / 24.04 LTS and derivatives | GUI (`Libadwaita >= 1.2`) and runtime supported; optional `debian/apparmor/safebox-core` draft provided for `apparmor_restrict_unprivileged_userns=1`. |
 | Arch Linux (`x86_64`) | Packaging is supported through `packaging/arch/PKGBUILD`. |
 | ARM64 (`aarch64`) | CI cross-compilation is available; live ARM64 runtime has not been verified. |
 
 ## 🚀 Installation, packaging, and running
 
-### Prebuilt `.deb` package (recommended)
+### Prebuilt distribution packages (recommended)
 
-Download the latest package and checksum file for Ubuntu 24.04+ / Debian 13+ (`amd64`):
+Download the package for your distribution from [GitHub Releases (Latest)](https://github.com/winexee/safebox/releases/latest) and verify with `SHA256SUMS.txt`:
 
-- **Download:** [Latest `.deb` package](https://github.com/winexee/safebox/releases/latest/download/safebox_latest_amd64.deb) · [`SHA256SUMS`](https://github.com/winexee/safebox/releases/latest/download/SHA256SUMS) · [All releases](https://github.com/winexee/safebox/releases/latest)
+| Distribution | Package | Install Command |
+|---|---|---|
+| **Debian 12 (Bookworm) / LMDE 6** | `safebox_2.6.0-1_debian12_amd64.deb` | `sudo apt install ./safebox_2.6.0-1_debian12_amd64.deb` |
+| **Pardus 23** | `safebox_2.6.0-1_pardus23_amd64.deb` | `sudo apt install ./safebox_2.6.0-1_pardus23_amd64.deb` |
+| **Debian 13 (Trixie)** | `safebox_2.6.0-1_debian13_amd64.deb` | `sudo apt install ./safebox_2.6.0-1_debian13_amd64.deb` |
+| **Ubuntu 24.04+ / Mint 22+ / Pop!_OS** | `safebox_2.6.0-1_ubuntu24.04_amd64.deb` | `sudo apt install ./safebox_2.6.0-1_ubuntu24.04_amd64.deb` |
+| **Generic Debian/Ubuntu (`glibc 2.36+`)** | `safebox_latest_amd64.deb` | `sudo apt install ./safebox_latest_amd64.deb` |
+| **Arch Linux / EndeavourOS / Manjaro / CachyOS** | `safebox-2.6.0-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./safebox-2.6.0-1-x86_64.pkg.tar.zst` |
 
 ```bash
 curl -fLO https://github.com/winexee/safebox/releases/latest/download/safebox_latest_amd64.deb
-curl -fLO https://github.com/winexee/safebox/releases/latest/download/SHA256SUMS
-sha256sum -c SHA256SUMS
+curl -fLO https://github.com/winexee/safebox/releases/latest/download/SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
 sudo apt install ./safebox_latest_amd64.deb
 ```
 
