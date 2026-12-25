@@ -18,8 +18,13 @@ from safebox_gui_state import (
     fit_resolution_to_workarea,
     ACTIVE_POLL_INTERVAL_SECONDS,
     CLIPBOARD_MODES,
+    CLIPBOARD_SIZE_LIMITS,
+    DEFAULT_PIDS_MAX,
+    PIDS_LIMIT_OPTIONS,
     available_ram_limits,
     available_resolutions,
+    calculate_isolation_score,
+    detect_cgroup_event_deltas,
     detect_clipboard_tool,
     host_timezone_name,
     resolution_exceeds_workarea,
@@ -210,6 +215,7 @@ class SafeBoxGUI:
         self._watchdog_state = "idle"
         self._watchdog_unresponsive = False
         self._watchdog_reason_key = None
+        self._cgroup_event_counters = {}
         self._status_diagnostic = None
         self._last_status_diagnostic = None
         self._last_status_diagnostic_language = None
@@ -382,9 +388,12 @@ class SafeBoxGUI:
         self.rootfs_badge.add_css_class("warning-pill")
         self.profile_badge = Gtk.Label()
         self.profile_badge.add_css_class("status-pill")
+        self.isolation_score_badge = Gtk.Label()
+        self.isolation_score_badge.add_css_class("status-pill")
         status_line.append(self.status_badge)
         status_line.append(self.rootfs_badge)
         status_line.append(self.profile_badge)
+        status_line.append(self.isolation_score_badge)
         hero.append(status_line)
         self.host_mode_notice = Gtk.Label(xalign=0, wrap=True)
         self.host_mode_notice.add_css_class("muted")
@@ -402,6 +411,12 @@ class SafeBoxGUI:
         self.btn_install_rootfs.connect("clicked", self._start_rootfs_install)
         hero.append(self.btn_install_rootfs)
         page.append(hero)
+
+        score_group = self._preferences_group(page, "isolation_score_group")
+        self.overview_score_row = self.Adw.ActionRow()
+        if hasattr(self.overview_score_row, "set_subtitle_lines"):
+            self.overview_score_row.set_subtitle_lines(6)
+        score_group.add(self.overview_score_row)
 
         security = self._preferences_group(page, "security_summary")
         for title_key, subtitle_key in (
@@ -474,10 +489,33 @@ class SafeBoxGUI:
         self.res_combo.connect("notify::selected", self._on_resource_setting_changed)
         self._update_resolution_hint()
 
+        self.pids_combo = self._combo_row(
+            resources,
+            "pids_limit",
+            [
+                translate(self.language, f"pids_limit_{limit}")
+                for limit in PIDS_LIMIT_OPTIONS
+            ],
+            PIDS_LIMIT_OPTIONS.index(DEFAULT_PERMISSIONS.pids_max),
+        )
+        self._bind(self.pids_combo, "set_subtitle", "pids_limit_description")
+        self.pids_combo.connect("notify::selected", self._on_permission_toggled)
+
+        self.chk_disable_swap = self._permission_row(
+            resources,
+            "chk_disable_swap",
+            "disable_swap",
+            "disable_swap_description",
+            DEFAULT_PERMISSIONS.disable_swap,
+            False,
+        )
+        self.chk_disable_swap.connect("notify::active", self._on_permission_toggled)
+
         monitor = self._preferences_group(page, "live_monitor")
         for title_key, attribute in (
             ("cpu_usage", "cpu_usage_value"),
             ("memory_usage", "memory_usage_value"),
+            ("pids_usage", "pids_usage_value"),
         ):
             row = Adw.ActionRow()
             self._bind(row, "set_title", title_key)
@@ -516,6 +554,12 @@ class SafeBoxGUI:
 
     def _build_permissions(self):
         page = self._page_box()
+        score_group = self._preferences_group(page, "isolation_score_group")
+        self.permissions_score_row = self.Adw.ActionRow()
+        if hasattr(self.permissions_score_row, "set_subtitle_lines"):
+            self.permissions_score_row.set_subtitle_lines(6)
+        score_group.add(self.permissions_score_row)
+
         group = self._preferences_group(page, "permission_settings")
         self.chk_seccomp = self._permission_row(
             group, "chk_seccomp", "seccomp", "seccomp_description",
@@ -527,6 +571,14 @@ class SafeBoxGUI:
         self._bind(self.seccomp_warning_badge, "set_text", "reduced_protection")
         self.seccomp_warning_badge.set_visible(not DEFAULT_PERMISSIONS.seccomp)
         self.chk_seccomp.add_suffix(self.seccomp_warning_badge)
+        self.chk_strict_seccomp = self._permission_row(
+            group,
+            "chk_strict_seccomp",
+            "strict_seccomp",
+            "strict_seccomp_description",
+            DEFAULT_PERMISSIONS.strict_seccomp,
+            False,
+        )
         self.chk_net = self._permission_row(
             group, "chk_net", "network", "network_description",
             DEFAULT_PERMISSIONS.network, True,
@@ -539,12 +591,28 @@ class SafeBoxGUI:
             group, "chk_share", "shared_folder", "shared_folder_description",
             DEFAULT_PERMISSIONS.shared_folder, True,
         )
+        self.chk_quarantine_export = self._permission_row(
+            group,
+            "chk_quarantine_export",
+            "quarantine_export",
+            "quarantine_export_description",
+            DEFAULT_PERMISSIONS.quarantine_export,
+            False,
+        )
         self.chk_experimental_writable = self._permission_row(
             group,
             "chk_experimental_writable",
             "experimental_writable_rootfs",
             "experimental_writable_rootfs_description",
             DEFAULT_PERMISSIONS.experimental_writable_rootfs,
+            False,
+        )
+        self.chk_identity_mask = self._permission_row(
+            group,
+            "chk_identity_mask",
+            "identity_mask",
+            "identity_mask_description",
+            DEFAULT_PERMISSIONS.identity_mask,
             False,
         )
         self.clipboard_combo = self._combo_row(
@@ -563,12 +631,33 @@ class SafeBoxGUI:
         self.clipboard_warning_badge.set_visible(False)
         self.clipboard_combo.add_suffix(self.clipboard_warning_badge)
         self.clipboard_combo.connect("notify::selected", self._on_clipboard_mode_changed)
+        self.clipboard_size_combo = self._combo_row(
+            group,
+            "clipboard_size_limit",
+            [
+                translate(self.language, "clipboard_size_64k"),
+                translate(self.language, "clipboard_size_256k"),
+                translate(self.language, "clipboard_size_1m"),
+            ],
+            CLIPBOARD_SIZE_LIMITS.index(DEFAULT_PERMISSIONS.clipboard_max_bytes),
+        )
+        self._bind(
+            self.clipboard_size_combo,
+            "set_subtitle",
+            "clipboard_size_limit_description",
+        )
+        self.clipboard_size_combo.connect(
+            "notify::selected", self._on_clipboard_mode_changed
+        )
         for row in (
             self.chk_seccomp,
+            self.chk_strict_seccomp,
             self.chk_net,
             self.chk_audio,
             self.chk_share,
+            self.chk_quarantine_export,
             self.chk_experimental_writable,
+            self.chk_identity_mask,
         ):
             row.connect("notify::active", self._on_permission_toggled)
 
@@ -896,6 +985,35 @@ class SafeBoxGUI:
                 )
                 self.clipboard_combo.set_model(clipboard_model)
                 self.clipboard_combo.set_selected(selected_clip)
+            if hasattr(self, "clipboard_size_combo"):
+                selected_size = self.clipboard_size_combo.get_selected()
+                if selected_size < 0 or selected_size >= len(CLIPBOARD_SIZE_LIMITS):
+                    selected_size = CLIPBOARD_SIZE_LIMITS.index(
+                        DEFAULT_PERMISSIONS.clipboard_max_bytes
+                    )
+                size_model = self.Gtk.StringList.new(
+                    [
+                        translate(self.language, "clipboard_size_64k"),
+                        translate(self.language, "clipboard_size_256k"),
+                        translate(self.language, "clipboard_size_1m"),
+                    ]
+                )
+                self.clipboard_size_combo.set_model(size_model)
+                self.clipboard_size_combo.set_selected(selected_size)
+            if hasattr(self, "pids_combo"):
+                selected_pids = self.pids_combo.get_selected()
+                if selected_pids < 0 or selected_pids >= len(PIDS_LIMIT_OPTIONS):
+                    selected_pids = PIDS_LIMIT_OPTIONS.index(
+                        DEFAULT_PERMISSIONS.pids_max
+                    )
+                pids_model = self.Gtk.StringList.new(
+                    [
+                        translate(self.language, f"pids_limit_{limit}")
+                        for limit in PIDS_LIMIT_OPTIONS
+                    ]
+                )
+                self.pids_combo.set_model(pids_model)
+                self.pids_combo.set_selected(selected_pids)
         finally:
             self._updating_settings = False
 
@@ -992,6 +1110,93 @@ class SafeBoxGUI:
         if 0 <= idx < len(CLIPBOARD_MODES):
             return CLIPBOARD_MODES[idx]
         return "off"
+
+    def _current_clipboard_max_bytes(self):
+        combo = getattr(self, "clipboard_size_combo", None)
+        if combo is None:
+            return DEFAULT_PERMISSIONS.clipboard_max_bytes
+        idx = combo.get_selected()
+        if 0 <= idx < len(CLIPBOARD_SIZE_LIMITS):
+            return CLIPBOARD_SIZE_LIMITS[idx]
+        return DEFAULT_PERMISSIONS.clipboard_max_bytes
+
+    def _current_pids_max(self):
+        combo = getattr(self, "pids_combo", None)
+        if combo is None:
+            return DEFAULT_PIDS_MAX
+        idx = combo.get_selected()
+        if 0 <= idx < len(PIDS_LIMIT_OPTIONS):
+            return PIDS_LIMIT_OPTIONS[idx]
+        return DEFAULT_PIDS_MAX
+
+    def _current_disable_swap(self):
+        sw = getattr(self, "chk_disable_swap", None)
+        return bool(sw.get_active()) if sw is not None else DEFAULT_PERMISSIONS.disable_swap
+
+    def _current_strict_seccomp(self):
+        sw = getattr(self, "chk_strict_seccomp", None)
+        return bool(sw.get_active()) if sw is not None else DEFAULT_PERMISSIONS.strict_seccomp
+
+    def _current_identity_mask(self):
+        sw = getattr(self, "chk_identity_mask", None)
+        return bool(sw.get_active()) if sw is not None else DEFAULT_PERMISSIONS.identity_mask
+
+    def _current_quarantine_export(self):
+        sw = getattr(self, "chk_quarantine_export", None)
+        return bool(sw.get_active()) if sw is not None else DEFAULT_PERMISSIONS.quarantine_export
+
+    def _update_isolation_score_display(self):
+        mode = (
+            SANDBOX_MODES[self.sandbox_mode_combo.get_selected()]
+            if hasattr(self, "sandbox_mode_combo")
+            else "rootfs"
+        )
+        result = calculate_isolation_score(
+            sandbox_mode=mode,
+            seccomp=self.chk_seccomp.get_active() if hasattr(self, "chk_seccomp") else True,
+            strict_seccomp=self._current_strict_seccomp(),
+            network=self.chk_net.get_active() if hasattr(self, "chk_net") else False,
+            audio=self.chk_audio.get_active() if hasattr(self, "chk_audio") else False,
+            shared_folder=self.chk_share.get_active() if hasattr(self, "chk_share") else False,
+            quarantine_export=self._current_quarantine_export(),
+            overlayfs=(
+                hasattr(self, "chk_experimental_writable")
+                and self.chk_experimental_writable.get_active()
+            ),
+            experimental_sudo=(
+                hasattr(self, "chk_experimental_sudo")
+                and self.chk_experimental_sudo.get_active()
+            ),
+            clipboard_mode=self._current_clipboard_mode(),
+            pids_max=self._current_pids_max(),
+            disable_swap=self._current_disable_swap(),
+            identity_mask=self._current_identity_mask(),
+            language=self.language,
+        )
+        self._last_isolation_score = result
+        badge_text = result["badge_text"]
+        if hasattr(self, "isolation_score_badge"):
+            self.isolation_score_badge.set_text(badge_text)
+            if result["level"] == "high":
+                self.isolation_score_badge.remove_css_class("warning-pill")
+                self.isolation_score_badge.add_css_class("status-pill")
+            else:
+                self.isolation_score_badge.remove_css_class("status-pill")
+                self.isolation_score_badge.add_css_class("warning-pill")
+        factor_lines = []
+        for item in result["factors"]:
+            prefix = "•" if item["kind"] == "protective" else "⚠"
+            factor_lines.append(f"{prefix} {item['text']}")
+        subtitle = (
+            translate(self.language, "isolation_score_subtitle")
+            + "\n"
+            + "\n".join(factor_lines)
+        )
+        for row_attr in ("overview_score_row", "permissions_score_row"):
+            row = getattr(self, row_attr, None)
+            if row is not None:
+                row.set_title(badge_text)
+                row.set_subtitle(subtitle)
 
     def _on_clipboard_mode_changed(self, *_args):
         if self._updating_settings:
@@ -1210,7 +1415,18 @@ class SafeBoxGUI:
                 "seccomp_description" if seccomp_active else "seccomp_disabled_warning",
             )
         )
+        if hasattr(self, "chk_strict_seccomp"):
+            net_active = self.chk_net.get_active()
+            self.chk_strict_seccomp.set_subtitle(
+                translate(
+                    self.language,
+                    "strict_seccomp_net_note"
+                    if net_active
+                    else "strict_seccomp_description",
+                )
+            )
         self._update_active_profile_display()
+        self._update_isolation_score_display()
 
     def _set_theme(self, selected):
         scheme = (
@@ -1482,6 +1698,8 @@ class SafeBoxGUI:
         if not status.get("running"):
             self.cpu_usage_value.set_text(unavailable)
             self.memory_usage_value.set_text(unavailable)
+            if hasattr(self, "pids_usage_value"):
+                self.pids_usage_value.set_text(unavailable)
             self._last_cpu_sample = None
             self._last_cpu_display = None
             self._last_cgroup_error = None
@@ -1497,6 +1715,17 @@ class SafeBoxGUI:
         self.memory_usage_value.set_text(
             memory_text or (cgroup_unavailable if cgroup_failed else unavailable)
         )
+        if hasattr(self, "pids_usage_value"):
+            pids_cur = status.get("pids_current")
+            pids_lim = status.get("pids_max")
+            if type(pids_cur) is int and isinstance(pids_lim, str) and pids_lim:
+                self.pids_usage_value.set_text(f"{pids_cur} / {pids_lim}")
+            elif type(pids_cur) is int:
+                self.pids_usage_value.set_text(str(pids_cur))
+            else:
+                self.pids_usage_value.set_text(
+                    cgroup_unavailable if cgroup_failed else unavailable
+                )
 
         current_usec = status.get("cpu_usage_usec")
         if type(current_usec) is not int:
@@ -1547,9 +1776,22 @@ class SafeBoxGUI:
             if log_stop:
                 self.append_log(translate(self.language, "clipboard_bridge_stopped"))
 
+    def _on_clipboard_bridge_event(self, event_key, payload):
+        def _log():
+            if getattr(self, "_closing", False) or not hasattr(self, "console_view"):
+                return False
+            self.append_log(translate(self.language, event_key, **payload), is_error=True)
+            return False
+
+        if hasattr(self, "GLib") and hasattr(self.GLib, "idle_add"):
+            self.GLib.idle_add(_log)
+        else:
+            _log()
+
     def _sync_clipboard_bridge(self, status):
         running = isinstance(status, dict) and status.get("running") is True
         mode = self._current_clipboard_mode()
+        max_bytes = self._current_clipboard_max_bytes()
         if not running or mode == "off":
             self._stop_clipboard_bridge(log_stop=getattr(self, "_clipboard_bridge", None) is not None)
             return
@@ -1561,6 +1803,7 @@ class SafeBoxGUI:
             current is not None
             and current.mode == mode
             and current.guest_display == guest_display
+            and current.max_bytes == max_bytes
         ):
             return
         self._stop_clipboard_bridge()
@@ -1580,6 +1823,8 @@ class SafeBoxGUI:
             guest_xauthority=guest_xauth if os.path.isfile(guest_xauth) else None,
             tool_name=tool_name,
             tool_path=tool_path,
+            max_bytes=max_bytes,
+            on_event=self._on_clipboard_bridge_event,
         )
         if bridge.start():
             self._clipboard_bridge = bridge
@@ -1722,6 +1967,16 @@ class SafeBoxGUI:
             )
         elif prev_unresponsive and state == "healthy":
             self.append_log(translate(self.language, "watchdog_state_recovered"))
+
+        prev_events = getattr(self, "_cgroup_event_counters", {})
+        updated_events, new_events = detect_cgroup_event_deltas(status, prev_events)
+        self._cgroup_event_counters = updated_events
+        if enabled:
+            for msg_key, delta, total in new_events:
+                self.append_log(
+                    translate(self.language, msg_key, delta=delta, total=total),
+                    is_error=True,
+                )
 
     def _is_busy(self):
         return bool(
@@ -2324,6 +2579,11 @@ class SafeBoxGUI:
             and hasattr(self, "chk_experimental_sudo")
             and self.chk_experimental_sudo.get_active()
         )
+        pids_max = self._current_pids_max()
+        disable_swap = self._current_disable_swap()
+        strict_seccomp = self._current_strict_seccomp()
+        identity_mask = self._current_identity_mask()
+        quarantine_export = self._current_quarantine_export()
 
         self.btn_import_file.set_sensitive(False)
         self._stop_requested = False
@@ -2369,6 +2629,16 @@ class SafeBoxGUI:
                 cmd.append("--experimental-writable")
             if experimental_sudo:
                 cmd.append("--experimental-sudo")
+            if pids_max != DEFAULT_PIDS_MAX:
+                cmd.extend(["--pids-max", str(pids_max)])
+            if not disable_swap:
+                cmd.append("--allow-swap")
+            if strict_seccomp:
+                cmd.append("--strict-seccomp")
+            if identity_mask:
+                cmd.append("--identity-mask")
+            if quarantine_export:
+                cmd.append("--quarantine-export")
             cmd.extend(
                 [
                     ram,

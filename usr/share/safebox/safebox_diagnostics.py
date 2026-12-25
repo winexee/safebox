@@ -25,6 +25,8 @@ _MESSAGES = {
         "cgroup_ram_bad": "  ✗ Cgroup RAM: HATALI! Beklenen: {expected}, Uygulanan: {actual}",
         "cgroup_cpu_ok": "  ✓ Cgroup CPU: Seçilen değer uygulandı (cpu.max={actual})",
         "cgroup_cpu_bad": "  ✗ Cgroup CPU: HATALI! Beklenen: {expected}, Uygulanan: {actual}",
+        "cgroup_pids_info": "  ✓ Cgroup PIDs: current={current}, max={max}, events.max={events_max}",
+        "cgroup_swap_info": "  ✓ Cgroup Swap/Events: swap.max={swap_max}, mem.oom={oom}, mem.oom_kill={oom_kill}",
         "cgroup_limits_err": "  ⚠ Cgroup Limitleri doğrulanamadı: {err}",
         "cpu_aff_ok": "  ✓ CPU Affinity: {count} çekirdek sınırı doğrulandı ({spec})",
         "cpu_aff_bad": "  ✗ CPU Affinity: Beklenen {expected} çekirdek, bulunan {actual} ({spec})",
@@ -54,8 +56,8 @@ _MESSAGES = {
         "fs_dev_ok": "  ✓ Filesystem: /dev izole; host disk/gpu cihazları görünmüyor.",
         "fs_dev_err": "  ⚠ Filesystem /dev: Gerçek erişim testi yapılamadı ({err})",
         "uts_unreadable": "  ⚠ UTS: Hostname okunamadı ({err})",
-        "uts_ok": "  ✓ UTS: Hostname 'safebox-sandbox' olarak doğrulandı.",
-        "uts_bad": "  ✗ UTS: Hostname sızıntısı! Beklenen: safebox-sandbox, Bulunan: '{found}'",
+        "uts_ok": "  ✓ UTS: Hostname '{expected}' olarak doğrulandı.",
+        "uts_bad": "  ✗ UTS: Hostname sızıntısı! Beklenen: {expected}, Bulunan: '{found}'",
         "uts_err": "  ⚠ UTS: Hostname kontrol edilemedi ({err})",
         "nnp_ok": "  ✓ Güvenlik Bayrağı: NoNewPrivs=1 etkin.",
         "nnp_bad": "  ✗ Güvenlik Bayrağı: NoNewPrivs beklenmedik değer ({val})",
@@ -83,6 +85,8 @@ _MESSAGES = {
         "cgroup_ram_bad": "  ✗ Cgroup RAM: MISMATCH! Expected: {expected}, Actual: {actual}",
         "cgroup_cpu_ok": "  ✓ Cgroup CPU: Quota enforced (cpu.max={actual})",
         "cgroup_cpu_bad": "  ✗ Cgroup CPU: MISMATCH! Expected: {expected}, Actual: {actual}",
+        "cgroup_pids_info": "  ✓ Cgroup PIDs: current={current}, max={max}, events.max={events_max}",
+        "cgroup_swap_info": "  ✓ Cgroup Swap/Events: swap.max={swap_max}, mem.oom={oom}, mem.oom_kill={oom_kill}",
         "cgroup_limits_err": "  ⚠ Cgroup limits could not be verified: {err}",
         "cpu_aff_ok": "  ✓ CPU Affinity: {count} cores enforced ({spec})",
         "cpu_aff_bad": "  ✗ CPU Affinity: Expected {expected} cores, found {actual} ({spec})",
@@ -112,8 +116,8 @@ _MESSAGES = {
         "fs_dev_ok": "  ✓ Filesystem: /dev isolated; host disk/GPU devices hidden.",
         "fs_dev_err": "  ⚠ Filesystem /dev: Check failed ({err})",
         "uts_unreadable": "  ⚠ UTS: Hostname unreadable ({err})",
-        "uts_ok": "  ✓ UTS: Hostname verified as 'safebox-sandbox'.",
-        "uts_bad": "  ✗ UTS: Hostname leak! Expected: safebox-sandbox, Found: '{found}'",
+        "uts_ok": "  ✓ UTS: Hostname verified as '{expected}'.",
+        "uts_bad": "  ✗ UTS: Hostname leak! Expected: {expected}, Found: '{found}'",
         "uts_err": "  ⚠ UTS: Hostname check failed ({err})",
         "nnp_ok": "  ✓ Security Flag: NoNewPrivs=1 enabled.",
         "nnp_bad": "  ✗ Security Flag: Unexpected NoNewPrivs value ({val})",
@@ -346,6 +350,48 @@ def run_diagnostics(
                                         )
                                     )
                                     errors.append("Cgroup CPU mismatch.")
+
+                                # Best-effort cgroup v2 DoS & event counters (pids.current/max/events, memory.swap.max/events)
+                                try:
+                                    def _read_cg(fname, default="?"):
+                                        try:
+                                            with open(f"{real_cgroup}/{fname}", "r", encoding="utf-8") as fh:
+                                                return fh.read().strip()
+                                        except OSError:
+                                            return default
+
+                                    def _kv_val(raw, key):
+                                        for ln in raw.splitlines():
+                                            parts = ln.split()
+                                            if len(parts) >= 2 and parts[0] == key:
+                                                return parts[1]
+                                        return "0"
+
+                                    pids_cur = _read_cg("pids.current")
+                                    pids_lim = _read_cg("pids.max")
+                                    pids_ev_max = _kv_val(_read_cg("pids.events", ""), "max")
+                                    if pids_cur != "?" or pids_lim != "?":
+                                        log_fn(
+                                            t(
+                                                "cgroup_pids_info",
+                                                current=pids_cur,
+                                                max=pids_lim,
+                                                events_max=pids_ev_max,
+                                            )
+                                        )
+                                    swap_lim = _read_cg("memory.swap.max")
+                                    mem_ev = _read_cg("memory.events", "")
+                                    if swap_lim != "?" or mem_ev:
+                                        log_fn(
+                                            t(
+                                                "cgroup_swap_info",
+                                                swap_max=swap_lim,
+                                                oom=_kv_val(mem_ev, "oom"),
+                                                oom_kill=_kv_val(mem_ev, "oom_kill"),
+                                            )
+                                        )
+                                except Exception:
+                                    pass
 
                             except Exception as exc:
                                 log_fn(t("cgroup_limits_err", err=exc))
@@ -587,11 +633,24 @@ def run_diagnostics(
                             tests_unknown += 1
                         else:
                             hostname_check = host_proc.stdout.strip()
-                            if hostname_check == "safebox-sandbox":
-                                log_fn(t("uts_ok"))
+                            expected_hostname = (
+                                status_data.get("hostname")
+                                if isinstance(status_data, dict)
+                                and isinstance(status_data.get("hostname"), str)
+                                and status_data.get("hostname")
+                                else "safebox-sandbox"
+                            )
+                            if hostname_check == expected_hostname:
+                                log_fn(t("uts_ok", expected=expected_hostname))
                                 tests_passed += 1
                             else:
-                                log_fn(t("uts_bad", found=hostname_check))
+                                log_fn(
+                                    t(
+                                        "uts_bad",
+                                        expected=expected_hostname,
+                                        found=hostname_check,
+                                    )
+                                )
                                 errors.append(f"Hostname leak: {hostname_check}")
                     except Exception as exc:
                         log_fn(t("uts_err", err=exc))

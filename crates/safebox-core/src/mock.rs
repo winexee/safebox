@@ -6,6 +6,8 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::process::Command;
 
+#[cfg(test)]
+use crate::config::DEFAULT_HOSTNAME;
 use crate::config::{RuntimePaths, VERSION};
 use crate::sys;
 
@@ -19,10 +21,25 @@ pub(crate) fn ensure_mock_dirs(paths: &RuntimePaths) -> Result<(), String> {
     Ok(())
 }
 
+pub fn generate_ephemeral_hostname() -> io::Result<String> {
+    let id = generate_machine_id()?;
+    Ok(format!("safebox-{}", &id[..8]))
+}
+
+#[cfg(test)]
 pub fn write_mock_environment(
     paths: &RuntimePaths,
     ram_gb: u32,
     effective_cores: usize,
+) -> io::Result<()> {
+    write_mock_environment_with_hostname(paths, ram_gb, effective_cores, DEFAULT_HOSTNAME)
+}
+
+pub fn write_mock_environment_with_hostname(
+    paths: &RuntimePaths,
+    ram_gb: u32,
+    effective_cores: usize,
+    guest_hostname: &str,
 ) -> io::Result<()> {
     if !matches!(std::env::consts::ARCH, "x86_64" | "aarch64") {
         return Err(io::Error::new(
@@ -54,6 +71,20 @@ pub fn write_mock_environment(
         os_release.as_bytes(),
     )
     .map_err(io::Error::other)?;
+
+    sys::write_secure_file(
+        &paths.etc_mock_dir.join("hostname"),
+        format!("{guest_hostname}\n").as_bytes(),
+    )
+    .map_err(io::Error::other)?;
+
+    let hosts = format!(
+        "127.0.0.1\tlocalhost\n\
+         127.0.0.1\t{guest_hostname}\n\
+         ::1\tlocalhost ip6-localhost ip6-loopback\n"
+    );
+    sys::write_secure_file(&paths.etc_mock_dir.join("hosts"), hosts.as_bytes())
+        .map_err(io::Error::other)?;
 
     let meminfo = build_meminfo(ram_gb);
     sys::write_secure_file(&paths.proc_mock_dir.join("meminfo"), meminfo.as_bytes())

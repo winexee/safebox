@@ -33,6 +33,9 @@ HOST_DESKTOP_BINARIES = {
 SECURITY_PROFILES = ("strict", "balanced", "dev")
 CLIPBOARD_MODES = ("off", "host_to_guest", "guest_to_host", "bidirectional")
 MAX_CLIPBOARD_TEXT_BYTES = 256 * 1024
+CLIPBOARD_SIZE_LIMITS = (64 * 1024, 256 * 1024, 1024 * 1024)
+PIDS_LIMIT_OPTIONS = (512, 1536, 2048)
+DEFAULT_PIDS_MAX = 1536
 WATCHDOG_STALE_SECONDS = 15
 WATCHDOG_DESKTOP_STALE_SECONDS = 20
 WATCHDOG_STRIKE_THRESHOLD = 2
@@ -46,6 +49,7 @@ FALLBACK_APP_VERSION = "2.4.0"
 @dataclass(frozen=True)
 class PermissionDefaults:
     seccomp: bool = True
+    strict_seccomp: bool = False
     network: bool = False
     audio: bool = False
     shared_folder: bool = False
@@ -53,6 +57,11 @@ class PermissionDefaults:
     experimental_writable_rootfs: bool = False
     experimental_sudo: bool = False
     clipboard_mode: str = "off"
+    clipboard_max_bytes: int = MAX_CLIPBOARD_TEXT_BYTES
+    pids_max: int = DEFAULT_PIDS_MAX
+    disable_swap: bool = True
+    identity_mask: bool = False
+    quarantine_export: bool = False
 
 
 DEFAULT_PERMISSIONS = PermissionDefaults()
@@ -291,6 +300,59 @@ TRANSLATIONS = {
         "sandbox_error_dialog_no_detail": "Check the session log for more details.",
         "sandbox_error_dialog_log_read_failed": "Could not read the engine log: {error}",
         "close": "Close",
+        "isolation_score_group": "Live Isolation Score & Risk Breakdown",
+        "isolation_score_badge": "Isolation: {score}/100 ({level})",
+        "isolation_level_high": "High",
+        "isolation_level_medium": "Medium",
+        "isolation_level_low": "Low",
+        "isolation_score_subtitle": "Informational only — never blocks any toggle or profile.",
+        "isolation_factor_rootfs": "Isolated RootFS active (host files separated).",
+        "isolation_factor_host_mode": "Host Read-Only mode exposes host /usr apps & libraries (-10).",
+        "isolation_factor_seccomp_on": "Seccomp BPF syscall filter active.",
+        "isolation_factor_seccomp_off": "Seccomp disabled: kernel syscall attack surface expanded (-30).",
+        "isolation_factor_strict_seccomp": "Strict Seccomp active: AF_INET/AF_INET6 blocked including localhost (+4).",
+        "isolation_factor_network": "Host network & abstract Unix sockets shared (-15).",
+        "isolation_factor_audio": "Host audio socket shared; microphone may be reachable (-8).",
+        "isolation_factor_share": "Writable ~/SafeBox-Paylasim folder bound (-12).",
+        "isolation_factor_quarantine": "Controlled quarantine outbox enabled (exported on exit as 0600 non-exec to ~/SafeBox-Karantina) (-4).",
+        "isolation_factor_overlayfs": "Temporary writable system layer (OverlayFS) enabled (-6).",
+        "isolation_factor_sudo": "Experimental sudo (container uid=0 + extra caps) enabled (-15).",
+        "isolation_factor_clip_h2g": "One-way clipboard (Host → Sandbox) enabled (-3).",
+        "isolation_factor_clip_g2h": "Sandbox → Host clipboard can leak/inject text (-10).",
+        "isolation_factor_clip_bi": "Bidirectional clipboard sharing enabled (-12).",
+        "isolation_factor_swap_off": "Cgroup swap disabled (MemorySwapMax=0).",
+        "isolation_factor_swap_on": "Cgroup swap limit disabled; memory may spill to host swap (-4).",
+        "isolation_factor_pids_strict": "Strict fork-bomb limit active (TasksMax={pids}) (+3).",
+        "isolation_factor_pids_default": "Cgroup PID limit active (TasksMax={pids}).",
+        "isolation_factor_pids_high": "Higher PID limit selected (TasksMax={pids}) (-3).",
+        "isolation_factor_identity_mask": "Identity/trace masking active (random hostname, UTC, C.UTF-8) (+3).",
+        "pids_limit": "Process limit (Cgroup pids.max)",
+        "pids_limit_description": "Limits maximum concurrent processes/threads to mitigate fork bombs.",
+        "pids_limit_512": "512 (Strict)",
+        "pids_limit_1536": "1536 (Default)",
+        "pids_limit_2048": "2048 (Dev)",
+        "disable_swap": "Disable cgroup swap (MemorySwapMax=0)",
+        "disable_swap_description": "Prevents sandbox memory from spilling into host swap.",
+        "pids_usage": "Sandbox processes (PIDs)",
+        "strict_seccomp": "Strict Seccomp (block AF_INET/AF_INET6)",
+        "strict_seccomp_description": "When network is off, also blocks IPv4/IPv6 sockets including localhost (127.0.0.1 / ::1). Keeps sudo/Dev syscalls intact.",
+        "strict_seccomp_net_note": "Network is enabled — Strict Seccomp IP socket blocking applies only when network access is off.",
+        "clipboard_size_limit": "Clipboard size limit",
+        "clipboard_size_limit_description": "Maximum plain-text payload transferred per clipboard sync.",
+        "clipboard_size_64k": "64 KiB",
+        "clipboard_size_256k": "256 KiB (Default)",
+        "clipboard_size_1m": "1 MiB",
+        "identity_mask": "Identity / trace masking",
+        "identity_mask_description": "Uses a random per-session hostname (safebox-<hex>), TZ=UTC, and C.UTF-8 locale.",
+        "quarantine_export": "Controlled exit / quarantine folder",
+        "quarantine_export_description": "Mounts /home/safebox/Karantina-Cikis; on exit, exports verified regular files (O_NOFOLLOW, no hardlinks/symlinks/special files, quotas) as 0600 non-exec into ~/SafeBox-Karantina.",
+        "watchdog_event_pids_max": "[WATCHDOG] Cgroup PID limit hit (+{delta}, total: {total}) — fork/process creation blocked.",
+        "watchdog_event_mem_high": "[WATCHDOG] Cgroup memory high threshold hit (+{delta}, total: {total}).",
+        "watchdog_event_mem_max": "[WATCHDOG] Cgroup memory limit reached (+{delta}, total: {total}).",
+        "watchdog_event_mem_oom": "[WATCHDOG] Cgroup OOM event detected (+{delta}, total: {total}).",
+        "watchdog_event_mem_oom_kill": "[WATCHDOG] Cgroup OOM killer terminated a sandbox process (+{delta}, total: {total}).",
+        "watchdog_event_clip_truncated": "[WATCHDOG] Clipboard text ({direction}) exceeded limit ({original} B > {limit} B) and was truncated.",
+        "watchdog_event_clip_sanitized": "[WATCHDOG] Stripped {removed} unsafe control/ANSI/BiDi characters from sandbox clipboard text.",
     },
     "tr": {
         "app_title": "SafeBox",
@@ -525,6 +587,59 @@ TRANSLATIONS = {
         "sandbox_error_dialog_no_detail": "Ayrıntılar için oturum günlüğünü kontrol edin.",
         "sandbox_error_dialog_log_read_failed": "Engine günlüğü okunamadı: {error}",
         "close": "Kapat",
+        "isolation_score_group": "Canlı İzolasyon Skoru ve Risk Açıklaması",
+        "isolation_score_badge": "İzolasyon: {score}/100 ({level})",
+        "isolation_level_high": "Yüksek",
+        "isolation_level_medium": "Orta",
+        "isolation_level_low": "Düşük",
+        "isolation_score_subtitle": "Yalnızca bilgilendirme amaçlıdır — hiçbir anahtarı veya profili kısıtlamaz.",
+        "isolation_factor_rootfs": "Tam İzole RootFS etkin (ana sistem dosyaları ayrık).",
+        "isolation_factor_host_mode": "Ana Sistem Salt-Okunur modu /usr uygulamalarını gösterir (-10).",
+        "isolation_factor_seccomp_on": "Seccomp BPF sistem çağrısı filtresi etkin.",
+        "isolation_factor_seccomp_off": "Seccomp kapalı: çekirdek saldırı yüzeyi genişledi (-30).",
+        "isolation_factor_strict_seccomp": "Ek Sıkı Seccomp etkin: localhost dahil AF_INET/AF_INET6 engelli (+4).",
+        "isolation_factor_network": "Ana sistem ağı ve soyut Unix soketleri paylaşılıyor (-15).",
+        "isolation_factor_audio": "Ana sistem ses soketi paylaşılıyor; mikrofona erişilebilir (-8).",
+        "isolation_factor_share": "Yazılabilir ~/SafeBox-Paylasim klasörü bağlı (-12).",
+        "isolation_factor_quarantine": "Kontrollü çıkış/karantina klasörü etkin (kapanışta 0600/non-exec olarak ~/SafeBox-Karantina altına aktarılır) (-4).",
+        "isolation_factor_overlayfs": "Geçici yazılabilir sistem katmanı (OverlayFS) etkin (-6).",
+        "isolation_factor_sudo": "Deneysel sudo (konteyner uid=0 + ek yetenekler) etkin (-15).",
+        "isolation_factor_clip_h2g": "Tek yönlü pano (Bilgisayar → Sanal Alan) etkin (-3).",
+        "isolation_factor_clip_g2h": "Sanal Alandan Bilgisayara pano sızıntı/enjekte riski taşır (-10).",
+        "isolation_factor_clip_bi": "Çift yönlü pano paylaşımı etkin (-12).",
+        "isolation_factor_swap_off": "Cgroup swap kapalı (MemorySwapMax=0).",
+        "isolation_factor_swap_on": "Cgroup swap sınırı kapalı; bellek ana sistem swap alanına taşabilir (-4).",
+        "isolation_factor_pids_strict": "Sıkı fork-bomb sınırı etkin (TasksMax={pids}) (+3).",
+        "isolation_factor_pids_default": "Cgroup PID sınırı etkin (TasksMax={pids}).",
+        "isolation_factor_pids_high": "Yüksek PID sınırı seçili (TasksMax={pids}) (-3).",
+        "isolation_factor_identity_mask": "Kimlik/iz maskeleme etkin (rastgele hostname, UTC, C.UTF-8) (+3).",
+        "pids_limit": "Süreç sınırı (Cgroup pids.max)",
+        "pids_limit_description": "Fork bomb saldırılarına karşı eşzamanlı süreç/iş parçacığı sayısını sınırlar.",
+        "pids_limit_512": "512 (Sıkı)",
+        "pids_limit_1536": "1536 (Varsayılan)",
+        "pids_limit_2048": "2048 (Geliştirici)",
+        "disable_swap": "Cgroup swap kapat (MemorySwapMax=0)",
+        "disable_swap_description": "Sanal alan belleğinin ana sistem swap alanına yazılmasını engeller.",
+        "pids_usage": "Sanal alan süreç sayısı (PID)",
+        "strict_seccomp": "Ek Sıkı Seccomp (AF_INET/AF_INET6 engeli)",
+        "strict_seccomp_description": "Ağ kapalıyken localhost (127.0.0.1 / ::1) içi iletişim dahil tüm IPv4/IPv6 soketlerini EPERM ile engeller. sudo/Geliştirici çağrıları açık kalır.",
+        "strict_seccomp_net_note": "Ağ erişimi açık — Ek Sıkı Seccomp IP soket engeli yalnızca ağ kapalıyken uygulanır.",
+        "clipboard_size_limit": "Pano boyut sınırı",
+        "clipboard_size_limit_description": "Her pano aktarımında izin verilen en büyük düz metin boyutu.",
+        "clipboard_size_64k": "64 KiB",
+        "clipboard_size_256k": "256 KiB (Varsayılan)",
+        "clipboard_size_1m": "1 MiB",
+        "identity_mask": "Kimlik / iz maskeleme",
+        "identity_mask_description": "Her oturumda rastgele hostname (safebox-<hex>), TZ=UTC ve C.UTF-8 yerel ayarı kullanır.",
+        "quarantine_export": "Kontrollü çıkış / karantina klasörü",
+        "quarantine_export_description": "/home/safebox/Karantina-Cikis klasörünü bağlar; kapanışta yalnızca doğrulanmış normal dosyaları (O_NOFOLLOW, symlink/hardlink/özel dosya reddi, kota) 0600 (çalıştırma bitsiz) olarak ~/SafeBox-Karantina altına aktarır.",
+        "watchdog_event_pids_max": "[WATCHDOG] Cgroup PID sınırı aşıldı (+{delta}, toplam: {total}) — yeni süreç oluşturma engellendi.",
+        "watchdog_event_mem_high": "[WATCHDOG] Cgroup bellek yüksek eşiği aşıldı (+{delta}, toplam: {total}).",
+        "watchdog_event_mem_max": "[WATCHDOG] Cgroup bellek sınırı aşıldı (+{delta}, toplam: {total}).",
+        "watchdog_event_mem_oom": "[WATCHDOG] Cgroup OOM (bellek tükenmesi) olayı algılandı (+{delta}, toplam: {total}).",
+        "watchdog_event_mem_oom_kill": "[WATCHDOG] Cgroup OOM killer bir sanal alan sürecini sonlandırdı (+{delta}, toplam: {total}).",
+        "watchdog_event_clip_truncated": "[WATCHDOG] Pano metni ({direction}) boyut sınırını aştı ({original} B > {limit} B) ve kırpıldı.",
+        "watchdog_event_clip_sanitized": "[WATCHDOG] Sanal alan panosundan {removed} güvensiz kontrol/ANSI/BiDi karakteri temizlendi.",
     },
 }
 
@@ -844,6 +959,155 @@ def profile_index_for_state(
     if network or audio or shared_folder:
         return SECURITY_PROFILES.index("balanced")
     return SECURITY_PROFILES.index("strict")
+
+
+def calculate_isolation_score(
+    *,
+    sandbox_mode="rootfs",
+    seccomp=True,
+    strict_seccomp=False,
+    network=False,
+    audio=False,
+    shared_folder=False,
+    quarantine_export=False,
+    overlayfs=False,
+    experimental_sudo=False,
+    clipboard_mode="off",
+    pids_max=DEFAULT_PIDS_MAX,
+    disable_swap=True,
+    identity_mask=False,
+    language="tr",
+):
+    """Compute a non-blocking 0-100 live isolation score and per-setting explanations."""
+    score = 90
+    factors = []
+
+    def add_factor(kind, delta, key, **kw):
+        factors.append(
+            {
+                "kind": kind,
+                "delta": delta,
+                "key": key,
+                "text": translate(language, key, **kw),
+            }
+        )
+
+    if sandbox_mode == "host":
+        score -= 10
+        add_factor("risk", -10, "isolation_factor_host_mode")
+    else:
+        add_factor("protective", 0, "isolation_factor_rootfs")
+
+    if seccomp:
+        add_factor("protective", 0, "isolation_factor_seccomp_on")
+        if strict_seccomp and not network:
+            score += 4
+            add_factor("protective", 4, "isolation_factor_strict_seccomp")
+    else:
+        score -= 30
+        add_factor("risk", -30, "isolation_factor_seccomp_off")
+
+    if network:
+        score -= 15
+        add_factor("risk", -15, "isolation_factor_network")
+
+    if audio:
+        score -= 8
+        add_factor("risk", -8, "isolation_factor_audio")
+
+    if shared_folder:
+        score -= 12
+        add_factor("risk", -12, "isolation_factor_share")
+
+    if quarantine_export:
+        score -= 4
+        add_factor("risk", -4, "isolation_factor_quarantine")
+
+    if overlayfs:
+        score -= 6
+        add_factor("risk", -6, "isolation_factor_overlayfs")
+
+    if experimental_sudo:
+        score -= 15
+        add_factor("risk", -15, "isolation_factor_sudo")
+
+    if clipboard_mode == "host_to_guest":
+        score -= 3
+        add_factor("risk", -3, "isolation_factor_clip_h2g")
+    elif clipboard_mode == "guest_to_host":
+        score -= 10
+        add_factor("risk", -10, "isolation_factor_clip_g2h")
+    elif clipboard_mode == "bidirectional":
+        score -= 12
+        add_factor("risk", -12, "isolation_factor_clip_bi")
+
+    if disable_swap:
+        add_factor("protective", 0, "isolation_factor_swap_off")
+    else:
+        score -= 4
+        add_factor("risk", -4, "isolation_factor_swap_on")
+
+    try:
+        pids_val = int(pids_max)
+    except (TypeError, ValueError):
+        pids_val = DEFAULT_PIDS_MAX
+    if pids_val <= 512:
+        score += 3
+        add_factor("protective", 3, "isolation_factor_pids_strict", pids=pids_val)
+    elif pids_val > DEFAULT_PIDS_MAX:
+        score -= 3
+        add_factor("risk", -3, "isolation_factor_pids_high", pids=pids_val)
+    else:
+        add_factor("protective", 0, "isolation_factor_pids_default", pids=pids_val)
+
+    if identity_mask:
+        score += 3
+        add_factor("protective", 3, "isolation_factor_identity_mask")
+
+    score = max(0, min(100, score))
+    if score >= 80:
+        level = "high"
+    elif score >= 50:
+        level = "medium"
+    else:
+        level = "low"
+    level_label = translate(language, f"isolation_level_{level}")
+    return {
+        "score": score,
+        "level": level,
+        "level_label": level_label,
+        "badge_text": translate(
+            language, "isolation_score_badge", score=score, level=level_label
+        ),
+        "factors": factors,
+    }
+
+
+_CGROUP_EVENT_FIELDS = (
+    ("pids_events_max", "watchdog_event_pids_max"),
+    ("memory_events_high", "watchdog_event_mem_high"),
+    ("memory_events_max", "watchdog_event_mem_max"),
+    ("memory_events_oom", "watchdog_event_mem_oom"),
+    ("memory_events_oom_kill", "watchdog_event_mem_oom_kill"),
+)
+
+
+def detect_cgroup_event_deltas(status, previous_counters=None):
+    """Compare cgroup v2 event counters from status JSON and return (updated_counters, new_events)."""
+    if not isinstance(status, dict) or not status.get("running"):
+        return {}, []
+    prev = dict(previous_counters) if isinstance(previous_counters, dict) else {}
+    updated = dict(prev)
+    events = []
+    for field, message_key in _CGROUP_EVENT_FIELDS:
+        val = status.get(field)
+        if type(val) is not int or val < 0:
+            continue
+        old = prev.get(field, 0)
+        if val > old:
+            events.append((message_key, val - old, val))
+        updated[field] = val
+    return updated, events
 
 
 def _watchdog_thresholds(status):
@@ -1292,6 +1556,7 @@ class TextClipboardBridge:
         tool_path=None,
         poll_interval=0.5,
         max_bytes=MAX_CLIPBOARD_TEXT_BYTES,
+        on_event=None,
     ):
         self.mode = mode if mode in CLIPBOARD_MODES else "off"
         self.guest_display = guest_display
@@ -1304,11 +1569,20 @@ class TextClipboardBridge:
             self.tool_name, self.tool_path = detect_clipboard_tool()
         self.poll_interval = max(0.1, float(poll_interval))
         self.max_bytes = max_bytes
+        self.on_event = on_event
         self._stop_event = threading.Event()
         self._thread = None
         self._last_host = None
         self._last_guest = None
         self._writer_procs = {}
+
+    def _emit_event(self, event_key, payload):
+        cb = self.on_event
+        if callable(cb):
+            try:
+                cb(event_key, payload)
+            except Exception:
+                pass
 
     def _build_env(self, display, xauthority):
         env = os.environ.copy()
@@ -1359,9 +1633,24 @@ class TextClipboardBridge:
             return None
         if res.returncode != 0:
             return None
+        original_len = len(res.stdout)
         raw = res.stdout[: self.max_bytes]
+        if original_len > self.max_bytes:
+            direction = (
+                "host→sandbox" if display == self.host_display else "sandbox→host"
+            )
+            self._emit_event(
+                "watchdog_event_clip_truncated",
+                {
+                    "direction": direction,
+                    "original": original_len,
+                    "limit": self.max_bytes,
+                },
+            )
         try:
-            return raw.decode("utf-8")
+            return raw.decode(
+                "utf-8", errors="ignore" if original_len > self.max_bytes else "strict"
+            )
         except UnicodeDecodeError:
             return None
 
@@ -1421,6 +1710,11 @@ class TextClipboardBridge:
             if guest_text is not None and guest_text != self._last_guest:
                 self._last_guest = guest_text
                 sanitized = sanitize_guest_clipboard_text(guest_text)
+                if sanitized != guest_text:
+                    self._emit_event(
+                        "watchdog_event_clip_sanitized",
+                        {"removed": max(1, len(guest_text) - len(sanitized))},
+                    )
                 if sanitized != self._last_host:
                     if self._write_text(self.host_display, self.host_xauthority, sanitized):
                         self._last_host = sanitized

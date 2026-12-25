@@ -30,14 +30,22 @@ const X_OK: i32 = 1;
 const F_DUPFD: i32 = 0;
 const F_GETFD: i32 = 1;
 const F_SETFD: i32 = 2;
+const F_DUPFD_CLOEXEC: i32 = 1030;
 const FD_CLOEXEC: i32 = 1;
 const SIGINT_NUM: i32 = 2;
 const SIGKILL_NUM: i32 = 9;
 const SIGTERM_NUM: i32 = 15;
 const PR_SET_PDEATHSIG: i32 = 1;
+const RLIMIT_CORE: i32 = 4;
 const SIG_ERR: usize = usize::MAX;
+pub const O_RDONLY: i32 = 0;
+pub const O_WRONLY: i32 = 1;
+pub const O_CREAT: i32 = 0o100;
+pub const O_EXCL: i32 = 0o200;
 pub const O_NONBLOCK: i32 = 0o4000;
 pub const O_CLOEXEC: i32 = 0o2000000;
+pub const AT_FDCWD: i32 = -100;
+pub const AT_REMOVEDIR: i32 = 0x200;
 pub const CLONE_NEWUSER: i32 = 0x1000_0000;
 #[cfg(target_arch = "aarch64")]
 pub const O_DIRECTORY: i32 = 0o40000;
@@ -82,6 +90,12 @@ struct Statvfs {
     __f_spare: [i32; 6],
 }
 
+#[repr(C)]
+struct Rlimit {
+    rlim_cur: u64,
+    rlim_max: u64,
+}
+
 extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
     fn access(pathname: *const u8, mode: i32) -> i32;
@@ -101,12 +115,33 @@ extern "C" {
     fn setresgid(rgid: u32, egid: u32, sgid: u32) -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+    fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
+    #[cfg(test)]
+    fn getrlimit(resource: i32, rlim: *mut Rlimit) -> i32;
     fn getppid() -> i32;
     fn signal(signum: i32, handler: usize) -> usize;
     fn time(tloc: *mut isize) -> isize;
     fn localtime_r(timep: *const isize, result: *mut Tm) -> *mut Tm;
+    fn gmtime_r(timep: *const isize, result: *mut Tm) -> *mut Tm;
+    fn openat(dirfd: i32, pathname: *const u8, flags: i32, ...) -> i32;
+    fn mkdirat(dirfd: i32, pathname: *const u8, mode: u32) -> i32;
+    fn unlinkat(dirfd: i32, pathname: *const u8, flags: i32) -> i32;
+    fn fchmod(fd: i32, mode: u32) -> i32;
+    fn fdopendir(fd: i32) -> *mut std::ffi::c_void;
+    fn readdir(dirp: *mut std::ffi::c_void) -> *const LinuxDirent;
+    fn closedir(dirp: *mut std::ffi::c_void) -> i32;
     #[cfg(target_pointer_width = "64")]
     fn statvfs(path: *const u8, buf: *mut Statvfs) -> i32;
+}
+
+/// 64-bit Linux `struct dirent` layout (x86_64 and aarch64 glibc/musl).
+#[repr(C)]
+struct LinuxDirent {
+    d_ino: u64,
+    d_off: i64,
+    d_reclen: u16,
+    d_type: u8,
+    d_name: [u8; 256],
 }
 
 /// Returns free unprivileged disk space in bytes on the filesystem containing `path`.
@@ -298,6 +333,32 @@ pub fn set_pdeathsig_sigkill(expected_ppid: i32) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Sets both soft and hard `RLIMIT_CORE` to 0 so sandboxed processes cannot write core dumps.
+pub fn disable_core_dumps() -> io::Result<()> {
+    let zero = Rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { setrlimit(RLIMIT_CORE, &zero as *const Rlimit) } != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub fn get_core_dump_limit() -> io::Result<(u64, u64)> {
+    let mut lim = Rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { getrlimit(RLIMIT_CORE, &mut lim as *mut Rlimit) } != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok((lim.rlim_cur, lim.rlim_max))
+    }
 }
 
 pub fn write_fd_byte(fd: RawFd, byte: u8) -> io::Result<()> {
@@ -889,6 +950,118 @@ pub fn formatted_timestamp() -> String {
     }
 }
 
+pub fn formatted_utc_timestamp_compact() -> String {
+    unsafe {
+        let mut now: isize = 0;
+        time(&mut now);
+        let mut tm = Tm {
+            tm_sec: 0,
+            tm_min: 0,
+            tm_hour: 0,
+            tm_mday: 0,
+            tm_mon: 0,
+            tm_year: 0,
+            tm_wday: 0,
+            tm_yday: 0,
+            tm_isdst: 0,
+            tm_gmtoff: 0,
+            tm_zone: std::ptr::null(),
+        };
+        if gmtime_r(&now, &mut tm).is_null() {
+            return format!("{now}");
+        }
+        format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}Z",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    }
+}
+
+pub fn openat_file(
+    dirfd: RawFd,
+    name: &std::ffi::OsStr,
+    flags: i32,
+    mode: u32,
+) -> io::Result<File> {
+    use std::os::unix::io::FromRawFd;
+    let cstr = CString::new(name.as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let fd = unsafe { openat(dirfd, cstr.as_ptr().cast::<u8>(), flags, mode) };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
+pub fn mkdirat_dir(dirfd: RawFd, name: &std::ffi::OsStr, mode: u32) -> io::Result<()> {
+    let cstr = CString::new(name.as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    if unsafe { mkdirat(dirfd, cstr.as_ptr().cast::<u8>(), mode) } != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn unlinkat_entry(dirfd: RawFd, name: &std::ffi::OsStr, flags: i32) -> io::Result<()> {
+    let cstr = CString::new(name.as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    if unsafe { unlinkat(dirfd, cstr.as_ptr().cast::<u8>(), flags) } != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn fchmod_fd(fd: RawFd, mode: u32) -> io::Result<()> {
+    if unsafe { fchmod(fd, mode) } != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Reads all non-`.`/`..` entry names from an already-opened directory fd without closing `dirfd`.
+pub fn list_dir_entries_fd(dirfd: RawFd) -> io::Result<Vec<std::ffi::OsString>> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let dup_fd = unsafe { fcntl(dirfd, F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let dirp = unsafe { fdopendir(dup_fd) };
+    if dirp.is_null() {
+        let err = io::Error::last_os_error();
+        close_fd(dup_fd);
+        return Err(err);
+    }
+    let mut entries = Vec::new();
+    loop {
+        let ent = unsafe { readdir(dirp) };
+        if ent.is_null() {
+            break;
+        }
+        let name_ptr = unsafe { (*ent).d_name.as_ptr() };
+        let cstr = unsafe { std::ffi::CStr::from_ptr(name_ptr.cast::<std::ffi::c_char>()) };
+        let bytes = cstr.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        entries.push(OsString::from_vec(bytes.to_vec()));
+    }
+    unsafe {
+        let _ = closedir(dirp);
+    }
+    Ok(entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1032,5 +1205,21 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn disable_core_dumps_zeroes_soft_and_hard_rlimit_core_in_child() {
+        let pid = fork_process().expect("fork succeeds");
+        if pid == 0 {
+            if disable_core_dumps().is_err() {
+                std::process::exit(2);
+            }
+            match get_core_dump_limit() {
+                Ok((0, 0)) => std::process::exit(0),
+                _ => std::process::exit(3),
+            }
+        }
+        let code = wait_child_exit_code(pid).expect("waitpid succeeds");
+        assert_eq!(code, 0, "expected child RLIMIT_CORE soft+hard == (0, 0)");
     }
 }

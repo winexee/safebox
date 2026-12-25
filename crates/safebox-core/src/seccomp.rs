@@ -38,6 +38,13 @@ const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 const SYSCALL_SKIP_NR: u32 = 0xFFFF_FFFF;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SeccompOptions {
+    /// When true (opt-in strict Seccomp with network disabled), also deny AF_INET and AF_INET6
+    /// sockets with EPERM (including loopback 127.0.0.1 / ::1).
+    pub block_inet_sockets: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetArch {
     X86_64,
@@ -248,7 +255,15 @@ impl SockFilter {
     }
 }
 
+#[cfg(test)]
 pub fn build_bpf_for_arch(arch: TargetArch) -> Result<Vec<u8>, String> {
+    build_bpf_for_arch_with_options(arch, SeccompOptions::default())
+}
+
+pub fn build_bpf_for_arch_with_options(
+    arch: TargetArch,
+    opts: SeccompOptions,
+) -> Result<Vec<u8>, String> {
     let denied = arch.denied_syscalls();
     if denied.len() > 245 {
         return Err("Too many syscalls for single-byte BPF jump offsets".into());
@@ -269,8 +284,9 @@ pub fn build_bpf_for_arch(arch: TargetArch) -> Result<Vec<u8>, String> {
     // clone3's flags are behind a userspace pointer, so ENOSYS deliberately
     // asks libc to use the inspectable clone fallback.
     // Block terminal injection ioctls (TIOCSTI / TIOCLINUX) with EPERM.
-    // Restrict socket() domains to AF_UNIX, AF_INET, AF_INET6, and AF_NETLINK.
-    let special_insns = [
+    // Restrict socket() domains to AF_UNIX, AF_INET, AF_INET6, and AF_NETLINK
+    // (or AF_UNIX and AF_NETLINK only when opts.block_inet_sockets is enabled).
+    let mut special_insns = vec![
         SockFilter::new(BPF_JMP_JEQ_K, 0, 4, arch.clone_syscall()),
         SockFilter::new(BPF_LD_W_ABS, 0, 0, SECCOMP_DATA_ARGS_OFFSET),
         SockFilter::new(BPF_JMP_JSET_K, 0, 1, CLONE_NAMESPACE_FLAGS),
@@ -284,15 +300,28 @@ pub fn build_bpf_for_arch(arch: TargetArch) -> Result<Vec<u8>, String> {
         SockFilter::new(BPF_JMP_JEQ_K, 0, 1, IOCTL_TIOCLINUX),
         SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ERRNO_EPERM),
         SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ALLOW),
-        SockFilter::new(BPF_JMP_JEQ_K, 0, 7, arch.socket_syscall()),
-        SockFilter::new(BPF_LD_W_ABS, 0, 0, SECCOMP_DATA_ARGS_OFFSET),
-        SockFilter::new(BPF_JMP_JEQ_K, 4, 0, AF_UNIX),
-        SockFilter::new(BPF_JMP_JEQ_K, 3, 0, AF_INET),
-        SockFilter::new(BPF_JMP_JEQ_K, 2, 0, AF_INET6),
-        SockFilter::new(BPF_JMP_JEQ_K, 1, 0, AF_NETLINK),
-        SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ERRNO_EPERM),
-        SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ALLOW),
     ];
+    if opts.block_inet_sockets {
+        special_insns.extend_from_slice(&[
+            SockFilter::new(BPF_JMP_JEQ_K, 0, 5, arch.socket_syscall()),
+            SockFilter::new(BPF_LD_W_ABS, 0, 0, SECCOMP_DATA_ARGS_OFFSET),
+            SockFilter::new(BPF_JMP_JEQ_K, 2, 0, AF_UNIX),
+            SockFilter::new(BPF_JMP_JEQ_K, 1, 0, AF_NETLINK),
+            SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ERRNO_EPERM),
+            SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ALLOW),
+        ]);
+    } else {
+        special_insns.extend_from_slice(&[
+            SockFilter::new(BPF_JMP_JEQ_K, 0, 7, arch.socket_syscall()),
+            SockFilter::new(BPF_LD_W_ABS, 0, 0, SECCOMP_DATA_ARGS_OFFSET),
+            SockFilter::new(BPF_JMP_JEQ_K, 4, 0, AF_UNIX),
+            SockFilter::new(BPF_JMP_JEQ_K, 3, 0, AF_INET),
+            SockFilter::new(BPF_JMP_JEQ_K, 2, 0, AF_INET6),
+            SockFilter::new(BPF_JMP_JEQ_K, 1, 0, AF_NETLINK),
+            SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ERRNO_EPERM),
+            SockFilter::new(BPF_RET_K, 0, 0, SCMP_ACT_ALLOW),
+        ]);
+    }
 
     if arch == TargetArch::X86_64 {
         // Allow the syscall-skip sentinel and block the x32 ABI.
@@ -332,9 +361,17 @@ pub fn build_bpf_for_arch(arch: TargetArch) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+#[cfg(test)]
 pub fn write_current_arch_bpf(output_path: &Path) -> Result<(), String> {
+    write_current_arch_bpf_with_options(output_path, SeccompOptions::default())
+}
+
+pub fn write_current_arch_bpf_with_options(
+    output_path: &Path,
+    opts: SeccompOptions,
+) -> Result<(), String> {
     let arch = TargetArch::current()?;
-    let bytes = build_bpf_for_arch(arch)?;
+    let bytes = build_bpf_for_arch_with_options(arch, opts)?;
     let parent = output_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -739,5 +776,49 @@ mod tests {
         assert!(write_current_arch_bpf(&bpf_path).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn strict_seccomp_blocks_inet_sockets_while_keeping_unix_netlink_and_sudo_syscalls() {
+        for arch in [TargetArch::X86_64, TargetArch::Aarch64] {
+            let bytes = build_bpf_for_arch_with_options(
+                arch,
+                SeccompOptions {
+                    block_inet_sockets: true,
+                },
+            )
+            .expect("valid strict bpf");
+            let insns = decode_insns(&bytes);
+            let audit = arch.audit_arch();
+            let sock_nr = arch.socket_syscall();
+
+            // AF_UNIX and AF_NETLINK remain allowed
+            assert_eq!(eval_bpf(&insns, audit, sock_nr, AF_UNIX, 0), SCMP_ACT_ALLOW);
+            assert_eq!(
+                eval_bpf(&insns, audit, sock_nr, AF_NETLINK, 0),
+                SCMP_ACT_ALLOW
+            );
+            // AF_INET and AF_INET6 are denied with EPERM (including localhost/127.0.0.1)
+            assert_eq!(
+                eval_bpf(&insns, audit, sock_nr, AF_INET, 0),
+                SCMP_ACT_ERRNO_EPERM
+            );
+            assert_eq!(
+                eval_bpf(&insns, audit, sock_nr, AF_INET6, 0),
+                SCMP_ACT_ERRNO_EPERM
+            );
+            // setuid/setgid/chown remain allowed for experimental_sudo / Dev profile
+            let sudo_syscalls: &[u32] = match arch {
+                TargetArch::X86_64 => &[92, 105, 106, 117, 119], // chown, setuid, setgid, setresuid, setresgid
+                TargetArch::Aarch64 => &[54, 144, 146, 147, 149], // fchownat, setgid, setuid, setresuid, setresgid
+            };
+            for &nr in sudo_syscalls {
+                assert_eq!(
+                    eval_bpf(&insns, audit, nr, 0, 0),
+                    SCMP_ACT_ALLOW,
+                    "syscall {nr} must remain allowed in strict seccomp"
+                );
+            }
+        }
     }
 }

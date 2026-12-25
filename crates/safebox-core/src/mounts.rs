@@ -4,7 +4,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::{RuntimePaths, SandboxConfig, SandboxMode};
+use crate::config::{RuntimePaths, SandboxConfig, SandboxMode, DEFAULT_HOSTNAME};
 use crate::import_file::validate_import_filename;
 use crate::lifecycle::EngineLog;
 use crate::sys;
@@ -326,10 +326,22 @@ pub(crate) fn build_bwrap_args(
     build_bwrap_args_with_features(cfg, paths, disp, BwrapFeatures::default(), log)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_bwrap_args_with_features(
     cfg: &SandboxConfig,
     paths: &RuntimePaths,
     disp: &str,
+    features: BwrapFeatures,
+    log: &mut Option<EngineLog>,
+) -> Result<Vec<String>, String> {
+    build_bwrap_args_with_hostname(cfg, paths, disp, DEFAULT_HOSTNAME, features, log)
+}
+
+pub(crate) fn build_bwrap_args_with_hostname(
+    cfg: &SandboxConfig,
+    paths: &RuntimePaths,
+    disp: &str,
+    guest_hostname: &str,
     features: BwrapFeatures,
     log: &mut Option<EngineLog>,
 ) -> Result<Vec<String>, String> {
@@ -386,7 +398,7 @@ pub(crate) fn build_bwrap_args_with_features(
         "--cap-drop".into(),
         "ALL".into(),
         "--hostname".into(),
-        "safebox-sandbox".into(),
+        guest_hostname.to_string(),
     ]);
 
     if features.multi_uid {
@@ -468,25 +480,27 @@ pub(crate) fn build_bwrap_args_with_features(
                     "hosts",
                 ]
             };
+            let use_mock_host_files = cfg.identity_mask || guest_hostname != DEFAULT_HOSTNAME;
             for &f in guest_etc_files {
                 reject_if_rootfs_symlink(&cfg.rootfs.join("etc").join(f), f)?;
-                push_bind(
-                    &mut args,
-                    "--ro-bind",
-                    &cfg.share_dir.join("guest-etc").join(f),
-                    &format!("/etc/{f}"),
-                );
+                let src = if use_mock_host_files && matches!(f, "hostname" | "hosts") {
+                    paths.etc_mock_dir.join(f)
+                } else {
+                    cfg.share_dir.join("guest-etc").join(f)
+                };
+                push_bind(&mut args, "--ro-bind", &src, &format!("/etc/{f}"));
             }
         }
         SandboxMode::Host => {
             args.extend(build_host_mount_args(Path::new("/"), cfg.net)?);
+            let use_mock_host_files = cfg.identity_mask || guest_hostname != DEFAULT_HOSTNAME;
             for f in ["passwd", "group", "nsswitch.conf", "hostname", "hosts"] {
-                push_bind(
-                    &mut args,
-                    "--ro-bind",
-                    &cfg.share_dir.join("guest-etc").join(f),
-                    &format!("/etc/{f}"),
-                );
+                let src = if use_mock_host_files && matches!(f, "hostname" | "hosts") {
+                    paths.etc_mock_dir.join(f)
+                } else {
+                    cfg.share_dir.join("guest-etc").join(f)
+                };
+                push_bind(&mut args, "--ro-bind", &src, &format!("/etc/{f}"));
             }
         }
     }
@@ -671,30 +685,41 @@ pub(crate) fn build_bwrap_args_with_features(
         args.extend(["--setenv".into(), "SAFEBOX_MULTI_UID".into(), "1".into()]);
     }
 
-    let host_locale = env::var("LC_ALL")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            env::var("LC_MESSAGES")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
-        .or_else(|| env::var("LANG").ok().filter(|v| !v.trim().is_empty()));
-    let forwarded_lang = resolve_guest_lang(
-        env::var("SAFEBOX_LANG").ok().as_deref(),
-        host_locale.as_deref(),
-    );
-    if let Some(lang) = forwarded_lang.as_deref() {
-        args.extend(["--setenv".into(), "SAFEBOX_LANG".into(), lang.into()]);
-    }
-    if let Some(layout) = resolve_guest_kb_layout(
-        env::var("SAFEBOX_KB_LAYOUT").ok().as_deref(),
-        forwarded_lang.as_deref(),
-    ) {
-        args.extend(["--setenv".into(), "SAFEBOX_KB_LAYOUT".into(), layout]);
-    }
-    if let Some(timezone) = resolve_guest_timezone(env::var("TZ").ok().as_deref()) {
-        args.extend(["--setenv".into(), "TZ".into(), timezone]);
+    if cfg.identity_mask {
+        args.extend([
+            "--setenv".into(),
+            "SAFEBOX_LANG".into(),
+            "C.UTF-8".into(),
+            "--setenv".into(),
+            "TZ".into(),
+            "UTC".into(),
+        ]);
+    } else {
+        let host_locale = env::var("LC_ALL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                env::var("LC_MESSAGES")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .or_else(|| env::var("LANG").ok().filter(|v| !v.trim().is_empty()));
+        let forwarded_lang = resolve_guest_lang(
+            env::var("SAFEBOX_LANG").ok().as_deref(),
+            host_locale.as_deref(),
+        );
+        if let Some(lang) = forwarded_lang.as_deref() {
+            args.extend(["--setenv".into(), "SAFEBOX_LANG".into(), lang.into()]);
+        }
+        if let Some(layout) = resolve_guest_kb_layout(
+            env::var("SAFEBOX_KB_LAYOUT").ok().as_deref(),
+            forwarded_lang.as_deref(),
+        ) {
+            args.extend(["--setenv".into(), "SAFEBOX_KB_LAYOUT".into(), layout]);
+        }
+        if let Some(timezone) = resolve_guest_timezone(env::var("TZ").ok().as_deref()) {
+            args.extend(["--setenv".into(), "TZ".into(), timezone]);
+        }
     }
 
     push_bind(
@@ -874,6 +899,20 @@ pub(crate) fn build_bwrap_args_with_features(
         emit("[UYARI] Yazılabilir paylaşım yalnızca RootFS modunda kullanılabilir.");
     } else {
         emit("[BİLGİ] Paylaşım klasörü kapalı.");
+    }
+
+    if cfg.quarantine_export {
+        args.extend([
+            "--dir".into(),
+            "/home/safebox/Karantina-Cikis".into(),
+            "--bind".into(),
+            paths.quarantine_staging_dir.to_string_lossy().into_owned(),
+            "/home/safebox/Karantina-Cikis".into(),
+            "--setenv".into(),
+            "SAFEBOX_QUARANTINE_EXPORT".into(),
+            "1".into(),
+        ]);
+        emit("[BİLGİ] Kontrollü çıkış/karantina klasörü bağlandı: /home/safebox/Karantina-Cikis (kapanışta 0600/non-exec olarak ~/SafeBox-Karantina altına aktarılacak).");
     }
 
     let disp_num = disp.strip_prefix(':').unwrap_or(disp);
@@ -1098,6 +1137,11 @@ mod tests {
             import_file: None,
             experimental_writable: false,
             experimental_sudo: false,
+            pids_max: crate::config::DEFAULT_PIDS_MAX,
+            disable_swap: true,
+            strict_seccomp: false,
+            identity_mask: false,
+            quarantine_export: false,
         };
         let mut log = None;
         let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();
@@ -1165,6 +1209,11 @@ mod tests {
             import_file: None,
             experimental_writable: false,
             experimental_sudo: false,
+            pids_max: crate::config::DEFAULT_PIDS_MAX,
+            disable_swap: true,
+            strict_seccomp: false,
+            identity_mask: false,
+            quarantine_export: false,
         };
         let mut log = None;
         let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();
@@ -1520,6 +1569,11 @@ mod tests {
             import_file: None,
             experimental_writable: false,
             experimental_sudo: false,
+            pids_max: crate::config::DEFAULT_PIDS_MAX,
+            disable_swap: true,
+            strict_seccomp: false,
+            identity_mask: false,
+            quarantine_export: false,
         };
         let mut log = None;
         let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();
@@ -1602,6 +1656,11 @@ mod tests {
             import_file: None,
             experimental_writable: false,
             experimental_sudo: false,
+            pids_max: crate::config::DEFAULT_PIDS_MAX,
+            disable_swap: true,
+            strict_seccomp: false,
+            identity_mask: false,
+            quarantine_export: false,
         };
         let mut log = None;
         let err = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap_err();
@@ -1705,6 +1764,11 @@ mod tests {
             import_file: None,
             experimental_writable: false,
             experimental_sudo: false,
+            pids_max: crate::config::DEFAULT_PIDS_MAX,
+            disable_swap: true,
+            strict_seccomp: false,
+            identity_mask: false,
+            quarantine_export: false,
         };
 
         let prev_home = env::var_os("HOME");
@@ -1746,6 +1810,11 @@ mod tests {
             import_file: None,
             experimental_writable: false,
             experimental_sudo: false,
+            pids_max: crate::config::DEFAULT_PIDS_MAX,
+            disable_swap: true,
+            strict_seccomp: false,
+            identity_mask: false,
+            quarantine_export: false,
         };
         let mut log = None;
         let default_args = build_bwrap_args(&default_cfg, &paths, ":10", &mut log).unwrap();
@@ -1934,6 +2003,11 @@ mod tests {
             import_file: None,
             experimental_writable: false,
             experimental_sudo: false,
+            pids_max: crate::config::DEFAULT_PIDS_MAX,
+            disable_swap: true,
+            strict_seccomp: false,
+            identity_mask: false,
+            quarantine_export: false,
         };
         let mut balanced_cfg = strict_cfg.clone();
         balanced_cfg.net = true;
@@ -2085,6 +2159,72 @@ mod tests {
             Some("Europe/Istanbul".into())
         );
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn identity_mask_uses_dynamic_hostname_mock_hosts_utc_and_c_utf8() {
+        let tmp = std::env::temp_dir().join(format!("safebox_id_mask_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(rootfs.join("etc")).unwrap();
+        let share_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../usr/share/safebox")
+            .canonicalize()
+            .unwrap();
+        let paths = RuntimePaths::for_test_base(&tmp);
+        let cfg = SandboxConfig {
+            mode: SandboxMode::Rootfs,
+            desktop: DesktopEnvironment::Xfce,
+            ram_gb: 2,
+            cpu_cores: 2,
+            resolution: "1280x720".into(),
+            share_folder: false,
+            audio: false,
+            net: false,
+            seccomp: true,
+            rootfs,
+            share_dir,
+            import_file: None,
+            experimental_writable: false,
+            experimental_sudo: false,
+            pids_max: crate::config::DEFAULT_PIDS_MAX,
+            disable_swap: true,
+            strict_seccomp: false,
+            identity_mask: true,
+            quarantine_export: false,
+        };
+        let mut log = None;
+        let args = build_bwrap_args_with_hostname(
+            &cfg,
+            &paths,
+            ":10",
+            "safebox-a1b2c3d4",
+            BwrapFeatures::default(),
+            &mut log,
+        )
+        .unwrap();
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--hostname", "safebox-a1b2c3d4"]));
+        assert!(args.windows(3).any(|w| {
+            w == [
+                "--ro-bind",
+                paths.etc_mock_dir.join("hostname").to_str().unwrap(),
+                "/etc/hostname",
+            ]
+        }));
+        assert!(args.windows(3).any(|w| {
+            w == [
+                "--ro-bind",
+                paths.etc_mock_dir.join("hosts").to_str().unwrap(),
+                "/etc/hosts",
+            ]
+        }));
+        assert!(args.windows(3).any(|w| w == ["--setenv", "TZ", "UTC"]));
+        assert!(args
+            .windows(3)
+            .any(|w| w == ["--setenv", "SAFEBOX_LANG", "C.UTF-8"]));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

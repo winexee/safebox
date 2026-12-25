@@ -306,6 +306,11 @@ mod tests {
             import_file: Some(source.clone()),
             experimental_writable: false,
             experimental_sudo: false,
+            pids_max: crate::config::DEFAULT_PIDS_MAX,
+            disable_swap: true,
+            strict_seccomp: false,
+            identity_mask: false,
+            quarantine_export: false,
         };
         let mut log = None;
         let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();

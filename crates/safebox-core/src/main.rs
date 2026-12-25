@@ -5,6 +5,7 @@ mod import_file;
 mod lifecycle;
 mod mock;
 mod mounts;
+mod quarantine;
 mod seccomp;
 mod sys;
 mod telemetry;
@@ -31,6 +32,12 @@ fn print_help() {
          \x20 --import-file <yol> Tek bir dosyanın salt okunur, geçici kopyasını aktar (en fazla 256 MiB)\n\
          \x20 --experimental-writable Geçici yazılabilir sistem katmanı (OverlayFS, yalnızca rootfs modu, kapanınca sıfırlanır)\n\
          \x20 --experimental-sudo Deneysel yükseltilmiş yetki / uid=0 (yalnızca rootfs modu)\n\
+         \x20 --pids-max <N>      Cgroup v2 süreç sınırı (64-65536, varsayılan: 1536)\n\
+         \x20 --disable-swap      Cgroup v2 swap kullanımını kapat (MemorySwapMax=0, varsayılan)\n\
+         \x20 --allow-swap        Cgroup v2 swap kısıtını kaldır\n\
+         \x20 --strict-seccomp    Ağ kapalıyken AF_INET/AF_INET6 (localhost dahil) soketlerini de engelle\n\
+         \x20 --identity-mask     Rastgele hostname (safebox-<hex>), TZ=UTC ve C.UTF-8 uygula\n\
+         \x20 --quarantine-export Kontrollü çıkış/karantina klasörü (/home/safebox/Karantina-Cikis -> ~/SafeBox-Karantina, 0600/non-exec)\n\
          \x20 --rootfs <YOL>      Varsayılan /var/lib/safebox/rootfs yerine özel RootFS yolu kullan (test amaçlı)\n\
          \x20 --share-dir <YOL>   Varsayılan paylaşım/varlık dizini yerine özel dizin kullan\n\
          \x20 -h, --help          Yardım metnini göster\n\

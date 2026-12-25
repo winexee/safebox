@@ -7,6 +7,10 @@ use crate::sys;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_ROOTFS: &str = "/var/lib/safebox/rootfs";
+pub const DEFAULT_HOSTNAME: &str = "safebox-sandbox";
+pub const DEFAULT_PIDS_MAX: u32 = 1536;
+pub const MIN_PIDS_MAX: u32 = 64;
+pub const MAX_PIDS_MAX: u32 = 65536;
 pub const SQUASHFS_FILENAME: &str = "rootfs.squashfs";
 pub const MAX_IMPORT_FILE_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 pub const IMPORT_FREE_SPACE_HEADROOM_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
@@ -92,6 +96,11 @@ pub struct SandboxConfig {
     pub import_file: Option<PathBuf>,
     pub experimental_writable: bool,
     pub experimental_sudo: bool,
+    pub pids_max: u32,
+    pub disable_swap: bool,
+    pub strict_seccomp: bool,
+    pub identity_mask: bool,
+    pub quarantine_export: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,6 +296,7 @@ pub struct RuntimePaths {
     pub desktop_heartbeat: PathBuf,
     pub imported_file: PathBuf,
     pub imported_file_tmp: PathBuf,
+    pub quarantine_staging_dir: PathBuf,
 }
 
 impl RuntimePaths {
@@ -325,6 +335,7 @@ impl RuntimePaths {
         let desktop_heartbeat = runtime_dir.join("safebox-desktop-heartbeat");
         let imported_file = runtime_dir.join("safebox-imported-file");
         let imported_file_tmp = runtime_dir.join(".safebox-imported-file.tmp");
+        let quarantine_staging_dir = runtime_dir.join("quarantine-staging");
 
         Self {
             log_dir,
@@ -346,6 +357,7 @@ impl RuntimePaths {
             desktop_heartbeat,
             imported_file,
             imported_file_tmp,
+            quarantine_staging_dir,
         }
     }
 
@@ -371,6 +383,7 @@ impl RuntimePaths {
             desktop_heartbeat: runtime_dir.join("safebox-desktop-heartbeat"),
             imported_file: runtime_dir.join("safebox-imported-file"),
             imported_file_tmp: runtime_dir.join(".safebox-imported-file.tmp"),
+            quarantine_staging_dir: runtime_dir.join("quarantine-staging"),
             runtime_dir,
         }
     }
@@ -459,6 +472,46 @@ where
             ));
         }
     };
+    let mut pids_max = match env::var("SAFEBOX_PIDS_MAX").ok().as_deref() {
+        None | Some("") => DEFAULT_PIDS_MAX,
+        Some(raw) => parse_pids_max(raw)?,
+    };
+    let mut disable_swap = match env::var("SAFEBOX_DISABLE_SWAP").ok().as_deref() {
+        None | Some("") | Some("1") => true,
+        Some("0") => false,
+        Some(other) => {
+            return Err(format!(
+                "[HATA] Geçersiz SAFEBOX_DISABLE_SWAP değeri: {other} (0 veya 1 olmalı)"
+            ));
+        }
+    };
+    let mut strict_seccomp = match env::var("SAFEBOX_STRICT_SECCOMP").ok().as_deref() {
+        None | Some("") | Some("0") => false,
+        Some("1") => true,
+        Some(other) => {
+            return Err(format!(
+                "[HATA] Geçersiz SAFEBOX_STRICT_SECCOMP değeri: {other} (0 veya 1 olmalı)"
+            ));
+        }
+    };
+    let mut identity_mask = match env::var("SAFEBOX_IDENTITY_MASK").ok().as_deref() {
+        None | Some("") | Some("0") => false,
+        Some("1") => true,
+        Some(other) => {
+            return Err(format!(
+                "[HATA] Geçersiz SAFEBOX_IDENTITY_MASK değeri: {other} (0 veya 1 olmalı)"
+            ));
+        }
+    };
+    let mut quarantine_export = match env::var("SAFEBOX_QUARANTINE_EXPORT").ok().as_deref() {
+        None | Some("") | Some("0") => false,
+        Some("1") => true,
+        Some(other) => {
+            return Err(format!(
+                "[HATA] Geçersiz SAFEBOX_QUARANTINE_EXPORT değeri: {other} (0 veya 1 olmalı)"
+            ));
+        }
+    };
     let mut positionals: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -508,6 +561,32 @@ where
             }
             "--experimental-sudo" => {
                 experimental_sudo = true;
+            }
+            "--pids-max" => {
+                i += 1;
+                if i >= raw.len() || raw[i].is_empty() {
+                    return Err("[HATA] --pids-max için bir sayı gereklidir.".into());
+                }
+                pids_max = parse_pids_max(&raw[i])?;
+            }
+            _ if arg.starts_with("--pids-max=") => {
+                let val = &arg["--pids-max=".len()..];
+                pids_max = parse_pids_max(val)?;
+            }
+            "--disable-swap" => {
+                disable_swap = true;
+            }
+            "--allow-swap" => {
+                disable_swap = false;
+            }
+            "--strict-seccomp" => {
+                strict_seccomp = true;
+            }
+            "--identity-mask" => {
+                identity_mask = true;
+            }
+            "--quarantine-export" => {
+                quarantine_export = true;
             }
             "--share-dir" => {
                 i += 1;
@@ -605,6 +684,11 @@ where
         import_file,
         experimental_writable,
         experimental_sudo,
+        pids_max,
+        disable_swap,
+        strict_seccomp,
+        identity_mask,
+        quarantine_export,
     }))
 }
 
@@ -713,6 +797,20 @@ fn parse_positive_int(s: &str) -> Option<u32> {
         return None;
     }
     s.parse::<u32>().ok().filter(|&n| n >= 1)
+}
+
+fn parse_pids_max(s: &str) -> Result<u32, String> {
+    let val = parse_positive_int(s).ok_or_else(|| {
+        format!(
+            "[HATA] Geçersiz --pids-max değeri: {s} ({MIN_PIDS_MAX}-{MAX_PIDS_MAX} arası tam sayı olmalı)"
+        )
+    })?;
+    if !(MIN_PIDS_MAX..=MAX_PIDS_MAX).contains(&val) {
+        return Err(format!(
+            "[HATA] --pids-max aralığı dışında: {val} ({MIN_PIDS_MAX}-{MAX_PIDS_MAX} arası olmalı)"
+        ));
+    }
+    Ok(val)
 }
 
 fn is_valid_resolution(s: &str) -> bool {
@@ -1219,5 +1317,47 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.contains("--experimental-sudo"), "err={err}");
+    }
+
+    #[test]
+    fn parses_wave1_hardening_options_with_safe_defaults() {
+        let CliAction::Run(def_cfg) = parse_args(["--share-dir=/tmp/nonexistent"]).unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(def_cfg.pids_max, DEFAULT_PIDS_MAX);
+        assert!(def_cfg.disable_swap);
+        assert!(!def_cfg.strict_seccomp);
+        assert!(!def_cfg.identity_mask);
+        assert!(!def_cfg.quarantine_export);
+
+        let CliAction::Run(custom) = parse_args([
+            "--pids-max",
+            "512",
+            "--allow-swap",
+            "--strict-seccomp",
+            "--identity-mask",
+            "--quarantine-export",
+            "--share-dir=/tmp/nonexistent",
+        ])
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(custom.pids_max, 512);
+        assert!(!custom.disable_swap);
+        assert!(custom.strict_seccomp);
+        assert!(custom.identity_mask);
+        assert!(custom.quarantine_export);
+
+        let CliAction::Run(eq_cfg) =
+            parse_args(["--pids-max=2048", "--disable-swap", "--share-dir=/tmp/x"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(eq_cfg.pids_max, 2048);
+        assert!(eq_cfg.disable_swap);
+
+        assert!(parse_args(["--pids-max", "10"]).is_err());
+        assert!(parse_args(["--pids-max", "999999"]).is_err());
+        assert!(parse_args(["--pids-max", "abc"]).is_err());
     }
 }

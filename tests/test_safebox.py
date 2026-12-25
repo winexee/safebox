@@ -2354,6 +2354,186 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
         self.assertIsNotNone(match)
         return match.group(1).split("-", 1)[0]
 
+    def test_wave1_isolation_score_cgroup_events_and_clipboard_events(self):
+        # 1. Live isolation score: baseline, bonuses, deductions, clamping, TR/EN
+        strict = safebox_gui_state.calculate_isolation_score(
+            sandbox_mode="rootfs",
+            seccomp=True,
+            strict_seccomp=True,
+            network=False,
+            pids_max=512,
+            disable_swap=True,
+            identity_mask=True,
+            language="tr",
+        )
+        self.assertEqual(strict["score"], 100)
+        self.assertEqual(strict["level"], "high")
+        self.assertIn("100/100", strict["badge_text"])
+        self.assertTrue(
+            any(f["key"] == "isolation_factor_strict_seccomp" for f in strict["factors"])
+        )
+        self.assertTrue(
+            any(f["key"] == "isolation_factor_identity_mask" for f in strict["factors"])
+        )
+
+        # strict_seccomp bonus does NOT apply when network=True
+        with_net = safebox_gui_state.calculate_isolation_score(
+            sandbox_mode="rootfs",
+            seccomp=True,
+            strict_seccomp=True,
+            network=True,
+            language="en",
+        )
+        self.assertFalse(
+            any(f["key"] == "isolation_factor_strict_seccomp" for f in with_net["factors"])
+        )
+        self.assertEqual(with_net["score"], 75)
+        self.assertEqual(with_net["level"], "medium")
+
+        # High-risk combination clamps >= 0 and reports low level without blocking anything
+        risky = safebox_gui_state.calculate_isolation_score(
+            sandbox_mode="host",
+            seccomp=False,
+            network=True,
+            audio=True,
+            shared_folder=True,
+            overlayfs=True,
+            experimental_sudo=True,
+            clipboard_mode="bidirectional",
+            pids_max=2048,
+            disable_swap=False,
+            language="tr",
+        )
+        self.assertGreaterEqual(risky["score"], 0)
+        self.assertEqual(risky["level"], "low")
+
+        # 2. Watchdog cgroup v2 event deltas
+        counters, events = safebox_gui_state.detect_cgroup_event_deltas(
+            {
+                "running": True,
+                "pids_events_max": 2,
+                "memory_events_oom": 1,
+                "memory_events_oom_kill": 0,
+            },
+            {},
+        )
+        self.assertEqual(
+            events,
+            [
+                ("watchdog_event_pids_max", 2, 2),
+                ("watchdog_event_mem_oom", 1, 1),
+            ],
+        )
+        # No duplicate alert when unchanged
+        counters2, events2 = safebox_gui_state.detect_cgroup_event_deltas(
+            {
+                "running": True,
+                "pids_events_max": 2,
+                "memory_events_oom": 1,
+                "memory_events_oom_kill": 1,
+            },
+            counters,
+        )
+        self.assertEqual(events2, [("watchdog_event_mem_oom_kill", 1, 1)])
+        # Resets when stopped
+        idle_counters, idle_events = safebox_gui_state.detect_cgroup_event_deltas(
+            {"running": False}, counters2
+        )
+        self.assertEqual(idle_counters, {})
+        self.assertEqual(idle_events, [])
+
+        # 3. Clipboard truncation and ANSI/BiDi sanitization events
+        recorded = []
+        bridge = safebox_gui_state.TextClipboardBridge(
+            mode="guest_to_host",
+            guest_display=":21",
+            guest_xauthority=None,
+            host_display=":0",
+            host_xauthority=None,
+            tool_name="xsel",
+            tool_path="/usr/bin/xsel",
+            max_bytes=16,
+            on_event=lambda k, p: recorded.append((k, p)),
+        )
+        written = []
+        bridge._write_text = lambda disp, xauth, text: (written.append(text) or True)
+        fake_res = subprocess.CompletedProcess(
+            args=["xsel"],
+            returncode=0,
+            stdout=b"hello\x1b[31mworld-extra-bytes-exceeding-limit",
+            stderr=b"",
+        )
+        with unittest.mock.patch.object(
+            safebox_gui_state.subprocess, "run", return_value=fake_res
+        ):
+            self.assertTrue(bridge.sync_once())
+        event_keys = [k for k, _ in recorded]
+        self.assertIn("watchdog_event_clip_truncated", event_keys)
+        self.assertIn("watchdog_event_clip_sanitized", event_keys)
+        self.assertEqual(written, ["helloworld-"])
+
+    def test_wave2_quarantine_score_and_guest_init_c_utf8_locale(self):
+        # 1. Isolation score accounts for quarantine_export (-4) without altering SafeBox-Paylasim (-12)
+        quar = safebox_gui_state.calculate_isolation_score(
+            sandbox_mode="rootfs",
+            seccomp=True,
+            quarantine_export=True,
+            language="tr",
+        )
+        self.assertEqual(quar["score"], 86)
+        self.assertTrue(
+            any(f["key"] == "isolation_factor_quarantine" for f in quar["factors"])
+        )
+        both = safebox_gui_state.calculate_isolation_score(
+            sandbox_mode="rootfs",
+            seccomp=True,
+            shared_folder=True,
+            quarantine_export=True,
+            language="en",
+        )
+        self.assertEqual(both["score"], 74)
+        self.assertTrue(
+            any(f["key"] == "isolation_factor_share" for f in both["factors"])
+        )
+        self.assertTrue(
+            any(f["key"] == "isolation_factor_quarantine" for f in both["factors"])
+        )
+
+        # 2. Verify guest-init enforces LANG=C.UTF-8 / LC_ALL=C.UTF-8 / LC_MESSAGES=C.UTF-8
+        # when SAFEBOX_LANG=C.UTF-8 (used by --identity-mask) even if host had tr_TR.UTF-8.
+        guest_init_path = os.path.join(REPO_ROOT, "usr", "share", "safebox", "guest-init")
+        with open(guest_init_path, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+        locale_block = []
+        capturing = False
+        for line in lines:
+            if line.startswith('guest_lang="C.UTF-8"'):
+                capturing = True
+            if capturing:
+                locale_block.append(line)
+                if line.startswith("export LC_MESSAGES="):
+                    break
+        self.assertGreater(len(locale_block), 4, "guest-init locale block not found")
+        script = (
+            "".join(locale_block)
+            + 'printf "LANG=%s|LC_ALL=%s|LC_MESSAGES=%s\\n" "$LANG" "$LC_ALL" "$LC_MESSAGES"\n'
+        )
+        env = os.environ.copy()
+        env["LANG"] = "tr_TR.UTF-8"
+        env["LC_ALL"] = "tr_TR.UTF-8"
+        env["SAFEBOX_LANG"] = "C.UTF-8"
+        res = subprocess.run(
+            ["bash", "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(
+            res.stdout.strip(),
+            "LANG=C.UTF-8|LC_ALL=C.UTF-8|LC_MESSAGES=C.UTF-8",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

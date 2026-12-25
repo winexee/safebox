@@ -8,7 +8,8 @@ use std::time::SystemTime;
 
 use crate::config::{
     find_bundled_squashfs, find_in_path, resolve_default_share_dir, validate_rootfs,
-    validate_rootfs_with_share, RuntimePaths, SandboxConfig, DEFAULT_ROOTFS, VERSION,
+    validate_rootfs_with_share, RuntimePaths, SandboxConfig, DEFAULT_HOSTNAME, DEFAULT_ROOTFS,
+    VERSION,
 };
 use crate::sys;
 
@@ -38,6 +39,7 @@ pub(crate) fn write_state_json(
     cfg: &SandboxConfig,
     effective_cores: usize,
     disp: &str,
+    guest_hostname: &str,
     xephyr_pid: Option<u32>,
 ) -> Result<(), String> {
     let core_pid = process::id();
@@ -54,13 +56,19 @@ pub(crate) fn write_state_json(
          \x20 \"xephyr_pid\": {},\n\
          \x20 \"xephyr_starttime\": {},\n\
          \x20 \"display\": \"{}\",\n\
+         \x20 \"hostname\": \"{}\",\n\
          \x20 \"ram_gb\": {},\n\
          \x20 \"cpu_cores\": {},\n\
          \x20 \"resolution\": \"{}\",\n\
          \x20 \"share_folder\": {},\n\
          \x20 \"audio\": {},\n\
          \x20 \"net\": {},\n\
-         \x20 \"seccomp\": {}\n\
+         \x20 \"seccomp\": {},\n\
+         \x20 \"strict_seccomp\": {},\n\
+         \x20 \"pids_max\": {},\n\
+         \x20 \"disable_swap\": {},\n\
+         \x20 \"identity_mask\": {},\n\
+         \x20 \"quarantine_export\": {}\n\
          }}\n",
         json_escape(VERSION),
         cfg.mode.as_str(),
@@ -70,13 +78,19 @@ pub(crate) fn write_state_json(
         xephyr_pid.map_or_else(|| "null".to_string(), |p| p.to_string()),
         xephyr_starttime.map_or_else(|| "null".to_string(), |t| t.to_string()),
         json_escape(disp),
+        json_escape(guest_hostname),
         cfg.ram_gb,
         effective_cores,
         json_escape(&cfg.resolution),
         cfg.share_folder,
         cfg.audio,
         cfg.net,
-        cfg.seccomp
+        cfg.seccomp,
+        cfg.strict_seccomp && !cfg.net && cfg.seccomp,
+        cfg.pids_max,
+        cfg.disable_swap,
+        cfg.identity_mask,
+        cfg.quarantine_export
     );
     sys::write_secure_file(path, payload.as_bytes())
 }
@@ -215,7 +229,22 @@ pub(crate) fn verify_target_identity(
 struct CgroupUsage {
     memory_bytes: Option<u64>,
     cpu_usage_usec: Option<u64>,
+    pids_current: Option<u64>,
+    pids_max: Option<String>,
+    pids_events_max: Option<u64>,
+    memory_swap_max: Option<String>,
+    memory_events_high: Option<u64>,
+    memory_events_max: Option<u64>,
+    memory_events_oom: Option<u64>,
+    memory_events_oom_kill: Option<u64>,
     error: Option<String>,
+}
+
+fn parse_cgroup_kv_u64(raw: &str, key: &str) -> Option<u64> {
+    raw.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        (fields.next()? == key).then(|| fields.next()?.parse::<u64>().ok())?
+    })
 }
 
 fn cgroup_resource_usage(pid: u32, proc_root: &Path, cgroup_root: &Path) -> CgroupUsage {
@@ -301,9 +330,45 @@ fn cgroup_resource_usage(pid: u32, proc_root: &Path, cgroup_root: &Path) -> Cgro
         }
     };
 
+    let pids_current = fs::read_to_string(directory.join("pids.current"))
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let pids_max = fs::read_to_string(directory.join("pids.max"))
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let pids_events_max = fs::read_to_string(directory.join("pids.events"))
+        .ok()
+        .and_then(|raw| parse_cgroup_kv_u64(&raw, "max"));
+    let memory_swap_max = fs::read_to_string(directory.join("memory.swap.max"))
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let memory_events_raw = fs::read_to_string(directory.join("memory.events")).ok();
+    let memory_events_high = memory_events_raw
+        .as_deref()
+        .and_then(|raw| parse_cgroup_kv_u64(raw, "high"));
+    let memory_events_max = memory_events_raw
+        .as_deref()
+        .and_then(|raw| parse_cgroup_kv_u64(raw, "max"));
+    let memory_events_oom = memory_events_raw
+        .as_deref()
+        .and_then(|raw| parse_cgroup_kv_u64(raw, "oom"));
+    let memory_events_oom_kill = memory_events_raw
+        .as_deref()
+        .and_then(|raw| parse_cgroup_kv_u64(raw, "oom_kill"));
+
     CgroupUsage {
         memory_bytes,
         cpu_usage_usec,
+        pids_current,
+        pids_max,
+        pids_events_max,
+        memory_swap_max,
+        memory_events_high,
+        memory_events_max,
+        memory_events_oom,
+        memory_events_oom_kill,
         error: if errors.is_empty() {
             None
         } else {
@@ -358,6 +423,7 @@ fn try_build_status_json_payload(
     let state_xephyr_pid = extract_json_u32(&state_raw, "xephyr_pid");
     let state_xephyr_starttime = extract_json_u64(&state_raw, "xephyr_starttime");
     let state_display = extract_json_string(&state_raw, "display");
+    let state_hostname = extract_json_string(&state_raw, "hostname");
 
     let candidate_pid = extract_json_u32(&bwrap_raw, "child-pid").filter(|&p| p > 0);
     let mut active_child_pid: Option<u32> = None;
@@ -381,7 +447,9 @@ fn try_build_status_json_payload(
                 true
             };
             let cgroup_ok_now = process_in_safebox_scope_at(proc_root, pid);
-            let cmdline_ok = process_command_contains_at(proc_root, pid, "safebox-sandbox");
+            let expected_host = state_hostname.as_deref().unwrap_or(DEFAULT_HOSTNAME);
+            let cmdline_ok = process_command_contains_at(proc_root, pid, expected_host)
+                || process_command_contains_at(proc_root, pid, DEFAULT_HOSTNAME);
             if not_zombie && exe_ok && starttime_ok && (cgroup_ok_now || cmdline_ok) {
                 active_child_pid = Some(pid);
                 cgroup_ok = cgroup_ok_now;
@@ -507,10 +575,23 @@ fn try_build_status_json_payload(
     );
     let memory_usage_bytes = cgroup_usage.memory_bytes;
     let cpu_usage_usec = cgroup_usage.cpu_usage_usec;
+    let pids_current = cgroup_usage.pids_current;
+    let pids_max = cgroup_usage.pids_max;
+    let pids_events_max = cgroup_usage.pids_events_max;
+    let memory_swap_max = cgroup_usage.memory_swap_max;
+    let memory_events_high = cgroup_usage.memory_events_high;
+    let memory_events_max = cgroup_usage.memory_events_max;
+    let memory_events_oom = cgroup_usage.memory_events_oom;
+    let memory_events_oom_kill = cgroup_usage.memory_events_oom_kill;
     let cgroup_error = cgroup_usage.error;
     let core_pid = if running { state_core_pid } else { None };
     let xephyr_pid = if running { state_xephyr_pid } else { None };
     let display = if running { state_display } else { None };
+    let hostname = if running {
+        state_hostname.or_else(|| Some(DEFAULT_HOSTNAME.to_string()))
+    } else {
+        None
+    };
     let desktop = if running {
         extract_json_string(&state_raw, "desktop").unwrap_or_else(|| "XFCE".to_string())
     } else {
@@ -543,6 +624,31 @@ fn try_build_status_json_payload(
     };
     let seccomp_cfg = if running {
         extract_json_bool(&state_raw, "seccomp")
+    } else {
+        None
+    };
+    let strict_seccomp = if running {
+        extract_json_bool(&state_raw, "strict_seccomp")
+    } else {
+        None
+    };
+    let pids_max_cfg = if running {
+        extract_json_u32(&state_raw, "pids_max")
+    } else {
+        None
+    };
+    let disable_swap = if running {
+        extract_json_bool(&state_raw, "disable_swap")
+    } else {
+        None
+    };
+    let identity_mask = if running {
+        extract_json_bool(&state_raw, "identity_mask")
+    } else {
+        None
+    };
+    let quarantine_export = if running {
+        extract_json_bool(&state_raw, "quarantine_export")
     } else {
         None
     };
@@ -586,11 +692,17 @@ fn try_build_status_json_payload(
          \x20 \"core_pid\": {},\n\
          \x20 \"xephyr_pid\": {},\n\
          \x20 \"display\": {},\n\
+         \x20 \"hostname\": {},\n\
          \x20 \"resolution\": {},\n\
          \x20 \"ram_gb\": {},\n\
          \x20 \"cpu_cores\": {},\n\
          \x20 \"net\": {},\n\
          \x20 \"seccomp\": {},\n\
+         \x20 \"strict_seccomp\": {},\n\
+         \x20 \"pids_max_cfg\": {},\n\
+         \x20 \"disable_swap\": {},\n\
+         \x20 \"identity_mask\": {},\n\
+         \x20 \"quarantine_export\": {},\n\
          \x20 \"audio\": {},\n\
          \x20 \"share_folder\": {},\n\
          \x20 \"cgroup_ok\": {cgroup_ok},\n\
@@ -604,6 +716,14 @@ fn try_build_status_json_payload(
          \x20 \"watchdog_desktop_stale_secs\": {WATCHDOG_DESKTOP_STALE_SECS},\n\
          \x20 \"memory_usage_bytes\": {},\n\
          \x20 \"cpu_usage_usec\": {},\n\
+         \x20 \"pids_current\": {},\n\
+         \x20 \"pids_max\": {},\n\
+         \x20 \"pids_events_max\": {},\n\
+         \x20 \"memory_swap_max\": {},\n\
+         \x20 \"memory_events_high\": {},\n\
+         \x20 \"memory_events_max\": {},\n\
+         \x20 \"memory_events_oom\": {},\n\
+         \x20 \"memory_events_oom_kill\": {},\n\
          \x20 \"cgroup_error\": {}\n\
          }}",
         json_escape(VERSION),
@@ -615,11 +735,17 @@ fn try_build_status_json_payload(
         opt_u32(core_pid),
         opt_u32(xephyr_pid),
         opt_str(display),
+        opt_str(hostname),
         opt_str(resolution),
         opt_u32(ram_gb),
         opt_u32(cpu_cores),
         opt_bool(net),
         opt_bool(seccomp_cfg),
+        opt_bool(strict_seccomp),
+        opt_u32(pids_max_cfg),
+        opt_bool(disable_swap),
+        opt_bool(identity_mask),
+        opt_bool(quarantine_export),
         opt_bool(audio),
         opt_bool(share_folder),
         opt_str(no_new_privs),
@@ -630,6 +756,14 @@ fn try_build_status_json_payload(
         opt_bool(desktop_responsive),
         opt_u64(memory_usage_bytes),
         opt_u64(cpu_usage_usec),
+        opt_u64(pids_current),
+        opt_str(pids_max),
+        opt_u64(pids_events_max),
+        opt_str(memory_swap_max),
+        opt_u64(memory_events_high),
+        opt_u64(memory_events_max),
+        opt_u64(memory_events_oom),
+        opt_u64(memory_events_oom_kill),
         opt_str(cgroup_error),
     );
     Ok(payload)
@@ -941,8 +1075,13 @@ mod tests {
             import_file: None,
             experimental_writable: false,
             experimental_sudo: false,
+            pids_max: crate::config::DEFAULT_PIDS_MAX,
+            disable_swap: true,
+            strict_seccomp: false,
+            identity_mask: false,
+            quarantine_export: false,
         };
-        write_state_json(&paths.state_json, &cfg, 2, ":10", None).unwrap();
+        write_state_json(&paths.state_json, &cfg, 2, ":10", DEFAULT_HOSTNAME, None).unwrap();
         assert_eq!(
             fs::symlink_metadata(&paths.state_json)
                 .unwrap()
@@ -956,7 +1095,9 @@ mod tests {
         fs::write(&victim, b"preserve").unwrap();
         fs::remove_file(&paths.state_json).unwrap();
         symlink(&victim, &paths.state_json).unwrap();
-        assert!(write_state_json(&paths.state_json, &cfg, 2, ":10", None).is_err());
+        assert!(
+            write_state_json(&paths.state_json, &cfg, 2, ":10", DEFAULT_HOSTNAME, None).is_err()
+        );
         assert_eq!(fs::read(&victim).unwrap(), b"preserve");
 
         // status rejects symlinked state_json and symlinked heartbeat age
@@ -1038,6 +1179,79 @@ mod tests {
         assert_eq!(
             extract_json_string(&closing, "health_state"),
             Some("idle".into())
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn status_json_exposes_cgroup_dos_events_and_dynamic_hostname() {
+        let tmp = std::env::temp_dir().join(format!("safebox_cg_events_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let proc_root = tmp.join("proc");
+        let cgroup_root = tmp.join("cgroup");
+        fs::create_dir_all(proc_root.join("6001")).unwrap();
+        let paths = RuntimePaths::for_test_base(&tmp);
+        fs::create_dir_all(&paths.runtime_dir).unwrap();
+
+        fs::write(&paths.bwrap_json, r#"{"child-pid": 6001}"#).unwrap();
+        fs::write(&paths.engine_heartbeat, b"alive\n").unwrap();
+        fs::write(
+            &paths.state_json,
+            r#"{"mode": "rootfs", "desktop": "XFCE", "core_pid": 6000, "xephyr_pid": 6002, "display": ":12", "hostname": "safebox-deadbeef", "ram_gb": 4, "cpu_cores": 2, "resolution": "1280x720", "share_folder": false, "audio": false, "net": false, "seccomp": true, "strict_seccomp": true, "pids_max": 512, "disable_swap": true, "identity_mask": true}"#,
+        )
+        .unwrap();
+        fs::write(
+            proc_root.join("6001/cgroup"),
+            "0::/user.slice/safebox-app.scope\n",
+        )
+        .unwrap();
+        fs::write(
+            proc_root.join("6001/cmdline"),
+            b"bwrap\0--hostname\0safebox-deadbeef\0",
+        )
+        .unwrap();
+
+        let cg_dir = cgroup_root.join("user.slice/safebox-app.scope");
+        fs::create_dir_all(&cg_dir).unwrap();
+        fs::write(cg_dir.join("memory.current"), "1048576\n").unwrap();
+        fs::write(cg_dir.join("cpu.stat"), "usage_usec 1000\n").unwrap();
+        fs::write(cg_dir.join("pids.current"), "42\n").unwrap();
+        fs::write(cg_dir.join("pids.max"), "512\n").unwrap();
+        fs::write(cg_dir.join("pids.events"), "max 3\n").unwrap();
+        fs::write(cg_dir.join("memory.swap.max"), "0\n").unwrap();
+        fs::write(
+            cg_dir.join("memory.events"),
+            "low 0\nhigh 2\nmax 5\noom 1\noom_kill 1\n",
+        )
+        .unwrap();
+
+        let payload = build_status_json_payload(&paths, &tmp.join("rf"), &proc_root, &cgroup_root);
+        assert_eq!(extract_json_bool(&payload, "running"), Some(true));
+        assert_eq!(
+            extract_json_string(&payload, "hostname"),
+            Some("safebox-deadbeef".into())
+        );
+        assert_eq!(extract_json_bool(&payload, "strict_seccomp"), Some(true));
+        assert_eq!(extract_json_u32(&payload, "pids_max_cfg"), Some(512));
+        assert_eq!(extract_json_bool(&payload, "disable_swap"), Some(true));
+        assert_eq!(extract_json_bool(&payload, "identity_mask"), Some(true));
+        assert_eq!(extract_json_u64(&payload, "pids_current"), Some(42));
+        assert_eq!(
+            extract_json_string(&payload, "pids_max"),
+            Some("512".into())
+        );
+        assert_eq!(extract_json_u64(&payload, "pids_events_max"), Some(3));
+        assert_eq!(
+            extract_json_string(&payload, "memory_swap_max"),
+            Some("0".into())
+        );
+        assert_eq!(extract_json_u64(&payload, "memory_events_high"), Some(2));
+        assert_eq!(extract_json_u64(&payload, "memory_events_max"), Some(5));
+        assert_eq!(extract_json_u64(&payload, "memory_events_oom"), Some(1));
+        assert_eq!(
+            extract_json_u64(&payload, "memory_events_oom_kill"),
+            Some(1)
         );
 
         let _ = fs::remove_dir_all(&tmp);

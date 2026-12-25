@@ -15,11 +15,12 @@ use std::time::{Duration, Instant};
 use crate::config::{
     detect_multi_uid_support, find_bundled_squashfs, find_in_path, is_squashfs_image,
     validate_rootfs_dir, validate_rootfs_with_share, MultiUidSpec, RuntimePaths, SandboxConfig,
-    SandboxMode, FALLBACK_CMD_SENTINEL, VERSION,
+    SandboxMode, DEFAULT_HOSTNAME, FALLBACK_CMD_SENTINEL, VERSION,
 };
 use crate::import_file::{clear_import_files, stage_import_file};
 use crate::mock;
-use crate::mounts::{build_bwrap_args_with_features, resolve_cpu_affinity, BwrapFeatures};
+use crate::mounts::{build_bwrap_args_with_hostname, resolve_cpu_affinity, BwrapFeatures};
+use crate::quarantine;
 use crate::seccomp;
 use crate::sys;
 use crate::telemetry::{
@@ -468,6 +469,7 @@ pub(crate) struct RuntimeGuard {
     xephyr_stderr_capture: Arc<Mutex<StderrCapture>>,
     squashfuse_mount: Option<PathBuf>,
     overlay_dir: Option<PathBuf>,
+    quarantine_export_enabled: bool,
     pub(crate) session_started: bool,
     cleaned_up: bool,
     log: Option<EngineLog>,
@@ -484,6 +486,7 @@ impl RuntimeGuard {
             xephyr_stderr_capture: Arc::new(Mutex::new(StderrCapture::default())),
             squashfuse_mount: None,
             overlay_dir: None,
+            quarantine_export_enabled: false,
             session_started: false,
             cleaned_up: false,
             log: None,
@@ -559,6 +562,49 @@ impl RuntimeGuard {
             );
         }
 
+        if self.quarantine_export_enabled {
+            self.quarantine_export_enabled = false;
+            let home = env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp"));
+            let dest_root = home.join("SafeBox-Karantina");
+            match quarantine::export_quarantine(&self.paths.quarantine_staging_dir, &dest_root) {
+                Ok(summary) => {
+                    if summary.exported_files > 0 {
+                        let dest_display = summary
+                            .destination_dir
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| dest_root.display().to_string());
+                        let msg = format!(
+                            "[BİLGİ] Karantina aktarımı tamamlandı: {} dosya ({} B, 0600/non-exec) -> {dest_display}",
+                            summary.exported_files, summary.exported_bytes
+                        );
+                        println!("{msg}");
+                        self.log_line(&msg);
+                    }
+                    if summary.rejections.total() > 0 {
+                        let msg = format!(
+                            "[WATCHDOG] Karantina aktarımında {} öğe reddedildi ({}).",
+                            summary.rejections.total(),
+                            summary.rejections.summary_str()
+                        );
+                        eprintln!("{msg}");
+                        self.log_line(&msg);
+                    }
+                    if summary.cleanup_warnings > 0 {
+                        self.log_line(&format!(
+                            "[UYARI] Karantina geçici dizin temizliğinde {} öğe silinemedi.",
+                            summary.cleanup_warnings
+                        ));
+                    }
+                }
+                Err(err) => {
+                    self.log_line(&format!("[HATA] Karantina aktarımı başarısız: {err}"));
+                }
+            }
+        }
+
         if self.session_started {
             cleanup_runtime_artifacts(&self.paths);
             let ts = sys::formatted_timestamp();
@@ -598,6 +644,7 @@ fn cleanup_runtime_artifacts(paths: &RuntimePaths) {
         let _ = fs::remove_file(artifact);
     }
     cleanup_overlay_dir(&paths.overlay_dir);
+    quarantine::cleanup_quarantine_staging_dir(&paths.quarantine_staging_dir);
     unmount_squashfuse_dir(&paths.runtime_dir.join("rootfs-mnt"));
 }
 
@@ -720,6 +767,10 @@ fn exec_bwrap_direct(bwrap_json: &Path, seccomp_bpf: Option<&Path>, cmd: &[Strin
             eprintln!("[HATA] FD 7 yerleştirilemedi: {e}");
             return 1;
         }
+    }
+
+    if let Err(e) = sys::disable_core_dumps() {
+        eprintln!("[UYARI] RLIMIT_CORE=0 ayarlanamadı: {e}");
     }
 
     let executable = find_in_path(&cmd[0]).unwrap_or_else(|| PathBuf::from(&cmd[0]));
@@ -1035,15 +1086,15 @@ fn append_xauth_record(
     append_xauth_counted(buf, cookie);
 }
 
-fn build_xauthority_bytes(disp: &str, cookie: &[u8; 16]) -> Vec<u8> {
+fn build_xauthority_bytes_for_host(disp: &str, cookie: &[u8; 16], guest_hostname: &str) -> Vec<u8> {
     let disp_num = disp.strip_prefix(':').unwrap_or(disp).as_bytes();
     let mut buf = Vec::with_capacity(128);
     // Never embed the real host hostname in the guest-readable Xauthority file;
-    // FamilyWild covers host-side probes (xlsclients) while FamilyLocal covers safebox-sandbox.
+    // FamilyWild covers host-side probes (xlsclients) while FamilyLocal covers the guest hostname.
     append_xauth_record(
         &mut buf,
         XAUTH_FAMILY_LOCAL,
-        b"safebox-sandbox",
+        guest_hostname.as_bytes(),
         disp_num,
         cookie,
     );
@@ -1051,14 +1102,23 @@ fn build_xauthority_bytes(disp: &str, cookie: &[u8; 16]) -> Vec<u8> {
     buf
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn write_session_xauthority(path: &Path, disp: &str) -> Result<(), String> {
+    write_session_xauthority_for_host(path, disp, DEFAULT_HOSTNAME)
+}
+
+fn write_session_xauthority_for_host(
+    path: &Path,
+    disp: &str,
+    guest_hostname: &str,
+) -> Result<(), String> {
     let mut cookie = [0u8; 16];
     let mut urandom =
         File::open("/dev/urandom").map_err(|e| format!("/dev/urandom açılamadı: {e}"))?;
     urandom
         .read_exact(&mut cookie)
         .map_err(|e| format!("/dev/urandom okunamadı: {e}"))?;
-    let bytes = build_xauthority_bytes(disp, &cookie);
+    let bytes = build_xauthority_bytes_for_host(disp, &cookie, guest_hostname);
     sys::write_secure_file(path, &bytes)
 }
 
@@ -1729,6 +1789,17 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
         ));
         return 1;
     }
+    if cfg.quarantine_export {
+        if let Err(error) =
+            quarantine::prepare_quarantine_staging_dir(&paths.quarantine_staging_dir)
+        {
+            guard.log_line(&format!("[HATA] {error}"));
+            return 1;
+        }
+        guard.quarantine_export_enabled = true;
+    } else {
+        quarantine::cleanup_quarantine_staging_dir(&paths.quarantine_staging_dir);
+    }
     if let Some(import_file) = cfg.import_file.as_deref() {
         match stage_import_file(import_file, &paths) {
             Ok(_) => guard.log_line(&format!(
@@ -1858,7 +1929,29 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
         sys::online_cpu_count(),
     );
 
-    if let Err(e) = mock::write_mock_environment(&paths, cfg.ram_gb, effective_cores) {
+    let guest_hostname = if cfg.identity_mask {
+        match mock::generate_ephemeral_hostname() {
+            Ok(host) => {
+                guard.log_line(&format!(
+                    "[BİLGİ] Kimlik/iz maskeleme etkin (hostname={host}, TZ=UTC, LANG=C.UTF-8)."
+                ));
+                host
+            }
+            Err(e) => {
+                guard.log_line(&format!("[HATA] Rastgele hostname oluşturulamadı: {e}"));
+                return 1;
+            }
+        }
+    } else {
+        DEFAULT_HOSTNAME.to_string()
+    };
+
+    if let Err(e) = mock::write_mock_environment_with_hostname(
+        &paths,
+        cfg.ram_gb,
+        effective_cores,
+        &guest_hostname,
+    ) {
         guard.log_line(&format!("[HATA] Mock ortam dosyaları yazılamadı: {e}"));
         return 1;
     }
@@ -1869,14 +1962,29 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
     };
     guard.target_disp = Some(disp.clone());
 
-    if let Err(e) = write_session_xauthority(&paths.xauthority, &disp) {
+    if let Err(e) = write_session_xauthority_for_host(&paths.xauthority, &disp, &guest_hostname) {
         guard.log_line(&format!("[HATA] Xauthority dosyası oluşturulamadı: {e}"));
         return 1;
     }
 
     if cfg.seccomp {
-        match seccomp::write_current_arch_bpf(&paths.seccomp_bpf) {
-            Ok(()) => guard.log_line("[BİLGİ] Seccomp BPF filtresi etkinleştirildi."),
+        let block_inet_sockets = cfg.strict_seccomp && !cfg.net;
+        if cfg.strict_seccomp && cfg.net {
+            guard.log_line(
+                "[UYARI] Ek Sıkı Seccomp (AF_INET/AF_INET6 engeli) ağ erişimi açıkken uygulanmaz; standart Seccomp filtresi kullanılıyor.",
+            );
+        }
+        let seccomp_opts = seccomp::SeccompOptions { block_inet_sockets };
+        match seccomp::write_current_arch_bpf_with_options(&paths.seccomp_bpf, seccomp_opts) {
+            Ok(()) => {
+                if block_inet_sockets {
+                    guard.log_line(
+                        "[BİLGİ] Ek Sıkı Seccomp BPF filtresi etkinleştirildi (AF_INET/AF_INET6 engelli).",
+                    );
+                } else {
+                    guard.log_line("[BİLGİ] Seccomp BPF filtresi etkinleştirildi.");
+                }
+            }
             Err(e) => {
                 guard.log_line(&format!("[HATA] Seccomp BPF filtresi oluşturulamadı: {e}"));
                 return sys::EXIT_SECCOMP_FAILED;
@@ -1895,10 +2003,11 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
             multi_uid: true,
             ..bwrap_features
         };
-        let primary = match build_bwrap_args_with_features(
+        let primary = match build_bwrap_args_with_hostname(
             &cfg,
             &paths,
             &disp,
+            &guest_hostname,
             multi_features,
             &mut guard.log,
         ) {
@@ -1911,10 +2020,11 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
             }
         };
         let mut no_log = None;
-        let fallback = match build_bwrap_args_with_features(
+        let fallback = match build_bwrap_args_with_hostname(
             &cfg,
             &paths,
             &disp,
+            &guest_hostname,
             single_uid_features,
             &mut no_log,
         ) {
@@ -1928,10 +2038,11 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
         };
         (primary, Some(fallback))
     } else {
-        let primary = match build_bwrap_args_with_features(
+        let primary = match build_bwrap_args_with_hostname(
             &cfg,
             &paths,
             &disp,
+            &guest_hostname,
             single_uid_features,
             &mut guard.log,
         ) {
@@ -1974,6 +2085,7 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
         &cfg,
         effective_cores,
         &disp,
+        &guest_hostname,
         guard.xephyr.as_ref().map(Child::id),
     ) {
         guard.log_line(&format!("[HATA] Durum dosyası yazılamadı: {e}"));
@@ -1986,8 +2098,10 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
     cmd.args(["--user", "--scope", "--unit=safebox-app.scope"]);
     cmd.args(["-p", "TimeoutStopSec=3s"]);
     cmd.args(["-p", &format!("MemoryMax={}G", cfg.ram_gb)]);
-    cmd.args(["-p", "MemorySwapMax=0"]);
-    cmd.args(["-p", "TasksMax=1536"]);
+    if cfg.disable_swap {
+        cmd.args(["-p", "MemorySwapMax=0"]);
+    }
+    cmd.args(["-p", &format!("TasksMax={}", cfg.pids_max)]);
     cmd.args(["-p", &format!("CPUQuota={cpu_quota_val}%")]);
     cmd.arg(&self_exe);
     cmd.arg("--exec-bwrap");
