@@ -81,7 +81,7 @@ jobs:
     needs: [verify-version, build-rootfs]
     runs-on: ubuntu-24.04
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - id: debian12
@@ -102,9 +102,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - name: Mark workspace as safe git directory
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
       - name: Install Debian build dependencies
         run: |
           export DEBIAN_FRONTEND=noninteractive
@@ -121,6 +118,9 @@ jobs:
             xz-utils \
             python3 \
             squashfs-tools
+
+      - name: Mark workspace as safe git directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Install Rust stable toolchain (MSRV 1.82+)
         run: |
@@ -238,13 +238,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - name: Mark workspace as safe git directory
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
       - name: Full system update and install build dependencies
         run: |
           pacman -Syu --noconfirm
           pacman -S --noconfirm --needed base-devel git rust sudo squashfs-tools python
+
+      - name: Mark workspace as safe git directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Download RootFS artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -264,7 +264,18 @@ jobs:
           BUILD_DIR="/home/builder/safebox-build"
           rm -rf "$BUILD_DIR"
           mkdir -p "$BUILD_DIR"
-          git archive --format=tar.gz --prefix="safebox-${VER}/" HEAD -o "$BUILD_DIR/safebox-${VER}.tar.gz"
+          if [ -d .git ]; then
+            git archive --format=tar.gz --prefix="safebox-${VER}/" HEAD -o "$BUILD_DIR/safebox-${VER}.tar.gz"
+          else
+            tar \
+              --exclude='./.git' \
+              --exclude='./target' \
+              --exclude='./out' \
+              --exclude='./dist' \
+              --exclude='./arch-out' \
+              --transform="s,^\./,safebox-${VER}/," \
+              -czf "$BUILD_DIR/safebox-${VER}.tar.gz" .
+          fi
           cp /tmp/safebox-rootfs/rootfs.squashfs "$BUILD_DIR/rootfs.squashfs"
           cp packaging/arch/PKGBUILD "$BUILD_DIR/PKGBUILD"
 
