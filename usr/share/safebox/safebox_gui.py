@@ -145,7 +145,7 @@ def _purge_safebox_cache(base_dir):
 def is_error_log_line(message, is_error=False):
     """Return whether a console line should use the error color."""
     stripped = str(message).lstrip()
-    if stripped.startswith(("[INFO]", "[BİLGİ]", "[WARN]", "[UYARI]")):
+    if stripped.startswith(("[INFO]", "[BİLGİ]", "[WARN]", "[UYARI]", "[MİSAFİR]")):
         return False
     return bool(is_error) or stripped.startswith(
         ("[HATA]", "[ERROR]", "[STDERR]", "✗")

@@ -116,6 +116,7 @@ pub(crate) fn log_early_error(path: &Path, msg: &str) {
 enum StderrLevel {
     Info,
     Warn,
+    Guest,
     Error,
 }
 
@@ -124,9 +125,39 @@ impl StderrLevel {
         match self {
             Self::Info => "[INFO]",
             Self::Warn => "[WARN]",
-            Self::Error => "[ERROR]",
+            Self::Guest => "[MİSAFİR]",
+            Self::Error => "[HATA]",
         }
     }
+}
+
+fn is_nested_userns_blocked_line(trimmed: &str) -> bool {
+    trimmed.contains("CanCreateUserNamespace()") && trimmed.contains("EPERM")
+}
+
+fn is_core_engine_failure_line(trimmed: &str) -> bool {
+    [
+        "bwrap:",
+        "systemd-run:",
+        "Failed to start transient scope",
+        "Failed to connect to bus",
+        "setting up uid map:",
+        "Failed to set up uid map",
+        "newuidmap",
+        "newgidmap",
+        "[HATA]",
+        "[ERROR]",
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix))
+        || [
+            "Required D-Bus tool is missing:",
+            "Gerekli D-Bus aracı bulunamadı:",
+            "Gerekli sistem aracı bulunamadı:",
+            "No X11 desktop environment",
+        ]
+        .iter()
+        .any(|needle| trimmed.contains(needle))
 }
 
 #[derive(Debug, Default)]
@@ -264,22 +295,28 @@ fn classify_stderr_line(
         return StderrLevel::Info;
     }
 
-    if contains_error_marker(tagged_line) {
-        return StderrLevel::Error;
+    if component == "systemd-run" && is_nested_userns_blocked_line(trimmed) {
+        return StderrLevel::Guest;
     }
 
-    if tagged_line.starts_with("[ERROR]") || tagged_line.starts_with("[HATA]") {
+    if trimmed.starts_with("[ERROR]") || trimmed.starts_with("[HATA]") {
         return StderrLevel::Error;
     }
-    if tagged_line.starts_with("[WARN]") || tagged_line.starts_with("[UYARI]") {
+    if trimmed.starts_with("[WARN]") || trimmed.starts_with("[UYARI]") {
         return StderrLevel::Warn;
     }
-    if tagged_line.starts_with("[INFO]") || tagged_line.starts_with("[BİLGİ]") {
+    if trimmed.starts_with("[INFO]") || trimmed.starts_with("[BİLGİ]") {
         return StderrLevel::Info;
     }
+    if trimmed.starts_with("[MİSAFİR]") {
+        return StderrLevel::Guest;
+    }
 
-    if component == "systemd-run"
-        && [
+    if component == "systemd-run" {
+        if is_core_engine_failure_line(trimmed) {
+            return StderrLevel::Error;
+        }
+        if [
             "Running as unit:",
             "Finished with result:",
             "Main processes terminated with:",
@@ -289,11 +326,9 @@ fn classify_stderr_line(
         ]
         .iter()
         .any(|prefix| trimmed.starts_with(prefix))
-    {
-        return StderrLevel::Info;
-    }
-
-    if component == "systemd-run" {
+        {
+            return StderrLevel::Info;
+        }
         if trimmed.starts_with("Gjs-Message:")
             || (trimmed.starts_with("dbus-daemon[")
                 && (trimmed.contains("Activating service name=")
@@ -309,6 +344,11 @@ fn classify_stderr_line(
         {
             return StderrLevel::Warn;
         }
+        return StderrLevel::Guest;
+    }
+
+    if contains_error_marker(tagged_line) {
+        return StderrLevel::Error;
     }
 
     if [
@@ -417,11 +457,12 @@ where
     thread::spawn(move || {
         let mut log_file = log_file;
         let mut in_xkbcomp_block = false;
+        let mut nested_userns_explained = false;
         for line in BufReader::new(stderr).lines() {
             let line = match line {
                 Ok(line) => line,
                 Err(error) => {
-                    let msg = format!("[ERROR] {component} stderr could not be read: {error}");
+                    let msg = format!("[HATA] {component} stderr could not be read: {error}");
                     eprintln!("{msg}");
                     if let Some(file) = log_file.as_mut() {
                         let _ = writeln!(file, "{msg}");
@@ -446,7 +487,11 @@ where
                 }
             }
             let body = strip_known_log_tag(&line);
-            let diagnostic = format!("{} {component}: {body}", level.tag());
+            let diagnostic = if component == "systemd-run" && level == StderrLevel::Guest {
+                format!("{} {body}", level.tag())
+            } else {
+                format!("{} {component}: {body}", level.tag())
+            };
             if level == StderrLevel::Error {
                 eprintln!("{diagnostic}");
             } else {
@@ -455,6 +500,19 @@ where
             if let Some(file) = log_file.as_mut() {
                 let _ = writeln!(file, "{diagnostic}");
                 let _ = file.flush();
+            }
+            if component == "systemd-run"
+                && !nested_userns_explained
+                && is_nested_userns_blocked_line(&line)
+            {
+                nested_userns_explained = true;
+                let note =
+                    "[BİLGİ] Güvenlik gereği içerideki uygulamanın iç içe ad alanı açması engellendi.";
+                println!("{note}");
+                if let Some(file) = log_file.as_mut() {
+                    let _ = writeln!(file, "{note}");
+                    let _ = file.flush();
+                }
             }
         }
     })
@@ -3649,6 +3707,74 @@ mod tests {
             ),
             StderrLevel::Warn
         );
+        // Guest app stderr (Thunar, Firefox, dbus-daemon non-fatal, nested userns EPERM) -> Guest, never Error
+        assert_eq!(
+            classify_stderr_line(
+                "systemd-run",
+                "Sandbox: CanCreateUserNamespace() clone() failure: EPERM",
+                &mut in_xkb,
+            ),
+            StderrLevel::Guest
+        );
+        assert_eq!(
+            classify_stderr_line(
+                "systemd-run",
+                "thunar: Failed to register: Timeout was reached",
+                &mut in_xkb,
+            ),
+            StderrLevel::Guest
+        );
+        assert_eq!(
+            classify_stderr_line(
+                "systemd-run",
+                "dbus-daemon[29]: [session uid=1000 pid=29] Activated service 'org.xfce.Xfconf' failed",
+                &mut in_xkb,
+            ),
+            StderrLevel::Guest
+        );
+        assert_eq!(
+            classify_stderr_line(
+                "systemd-run",
+                "systemd-run: Failed to start transient scope unit: Transport endpoint is not connected",
+                &mut in_xkb,
+            ),
+            StderrLevel::Error
+        );
+
+        // Verify forward_stderr emits the nested userns explanation note only once.
+        let tmp = env::temp_dir().join(format!("safebox_stderr_note_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let log_path = tmp.join("engine.log");
+        let log_file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .unwrap();
+        let input = b"Sandbox: CanCreateUserNamespace() clone() failure: EPERM\n\
+                      Sandbox: CanCreateUserNamespace() clone() failure: EPERM\n\
+                      thunar: Failed to open Trash\n\
+                      bwrap: execvp /usr/bin/xfce4-session: No such file or directory\n";
+        let capture = Arc::new(Mutex::new(StderrCapture::default()));
+        let handle = forward_stderr(
+            std::io::Cursor::new(&input[..]),
+            "systemd-run",
+            Some(log_file),
+            Arc::clone(&capture),
+        );
+        handle.join().unwrap();
+        let written = fs::read_to_string(&log_path).unwrap();
+        assert_eq!(
+            written
+                .matches("Güvenlik gereği içerideki uygulamanın iç içe ad alanı açması engellendi.")
+                .count(),
+            1,
+            "expected single explanation note, got:\n{written}"
+        );
+        assert!(written.contains("[MİSAFİR] thunar: Failed to open Trash"));
+        assert!(written.contains("[HATA] systemd-run: bwrap: execvp"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
