@@ -309,7 +309,6 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
         &mock_bin.join("systemd-run"),
         &format!(
             "#!/usr/bin/env bash\n\
-             if [ \"${{1:-}}\" = \"-help\" ] || [ \"${{1:-}}\" = \"--help\" ]; then echo '-resizeable'; exit 0; fi\n\
              if [ \"${{1:-}}\" = \"--version\" ]; then echo 'bubblewrap 0.12.0'; exit 0; fi\n\
              echo \"$*\" > \"{}\"\n\
              while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--exec-bwrap\" ] && [[ \"$1\" != *\"safebox-core\" ]]; do shift; done\n\
@@ -321,12 +320,11 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
         &mock_bin.join("bwrap"),
         &format!(
             "#!/usr/bin/env bash\n\
-             if [ \"${{1:-}}\" = \"-help\" ] || [ \"${{1:-}}\" = \"--help\" ]; then echo '-resizeable'; exit 0; fi\n\
              if [ \"${{1:-}}\" = \"--version\" ]; then echo 'bubblewrap 0.12.0'; exit 0; fi\n\
              echo \"$*\" > \"{}\"\n\
              echo \"FD7_BYTES=$(wc -c <&7 2>/dev/null || echo ERR)\" > \"{}\"\n\
              echo '{{\"child-pid\": 99999}}' >&8 2>/dev/null || echo 'FD8=ERR' >> \"{}\"\n\
-             if [ \"${{MOCK_BWRAP_FAIL:-0}}\" = \"1\" ]; then echo 'mock bwrap mount failed' >&2; exit 42; fi\n\
+             if [ \"${{MOCK_BWRAP_FAIL:-0}}\" = \"1\" ]; then echo 'bwrap: mock bwrap mount failed' >&2; exit 42; fi\n\
              if [ \"${{MOCK_BWRAP_MISSING_DBUS:-0}}\" = \"1\" ]; then echo '[ERROR] Required D-Bus tool is missing: dbus-daemon.' >&2; exit 127; fi\n\
              if [ \"${{MOCK_BWRAP_SLEEP:-0}}\" = \"1\" ]; then sleep 3; fi\n\
              exit 0\n",
@@ -484,13 +482,17 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
         "NET=1 must not emit --unshare-net: {bwrap_net_args}"
     );
 
-    // 2. Child bwrap stderr is forwarded live to safebox-core stderr.
+    // 2. Child bwrap stderr is forwarded live to safebox-core stderr with accurate bwrap exit code (not 107).
     let out_bwrap_error = run_in_bwrap(&[("MOCK_BWRAP_FAIL", "1")], &base_cmd);
-    assert_eq!(out_bwrap_error.status.code(), Some(107));
+    assert_eq!(out_bwrap_error.status.code(), Some(42));
+    let bwrap_err_stderr = String::from_utf8_lossy(&out_bwrap_error.stderr);
     assert!(
-        String::from_utf8_lossy(&out_bwrap_error.stderr).contains("mock bwrap mount failed"),
-        "child diagnostic missing from stderr: {}",
-        String::from_utf8_lossy(&out_bwrap_error.stderr)
+        bwrap_err_stderr.contains("bwrap: mock bwrap mount failed"),
+        "child diagnostic missing from stderr: {bwrap_err_stderr}"
+    );
+    assert!(
+        !bwrap_err_stderr.contains("Cgroup/systemd-run"),
+        "bwrap failure must not be misreported as Cgroup/systemd-run error: {bwrap_err_stderr}"
     );
 
     // 3. Xephyr crash -> explicit failure and forwarded diagnostics.
