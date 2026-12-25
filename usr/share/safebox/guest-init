@@ -658,6 +658,16 @@ printf '[Desktop Entry]\nType=Application\nName=Network\nExec=nm-applet\nHidden=
     > /home/safebox/.config/autostart/nm-applet.desktop 2>/dev/null || true
 
 # Timezone: keep a TZ passed by safebox-core; otherwise derive a safe IANA name from the guest's /etc/timezone or /etc/localtime.
+if [ "${SAFEBOX_IDENTITY_MASK:-0}" = "1" ]; then
+    export TZ=UTC
+    if [ -w /etc ] && [ -r /run/safebox/utc.tzif ]; then
+        if [ ! -e /etc/localtime ]; then
+            rm -f /etc/localtime 2>/dev/null || true
+            cp /run/safebox/utc.tzif /etc/localtime 2>/dev/null || true
+        fi
+        printf 'UTC\n' > /etc/timezone 2>/dev/null || true
+    fi
+fi
 if [ -z "${TZ:-}" ]; then
     guest_tz=""
     if [ -r /etc/timezone ]; then

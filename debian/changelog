@@ -1,3 +1,18 @@
+safebox (2.6.2-1) stable; urgency=medium
+
+  * Fix /etc/localtime and /etc/timezone bind-mounting under --identity-mask
+    on older bwrap (0.8.0 / Pardus 23) by always binding UTC TZif2 onto
+    tmpfs /run/safebox/utc.tzif and only bind-mounting /etc/localtime when
+    the RootFS target resolves to an existing regular file.
+  * Classify runtime guest application stderr as [MİSAFİR] instead of
+    [ERROR] systemd-run:, with a one-time explanation for blocked nested
+    user namespace probes (EPERM).
+  * Report real bwrap startup failures with the actual bwrap error line
+    instead of misleading Cgroup v2 / systemd-run exit code 107.
+  * Note Pardus 25 alongside Debian 13 in README download tables.
+
+ -- Mehmet Akif Şahin <mehmetakifsahin500@gmail.com>  Sat, 26 Dec 2026 01:18:22 +0300
+
 safebox (2.6.1-1) stable; urgency=medium
 
   * Replace CPU and memory controls with centered [-][number][+] steppers

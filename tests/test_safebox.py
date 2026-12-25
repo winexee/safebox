@@ -1247,6 +1247,7 @@ class TestSafeBoxConsoleErrorFormatting(unittest.TestCase):
             "[WARN] Xephyr: _XSERVTransmkdir: Owner of /tmp/.X11-unix should be set to root",
             "[BİLGİ] Xephyr penceresi kapatıldı.",
             "[UYARI] Masaüstü yanıt vermiyor.",
+            "[MİSAFİR] thunar: Failed to register",
         ):
             with self.subTest(non_error=non_error):
                 self.assertFalse(safebox_gui.is_error_log_line(non_error, is_error=True))

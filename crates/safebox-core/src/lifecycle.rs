@@ -165,6 +165,40 @@ struct StderrCapture {
     missing_tool: Option<String>,
     had_fatal_xephyr_error: bool,
     apparmor_userns_denied: bool,
+    bwrap_error_line: Option<String>,
+}
+
+fn format_sandbox_failure_report(
+    rc: i32,
+    bwrap_error: Option<&str>,
+    apparmor_denied: bool,
+) -> (i32, Vec<String>) {
+    let mut lines = Vec::new();
+    if apparmor_denied {
+        lines.push(
+            "[HATA] Bubblewrap kullanıcı ad alanı oluşturulamadı (muhtemelen Ubuntu 24.04+ AppArmor apparmor_restrict_unprivileged_userns=1 kısıtı). Çözüm: sudo apt install apparmor-profiles && sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/ && sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict"
+                .to_string(),
+        );
+    }
+    if let Some(err_line) = bwrap_error {
+        lines.push(format!(
+            "[HATA] Bubblewrap (bwrap) oturumu başlatamadı (Çıkış kodu: {rc}): {err_line}"
+        ));
+        lines.push(
+            "[BİLGİ] Bu hata Cgroup v2 / systemd-run kaynaklı değildir; yukarıdaki Bubblewrap hata satırını inceleyin."
+                .to_string(),
+        );
+        let code = if rc > 0 { rc } else { 1 };
+        return (code, lines);
+    }
+    lines.push(format!(
+        "[HATA] systemd-run başarısız oldu (Hata Kodu: {rc})"
+    ));
+    lines.push(
+        "[HATA] Güvenlik politikası (Cgroup/systemd-run) uygulanamadığı için başlatma iptal edildi."
+            .to_string(),
+    );
+    (sys::EXIT_CGROUP_POLICY_FAILED, lines)
 }
 
 fn strip_known_log_tag(line: &str) -> &str {
@@ -484,6 +518,13 @@ where
                         || line.contains("Failed to set up uid map"))
                 {
                     state.apparmor_userns_denied = true;
+                }
+                if component == "systemd-run" && state.bwrap_error_line.is_none() {
+                    let trimmed = strip_ansi_sequences(&line);
+                    let trimmed = trimmed.trim();
+                    if trimmed.starts_with("bwrap:") {
+                        state.bwrap_error_line = Some(trimmed.to_string());
+                    }
                 }
             }
             let body = strip_known_log_tag(&line);
@@ -2369,6 +2410,13 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
                 guard.log_line(&format!(
                     "[BİLGİ] Kimlik/iz maskeleme etkin (hostname={host}, TZ=UTC, LANG=C.UTF-8)."
                 ));
+                if cfg.mode == SandboxMode::Rootfs
+                    && !crate::mounts::is_safe_rootfs_bind_target(&cfg.rootfs, "etc/localtime")
+                {
+                    guard.log_line(
+                        "[BİLGİ] RootFS /etc/localtime hedefi kırık veya eksik olduğu için doğrudan bağlama atlandı; UTC saat dilimi /run/safebox/utc.tzif ve TZ=UTC ile uygulanıyor.",
+                    );
+                }
                 host
             }
             Err(e) => {
@@ -2842,20 +2890,17 @@ fn monitor_sandbox(
                     }
                     return sys::EXIT_MISSING_TOOL_OR_XEPHYR;
                 }
-                let apparmor_denied = systemd_capture
+                let (apparmor_denied, bwrap_error) = systemd_capture
                     .lock()
                     .ok()
-                    .is_some_and(|s| s.apparmor_userns_denied);
-                if apparmor_denied {
-                    guard.log_line(
-                        "[HATA] Bubblewrap kullanıcı ad alanı oluşturulamadı (muhtemelen Ubuntu 24.04+ AppArmor apparmor_restrict_unprivileged_userns=1 kısıtı). Çözüm: sudo apt install apparmor-profiles && sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/ && sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict",
-                    );
+                    .map(|s| (s.apparmor_userns_denied, s.bwrap_error_line.clone()))
+                    .unwrap_or((false, None));
+                let (exit_code, report_lines) =
+                    format_sandbox_failure_report(rc, bwrap_error.as_deref(), apparmor_denied);
+                for line in report_lines {
+                    guard.log_line(&line);
                 }
-                guard.log_line(&format!(
-                    "[HATA] systemd-run başarısız oldu (Hata Kodu: {rc})"
-                ));
-                guard.log_line("[HATA] Güvenlik politikası (Cgroup/systemd-run) uygulanamadığı için başlatma iptal edildi.");
-                return sys::EXIT_CGROUP_POLICY_FAILED;
+                return exit_code;
             }
             Ok(None) => {}
             Err(e) => {
@@ -3774,6 +3819,29 @@ mod tests {
         );
         assert!(written.contains("[MİSAFİR] thunar: Failed to open Trash"));
         assert!(written.contains("[HATA] systemd-run: bwrap: execvp"));
+        assert_eq!(
+            capture.lock().unwrap().bwrap_error_line.as_deref(),
+            Some("bwrap: execvp /usr/bin/xfce4-session: No such file or directory")
+        );
+
+        // bwrap failure must NOT be misreported as cgroup v2 / systemd-run exit code 107.
+        let (code, lines) = format_sandbox_failure_report(
+            1,
+            Some("bwrap: Can't create file at /etc/localtime: No such file or directory"),
+            false,
+        );
+        assert_eq!(code, 1);
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("Can't create file at /etc/localtime")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("Cgroup v2 / systemd-run kaynaklı değildir")));
+
+        // Actual systemd-run failure without bwrap stderr still reports EXIT_CGROUP_POLICY_FAILED (107).
+        let (cg_code, cg_lines) = format_sandbox_failure_report(1, None, false);
+        assert_eq!(cg_code, sys::EXIT_CGROUP_POLICY_FAILED);
+        assert!(cg_lines.iter().any(|l| l.contains("systemd-run")));
         let _ = fs::remove_dir_all(&tmp);
     }
 

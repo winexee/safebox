@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
-[![Release](https://img.shields.io/badge/Release-v2.6.1-brightgreen.svg)](https://github.com/winexee/safebox/releases)
+[![Release](https://img.shields.io/badge/Release-v2.6.2-brightgreen.svg)](https://github.com/winexee/safebox/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.82+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
@@ -12,7 +12,7 @@
 
 SafeBox is a **Rust** and **Bubblewrap**-based Linux namespace sandbox that provides a separate desktop session. It helps protect host files, but it is not a virtual machine (VM) and shares the host's Linux kernel.
 
-**v2.6.1:** Adds centered `[-][number][+]` CPU and MB RAM steppers with real host-limit enforcement, crisp `16x16`–`512x512` hicolor PNG icons, dynamic Xephyr RandR resizing and fullscreen controls (`F11` / `--fullscreen`), automatic gating of conflicting security toggles, UTC `/etc/localtime` + D-Bus `TZ` forwarding under `--identity-mask`, and `fuse-overlayfs` fallback improvements. The published packages bundle the XFCE `rootfs.squashfs` image; `Host Read-Only` runs only when explicitly selected.
+**v2.6.2:** Fixes `/etc/localtime` binding under `--identity-mask` on older `bwrap 0.8.0` (Pardus 23 / Debian 12) via tmpfs `/run/safebox/utc.tzif`, separates guest application stderr into `[MİSAFİR]` logs, reports real `bwrap` errors instead of misleading exit code `107`, and notes **Pardus 25** alongside Debian 13. The published packages bundle the XFCE `rootfs.squashfs` image; `Host Read-Only` runs only when explicitly selected.
 
 > ⚠️ **Isolation boundary:** SafeBox does not provide hardware virtualization. Guest applications share the host kernel. Network, audio, and writable sharing are separate permissions; read the limitations below, especially before inspecting suspicious software.
 
@@ -65,12 +65,12 @@ Download the package for your distribution from [GitHub Releases (Latest)](https
 
 | Distribution | Package | Install Command |
 |---|---|---|
-| **Debian 12 (Bookworm) / LMDE 6** | `safebox_2.6.1-1_debian12_amd64.deb` | `sudo apt install ./safebox_2.6.1-1_debian12_amd64.deb` |
-| **Pardus 23** | `safebox_2.6.1-1_pardus23_amd64.deb` | `sudo apt install ./safebox_2.6.1-1_pardus23_amd64.deb` |
-| **Debian 13 (Trixie)** | `safebox_2.6.1-1_debian13_amd64.deb` | `sudo apt install ./safebox_2.6.1-1_debian13_amd64.deb` |
-| **Ubuntu 24.04+ / Mint 22+ / Pop!_OS** | `safebox_2.6.1-1_ubuntu24.04_amd64.deb` | `sudo apt install ./safebox_2.6.1-1_ubuntu24.04_amd64.deb` |
+| **Debian 12 (Bookworm) / LMDE 6** | `safebox_2.6.2-1_debian12_amd64.deb` | `sudo apt install ./safebox_2.6.2-1_debian12_amd64.deb` |
+| **Pardus 23** | `safebox_2.6.2-1_pardus23_amd64.deb` | `sudo apt install ./safebox_2.6.2-1_pardus23_amd64.deb` |
+| **Debian 13 (Trixie) / Pardus 25** | `safebox_2.6.2-1_debian13_amd64.deb` | `sudo apt install ./safebox_2.6.2-1_debian13_amd64.deb` |
+| **Ubuntu 24.04+ / Mint 22+ / Pop!_OS** | `safebox_2.6.2-1_ubuntu24.04_amd64.deb` | `sudo apt install ./safebox_2.6.2-1_ubuntu24.04_amd64.deb` |
 | **Generic Debian/Ubuntu (`glibc 2.36+`)** | `safebox_latest_amd64.deb` | `sudo apt install ./safebox_latest_amd64.deb` |
-| **Arch Linux / EndeavourOS / Manjaro / CachyOS** | `safebox-2.6.1-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./safebox-2.6.1-1-x86_64.pkg.tar.zst` |
+| **Arch Linux / EndeavourOS / Manjaro / CachyOS** | `safebox-2.6.2-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./safebox-2.6.2-1-x86_64.pkg.tar.zst` |
 
 ```bash
 curl -fLO https://github.com/winexee/safebox/releases/latest/download/safebox_latest_amd64.deb

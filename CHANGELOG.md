@@ -1,3 +1,19 @@
+# SafeBox v2.6.2
+
+## Türkçe
+
+- **Güvenli `/etc/localtime` ve `/etc/timezone` Bağlaması:** `--identity-mask` açıkken UTC TZif2 dosyası garanti bir `tmpfs` konumuna (`/run/safebox/utc.tzif`) bağlanır; RootFS içindeki `/etc/localtime` kırık veya eksik symlink ise `bwrap`'ın eski sürümlerinde (`bwrap 0.8.0` / Pardus 23) çökmeye yol açan doğrudan bağlama atlanır, yazılabilir `/etc` (`fuse-overlayfs` / OverlayFS) altında `guest-init` içinde güvenle güncellenir ve `TZ=UTC` ile kesintisiz devam edilir.
+- **Oturum Günlüğü Seviyesi (`[MİSAFİR]`):** Misafir uygulamaların (`Thunar`, `Firefox`, `dbus-daemon` vb.) çalışma sırasındaki `stderr` çıktıları artık `[ERROR] systemd-run:` yerine `[MİSAFİR]` olarak gösterilir; `Sandbox: CanCreateUserNamespace() clone() failure: EPERM` satırı ilk görüldüğünde güvenlik kuralları gevşetilmeden tek seferlik Türkçe bilgilendirme eklenir.
+- **Doğru `bwrap` Hata Raporlaması:** `systemd-run` içindeki bir `bwrap:` hatası artık yanıltıcı `Cgroup v2 / systemd-run (Hata kodu: 107)` yerine gerçek `bwrap` hata satırıyla raporlanır.
+- **Belge Güncellemesi:** İndirme tablolarında Debian 13 paketinin yanına **Pardus 25** uyumluluk notu eklendi.
+
+## English
+
+- **Safe `/etc/localtime` & `/etc/timezone` Binding:** Under `--identity-mask`, the UTC TZif2 file is always bound onto tmpfs (`/run/safebox/utc.tzif`); `/etc/localtime` and `/etc/timezone` are only bind-mounted when the RootFS target resolves to an existing regular file, preventing `bwrap 0.8.0` crashes on broken/missing symlinks while updating writable `/etc` safely in `guest-init`.
+- **Guest Log Level (`[MİSAFİR]`):** Runtime stderr from guest applications (`Thunar`, `Firefox`, `dbus-daemon`, etc.) is classified as `[MİSAFİR]` instead of `[ERROR] systemd-run:`, with a one-time explanation when nested user namespace creation is intentionally blocked (`EPERM`).
+- **Accurate `bwrap` Failure Reporting:** `bwrap:` startup failures inside `systemd-run` are now reported with the actual `bwrap` error line instead of a misleading Cgroup v2 / `systemd-run` exit code `107`.
+- **Documentation:** Added **Pardus 25** alongside Debian 13 in the release download tables.
+
 # SafeBox v2.6.1
 
 ## Türkçe
