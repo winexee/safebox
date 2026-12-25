@@ -1,3 +1,19 @@
+# SafeBox v2.6.1
+
+## Türkçe
+
+- **Ortalanmış CPU ve Bellek (MB) Seçicileri & Sistem Sınırı Kontrolü:** `[-][sayı][+]` biçiminde klavyeden sayı girilebilen CPU ve MB cinsinden RAM seçicileri eklendi; hem arayüzde hem `safebox-core` arka ucunda gerçek sistem CPU çekirdek sayısı ve `/proc/meminfo` `MemTotal` sınırları zorunlu olarak doğrulanır.
+- **Yüksek Çözünürlüklü Simgeler:** Temiz vektör `safebox.svg` kaynağından `16x16`–`512x512` arası 10 boyutta `hicolor` PNG simgeleri üretilip `.deb` (`gtk-update-icon-cache` dahil) ve Arch `PKGBUILD` paketlerine eklendi.
+- **Xephyr Pencere Büyütme & Tam Ekran:** `Xephyr -resizeable` desteği denetlenir ve misafir `xrandr` boyut izleyici ile pencere büyütülünce siyah ölü şerit oluşması giderildi; ana pencereye `F11` / `Esc` tam ekran düğmesi ve Xephyr için **"Tam ekran başlat"** (`--fullscreen`) seçeneği eklendi.
+- **Çakışan Ayarlar, `TZ=UTC` ve `fuse-overlayfs` + Multi-UID:** Ağ açıkken yerel ağ kısıtı, deneysel `sudo` açıkken ek dosya erişim kilidi pasif/kapalı gösterilir ve çakışma kalkınca önceki tercih geri yüklenir; `identity_mask` için UTC `/etc/localtime` + D-Bus `TZ` aktarımı ve `fuse-overlayfs` + Multi-UID için güvenli tek-UID geri düşüşü eklendi.
+
+## English
+
+- **Centered CPU & Memory (MB) Steppers with Host Limit Enforcement:** Replaced CPU and memory controls with linked `[-][number][+]` steppers (MB precision for RAM, 80% headroom warning) backed by host CPU and `/proc/meminfo` `MemTotal` clamping in both the GUI and `safebox-core`.
+- **High-Resolution Hicolor Icons:** Rendered 10 PNG icon sizes (`16x16` through `512x512`) from pure-vector `safebox.svg` and packaged them in `.deb` (with `gtk-update-icon-cache`) and Arch `PKGBUILD`.
+- **Xephyr Dynamic Resizing & Fullscreen:** Added `Xephyr -resizeable` capability probing, a lightweight guest `xrandr` resize watcher to eliminate black dead strips on window resize, a main-window fullscreen button (`F11` / `Esc`), and a **"Start fullscreen"** (`--fullscreen`) option for Xephyr.
+- **Conflicting Toggle Gating, `TZ=UTC`, and `fuse-overlayfs` + Multi-UID:** Automatically disables/clears conflicting toggles (`strict-seccomp` when network is on, `landlock` when experimental `sudo` is on) and restores prior choices when re-enabled; binds UTC `/etc/localtime` and exports `TZ` over D-Bus under `--identity-mask`, and safely falls back to single-UID sudo when `fuse-overlayfs` is active.
+
 # SafeBox v2.6.0
 
 ## Türkçe

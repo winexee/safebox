@@ -1,3 +1,20 @@
+safebox (2.6.1-1) stable; urgency=medium
+
+  * Replace CPU and memory controls with centered [-][number][+] steppers
+    (MB RAM precision, 80% headroom warning) backed by host CPU and
+    /proc/meminfo MemTotal enforcement in both GUI and safebox-core.
+  * Generate crisp 16x16 through 512x512 hicolor PNG icons from pure-vector
+    safebox.svg and run gtk-update-icon-cache in postinst.
+  * Probe Xephyr -resizeable support, add a lightweight guest xrandr resize
+    watcher to eliminate black dead strips on resize, add a main-window
+    fullscreen button (F11/Esc), and add --fullscreen for Xephyr.
+  * Automatically gate conflicting toggles (strict-seccomp under network,
+    landlock under experimental sudo), bind UTC /etc/localtime + D-Bus TZ
+    under --identity-mask, and fall back safely to single-UID sudo when
+    fuse-overlayfs is active.
+
+ -- Mehmet Akif Şahin <mehmetakifsahin500@gmail.com>  Fri, 25 Dec 2026 23:55:22 +0300
+
 safebox (2.6.0-1) stable; urgency=medium
 
   * Add real fuse-overlayfs fallback engine for older Bubblewrap versions
