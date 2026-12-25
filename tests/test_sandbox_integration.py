@@ -91,6 +91,10 @@ def compile_mock_xephyr(dest_path):
 #include <unistd.h>
 
 int main(int argc, char **argv) {
+    if (argc > 1 && (strcmp(argv[1], "-help") == 0 || strcmp(argv[1], "--help") == 0)) {
+        printf("-resizeable\\n");
+        return 0;
+    }
     const char *ign = getenv("MOCK_XEPHYR_IGNORE_TERM");
     if (ign && strcmp(ign, "1") == 0) {
         signal(SIGTERM, SIG_IGN);
@@ -139,6 +143,10 @@ int main(int argc, char **argv) {
 use std::{env, fs, thread, time::Duration};
 extern "C" { fn signal(sig: i32, handler: usize) -> usize; }
 fn main() {
+    if env::args().skip(1).any(|a| a == "-help" || a == "--help") {
+        println!("-resizeable");
+        return;
+    }
     if env::var_os("MOCK_XEPHYR_IGNORE_TERM").is_some_and(|v| v == "1") {
         unsafe { signal(15, 1); }
     }

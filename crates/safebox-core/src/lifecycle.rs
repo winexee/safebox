@@ -1170,17 +1170,62 @@ fn remove_display_files_if_owned(lock_path: &Path, socket_path: &Path, pid: u32)
     }
 }
 
-fn xephyr_supports_flag(xephyr_bin: &Path, flag: &str) -> bool {
-    let Ok(output) = Command::new(xephyr_bin)
+fn xephyr_supports_flag_with_timeout(xephyr_bin: &Path, flag: &str, timeout: Duration) -> bool {
+    let Ok(mut child) = Command::new(xephyr_bin)
         .arg("-help")
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
     else {
         return false;
     };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+        }
+        buf
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut finished = false;
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                finished = true;
+                break;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(_) => break,
+        }
+    }
+    if !finished {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stdout_reader.join();
+        let _ = stderr_reader.join();
+        return false;
+    }
+
+    let stdout_bytes = stdout_reader.join().unwrap_or_default();
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     stdout.contains(flag) || stderr.contains(flag)
+}
+
+fn xephyr_supports_flag(xephyr_bin: &Path, flag: &str) -> bool {
+    xephyr_supports_flag_with_timeout(xephyr_bin, flag, Duration::from_secs(2))
 }
 
 fn build_xephyr_args(
@@ -3991,5 +4036,33 @@ mod tests {
         assert!(full.contains(&"-fullscreen".to_string()));
         assert!(!full.contains(&"-resizeable".to_string()));
         assert!(!full.contains(&"-screen".to_string()));
+
+        // Verify xephyr_supports_flag_with_timeout detects flags and times out hanging helpers.
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = env::temp_dir().join(format!("safebox_xephyr_probe_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let ok_bin = tmp.join("xephyr-ok");
+        fs::write(&ok_bin, "#!/bin/sh\necho 'usage: Xephyr -resizeable'\n").unwrap();
+        fs::set_permissions(&ok_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(xephyr_supports_flag_with_timeout(
+            &ok_bin,
+            "-resizeable",
+            Duration::from_secs(2)
+        ));
+
+        let hang_bin = tmp.join("xephyr-hang");
+        fs::write(&hang_bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&hang_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        assert!(!xephyr_supports_flag_with_timeout(
+            &hang_bin,
+            "-resizeable",
+            Duration::from_millis(250)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -102,6 +102,10 @@ fn main() {
         unsafe { signal(15, 1); } // SIG_IGN for SIGTERM
     }
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-help" || a == "--help") {
+        println!("-resizeable");
+        return;
+    }
     if let Some(disp) = args.first().and_then(|s| s.strip_prefix(':')) {
         let _ = fs::write(format!("/tmp/.X{disp}-lock"), format!("{}\n", std::process::id()));
         let _ = fs::create_dir_all("/tmp/.X11-unix");
@@ -282,6 +286,7 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
         &mock_bin.join("Xephyr"),
         &format!(
             "#!/usr/bin/env bash\n\
+             if [ \"${{1:-}}\" = \"-help\" ] || [ \"${{1:-}}\" = \"--help\" ]; then echo '-resizeable'; exit 0; fi\n\
              if [ \"${{1:-}}\" = \"--version\" ]; then echo 'bubblewrap 0.12.0'; exit 0; fi\n\
              echo \"$*\" > \"{}\"\n\
              disp=\"${{1#:}}\"\n\
@@ -304,6 +309,7 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
         &mock_bin.join("systemd-run"),
         &format!(
             "#!/usr/bin/env bash\n\
+             if [ \"${{1:-}}\" = \"-help\" ] || [ \"${{1:-}}\" = \"--help\" ]; then echo '-resizeable'; exit 0; fi\n\
              if [ \"${{1:-}}\" = \"--version\" ]; then echo 'bubblewrap 0.12.0'; exit 0; fi\n\
              echo \"$*\" > \"{}\"\n\
              while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--exec-bwrap\" ] && [[ \"$1\" != *\"safebox-core\" ]]; do shift; done\n\
@@ -315,6 +321,7 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
         &mock_bin.join("bwrap"),
         &format!(
             "#!/usr/bin/env bash\n\
+             if [ \"${{1:-}}\" = \"-help\" ] || [ \"${{1:-}}\" = \"--help\" ]; then echo '-resizeable'; exit 0; fi\n\
              if [ \"${{1:-}}\" = \"--version\" ]; then echo 'bubblewrap 0.12.0'; exit 0; fi\n\
              echo \"$*\" > \"{}\"\n\
              echo \"FD7_BYTES=$(wc -c <&7 2>/dev/null || echo ERR)\" > \"{}\"\n\
