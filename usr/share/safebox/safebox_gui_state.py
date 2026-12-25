@@ -62,6 +62,8 @@ class PermissionDefaults:
     disable_swap: bool = True
     identity_mask: bool = False
     quarantine_export: bool = False
+    landlock: bool = False
+    non_dumpable: bool = False
 
 
 DEFAULT_PERMISSIONS = PermissionDefaults()
@@ -326,6 +328,9 @@ TRANSLATIONS = {
         "isolation_factor_pids_default": "Cgroup PID limit active (TasksMax={pids}).",
         "isolation_factor_pids_high": "Higher PID limit selected (TasksMax={pids}) (-3).",
         "isolation_factor_identity_mask": "Identity/trace masking active (random hostname, UTC, C.UTF-8) (+3).",
+        "isolation_factor_landlock": "Landlock LSM additional kernel lock enabled (+5).",
+        "isolation_factor_landlock_sudo": "Landlock LSM enabled (FS rules gracefully skipped under experimental sudo).",
+        "isolation_factor_non_dumpable": "Pre-exec PR_SET_DUMPABLE=0 wrapper active (post-exec core dumps blocked by RLIMIT_CORE=0, ptrace by PID ns + Seccomp) (+1).",
         "pids_limit": "Process limit (Cgroup pids.max)",
         "pids_limit_description": "Limits maximum concurrent processes/threads to mitigate fork bombs.",
         "pids_limit_512": "512 (Strict)",
@@ -346,6 +351,10 @@ TRANSLATIONS = {
         "identity_mask_description": "Uses a random per-session hostname (safebox-<hex>), TZ=UTC, and C.UTF-8 locale.",
         "quarantine_export": "Controlled exit / quarantine folder",
         "quarantine_export_description": "Mounts /home/safebox/Karantina-Cikis; on exit, exports verified regular files (O_NOFOLLOW, no hardlinks/symlinks/special files, quotas) as 0600 non-exec into ~/SafeBox-Karantina.",
+        "landlock_lsm": "Landlock LSM extra lock",
+        "landlock_lsm_description": "Applies an additional kernel Landlock LSM policy inside the guest (FS + ABI v4 TCP block when network is off & Strict Seccomp is on). Gracefully falls back if unsupported or under experimental sudo.",
+        "non_dumpable": "Non-dumpable pre-exec wrapper (PR_SET_DUMPABLE=0)",
+        "non_dumpable_description": "Sets PR_SET_DUMPABLE=0 on the pre-exec guest wrapper layer (Linux resets dumpable on execve of readable binaries; post-exec core dumps stay blocked by RLIMIT_CORE=0 and ptrace by PID namespace + Seccomp).",
         "watchdog_event_pids_max": "[WATCHDOG] Cgroup PID limit hit (+{delta}, total: {total}) — fork/process creation blocked.",
         "watchdog_event_mem_high": "[WATCHDOG] Cgroup memory high threshold hit (+{delta}, total: {total}).",
         "watchdog_event_mem_max": "[WATCHDOG] Cgroup memory limit reached (+{delta}, total: {total}).",
@@ -613,6 +622,9 @@ TRANSLATIONS = {
         "isolation_factor_pids_default": "Cgroup PID sınırı etkin (TasksMax={pids}).",
         "isolation_factor_pids_high": "Yüksek PID sınırı seçili (TasksMax={pids}) (-3).",
         "isolation_factor_identity_mask": "Kimlik/iz maskeleme etkin (rastgele hostname, UTC, C.UTF-8) (+3).",
+        "isolation_factor_landlock": "Landlock LSM ek çekirdek kilidi etkin (+5).",
+        "isolation_factor_landlock_sudo": "Landlock LSM etkin (deneysel sudo nedeniyle FS kuralları zarifçe atlanır).",
+        "isolation_factor_non_dumpable": "Exec öncesi PR_SET_DUMPABLE=0 sarmalayıcısı etkin (exec sonrası core dump RLIMIT_CORE=0, ptrace PID ad alanı + Seccomp ile engellenir) (+1).",
         "pids_limit": "Süreç sınırı (Cgroup pids.max)",
         "pids_limit_description": "Fork bomb saldırılarına karşı eşzamanlı süreç/iş parçacığı sayısını sınırlar.",
         "pids_limit_512": "512 (Sıkı)",
@@ -633,6 +645,10 @@ TRANSLATIONS = {
         "identity_mask_description": "Her oturumda rastgele hostname (safebox-<hex>), TZ=UTC ve C.UTF-8 yerel ayarı kullanır.",
         "quarantine_export": "Kontrollü çıkış / karantina klasörü",
         "quarantine_export_description": "/home/safebox/Karantina-Cikis klasörünü bağlar; kapanışta yalnızca doğrulanmış normal dosyaları (O_NOFOLLOW, symlink/hardlink/özel dosya reddi, kota) 0600 (çalıştırma bitsiz) olarak ~/SafeBox-Karantina altına aktarır.",
+        "landlock_lsm": "Landlock LSM ek çekirdek kilidi",
+        "landlock_lsm_description": "Guest içinde ek Landlock LSM dosya sistemi (ve ağ kapalı + Ek Sıkı Seccomp açıkken ABI v4 TCP) kilidi uygular. Çekirdek desteklemezse veya deneysel sudo açıksa zarif geri düşüş yapar.",
+        "non_dumpable": "Exec öncesi döküm kilidi (PR_SET_DUMPABLE=0)",
+        "non_dumpable_description": "Exec öncesi guest sarmalayıcı katmanında PR_SET_DUMPABLE=0 uygular (Linux çekirdeği okunabilir ikilinin execve çağrısında dumpable bayrağını 1'e sıfırlar; exec sonrası core dump koruması RLIMIT_CORE=0, ptrace koruması PID ad alanı + Seccomp ile sağlanır).",
         "watchdog_event_pids_max": "[WATCHDOG] Cgroup PID sınırı aşıldı (+{delta}, toplam: {total}) — yeni süreç oluşturma engellendi.",
         "watchdog_event_mem_high": "[WATCHDOG] Cgroup bellek yüksek eşiği aşıldı (+{delta}, toplam: {total}).",
         "watchdog_event_mem_max": "[WATCHDOG] Cgroup bellek sınırı aşıldı (+{delta}, toplam: {total}).",
@@ -976,6 +992,8 @@ def calculate_isolation_score(
     pids_max=DEFAULT_PIDS_MAX,
     disable_swap=True,
     identity_mask=False,
+    landlock=False,
+    non_dumpable=False,
     language="tr",
 ):
     """Compute a non-blocking 0-100 live isolation score and per-setting explanations."""
@@ -1063,6 +1081,17 @@ def calculate_isolation_score(
     if identity_mask:
         score += 3
         add_factor("protective", 3, "isolation_factor_identity_mask")
+
+    if landlock:
+        if experimental_sudo:
+            add_factor("protective", 0, "isolation_factor_landlock_sudo")
+        else:
+            score += 5
+            add_factor("protective", 5, "isolation_factor_landlock")
+
+    if non_dumpable:
+        score += 1
+        add_factor("protective", 1, "isolation_factor_non_dumpable")
 
     score = max(0, min(100, score))
     if score >= 80:

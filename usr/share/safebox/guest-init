@@ -1344,6 +1344,31 @@ XFCEEOF
     session_command=(/tmp/.guest-xfce-session.sh)
 fi
 
+if [ "${SAFEBOX_LANDLOCK:-0}" = "1" ] || [ "${SAFEBOX_NON_DUMPABLE:-0}" = "1" ]; then
+    if command -v python3 >/dev/null 2>&1 && [ -r /home/safebox/.local/bin/guest_landlock.py ]; then
+        _safebox_ll_args=()
+        if [ "${SAFEBOX_LANDLOCK:-0}" = "1" ]; then
+            _safebox_ll_args+=(--landlock)
+            if [ "${SAFEBOX_WRITABLE_ROOTFS:-0}" = "1" ]; then
+                _safebox_ll_args+=(--writable-rootfs)
+            fi
+            if [ "${SAFEBOX_EXPERIMENTAL_SUDO:-0}" = "1" ]; then
+                _safebox_ll_args+=(--experimental-sudo)
+            fi
+            if [ "${SAFEBOX_LANDLOCK_BLOCK_TCP:-0}" = "1" ]; then
+                _safebox_ll_args+=(--block-tcp)
+            fi
+        fi
+        if [ "${SAFEBOX_NON_DUMPABLE:-0}" = "1" ]; then
+            _safebox_ll_args+=(--non-dumpable)
+        fi
+        session_command=(python3 /home/safebox/.local/bin/guest_landlock.py "${_safebox_ll_args[@]}" -- "${session_command[@]}")
+        unset _safebox_ll_args
+    else
+        printf '[WATCHDOG] Landlock/non-dumpable atlandı: guest içinde python3 veya guest_landlock.py bulunamadı.\n' >&2
+    fi
+fi
+
 guest_status=0
 run_guest_session "${session_command[@]}" || guest_status=$?
 if [ "$guest_status" -ne 0 ]; then

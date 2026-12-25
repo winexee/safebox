@@ -684,6 +684,19 @@ pub(crate) fn build_bwrap_args_with_hostname(
     if features.multi_uid {
         args.extend(["--setenv".into(), "SAFEBOX_MULTI_UID".into(), "1".into()]);
     }
+    if cfg.landlock {
+        args.extend(["--setenv".into(), "SAFEBOX_LANDLOCK".into(), "1".into()]);
+        if cfg.strict_seccomp && !cfg.net && cfg.seccomp {
+            args.extend([
+                "--setenv".into(),
+                "SAFEBOX_LANDLOCK_BLOCK_TCP".into(),
+                "1".into(),
+            ]);
+        }
+    }
+    if cfg.non_dumpable {
+        args.extend(["--setenv".into(), "SAFEBOX_NON_DUMPABLE".into(), "1".into()]);
+    }
 
     if cfg.identity_mask {
         args.extend([
@@ -954,6 +967,16 @@ pub(crate) fn build_bwrap_args_with_hostname(
         );
     }
 
+    let landlock_helper = cfg.share_dir.join("guest_landlock.py");
+    if landlock_helper.is_file() {
+        push_bind(
+            &mut args,
+            "--ro-bind",
+            &landlock_helper,
+            "/home/safebox/.local/bin/guest_landlock.py",
+        );
+    }
+
     push_bind(
         &mut args,
         "--ro-bind",
@@ -1142,6 +1165,8 @@ mod tests {
             strict_seccomp: false,
             identity_mask: false,
             quarantine_export: false,
+            landlock: false,
+            non_dumpable: false,
         };
         let mut log = None;
         let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();
@@ -1214,6 +1239,8 @@ mod tests {
             strict_seccomp: false,
             identity_mask: false,
             quarantine_export: false,
+            landlock: false,
+            non_dumpable: false,
         };
         let mut log = None;
         let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();
@@ -1574,6 +1601,8 @@ mod tests {
             strict_seccomp: false,
             identity_mask: false,
             quarantine_export: false,
+            landlock: false,
+            non_dumpable: false,
         };
         let mut log = None;
         let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();
@@ -1661,6 +1690,8 @@ mod tests {
             strict_seccomp: false,
             identity_mask: false,
             quarantine_export: false,
+            landlock: false,
+            non_dumpable: false,
         };
         let mut log = None;
         let err = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap_err();
@@ -1769,6 +1800,8 @@ mod tests {
             strict_seccomp: false,
             identity_mask: false,
             quarantine_export: false,
+            landlock: false,
+            non_dumpable: false,
         };
 
         let prev_home = env::var_os("HOME");
@@ -1815,6 +1848,8 @@ mod tests {
             strict_seccomp: false,
             identity_mask: false,
             quarantine_export: false,
+            landlock: false,
+            non_dumpable: false,
         };
         let mut log = None;
         let default_args = build_bwrap_args(&default_cfg, &paths, ":10", &mut log).unwrap();
@@ -2008,6 +2043,8 @@ mod tests {
             strict_seccomp: false,
             identity_mask: false,
             quarantine_export: false,
+            landlock: false,
+            non_dumpable: false,
         };
         let mut balanced_cfg = strict_cfg.clone();
         balanced_cfg.net = true;
@@ -2193,6 +2230,8 @@ mod tests {
             strict_seccomp: false,
             identity_mask: true,
             quarantine_export: false,
+            landlock: false,
+            non_dumpable: false,
         };
         let mut log = None;
         let args = build_bwrap_args_with_hostname(

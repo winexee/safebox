@@ -311,6 +311,8 @@ mod tests {
             strict_seccomp: false,
             identity_mask: false,
             quarantine_export: false,
+            landlock: false,
+            non_dumpable: false,
         };
         let mut log = None;
         let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();

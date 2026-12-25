@@ -552,6 +552,20 @@ class SafeBoxGUI:
             row.add_suffix(badge)
         return row
 
+    def _compat_switch_row(self, group, attribute, title_key, subtitle_key, enabled):
+        """Libadwaita 1.2-compatible switch row using Adw.ActionRow + Gtk.Switch."""
+        row = self.Adw.ActionRow()
+        self._bind(row, "set_title", title_key)
+        self._bind(row, "set_subtitle", subtitle_key)
+        switch = self.Gtk.Switch()
+        switch.set_active(enabled)
+        switch.set_valign(self.Gtk.Align.CENTER)
+        row.add_suffix(switch)
+        row.set_activatable_widget(switch)
+        group.add(row)
+        setattr(self, attribute, switch)
+        return switch
+
     def _build_permissions(self):
         page = self._page_box()
         score_group = self._preferences_group(page, "isolation_score_group")
@@ -615,6 +629,20 @@ class SafeBoxGUI:
             DEFAULT_PERMISSIONS.identity_mask,
             False,
         )
+        self.chk_landlock = self._compat_switch_row(
+            group,
+            "chk_landlock",
+            "landlock_lsm",
+            "landlock_lsm_description",
+            DEFAULT_PERMISSIONS.landlock,
+        )
+        self.chk_non_dumpable = self._compat_switch_row(
+            group,
+            "chk_non_dumpable",
+            "non_dumpable",
+            "non_dumpable_description",
+            DEFAULT_PERMISSIONS.non_dumpable,
+        )
         self.clipboard_combo = self._combo_row(
             group,
             "clipboard_sharing",
@@ -658,6 +686,8 @@ class SafeBoxGUI:
             self.chk_quarantine_export,
             self.chk_experimental_writable,
             self.chk_identity_mask,
+            self.chk_landlock,
+            self.chk_non_dumpable,
         ):
             row.connect("notify::active", self._on_permission_toggled)
 
@@ -1145,6 +1175,14 @@ class SafeBoxGUI:
         sw = getattr(self, "chk_quarantine_export", None)
         return bool(sw.get_active()) if sw is not None else DEFAULT_PERMISSIONS.quarantine_export
 
+    def _current_landlock(self):
+        sw = getattr(self, "chk_landlock", None)
+        return bool(sw.get_active()) if sw is not None else DEFAULT_PERMISSIONS.landlock
+
+    def _current_non_dumpable(self):
+        sw = getattr(self, "chk_non_dumpable", None)
+        return bool(sw.get_active()) if sw is not None else DEFAULT_PERMISSIONS.non_dumpable
+
     def _update_isolation_score_display(self):
         mode = (
             SANDBOX_MODES[self.sandbox_mode_combo.get_selected()]
@@ -1171,6 +1209,8 @@ class SafeBoxGUI:
             pids_max=self._current_pids_max(),
             disable_swap=self._current_disable_swap(),
             identity_mask=self._current_identity_mask(),
+            landlock=self._current_landlock(),
+            non_dumpable=self._current_non_dumpable(),
             language=self.language,
         )
         self._last_isolation_score = result
@@ -2584,6 +2624,8 @@ class SafeBoxGUI:
         strict_seccomp = self._current_strict_seccomp()
         identity_mask = self._current_identity_mask()
         quarantine_export = self._current_quarantine_export()
+        landlock = self._current_landlock()
+        non_dumpable = self._current_non_dumpable()
 
         self.btn_import_file.set_sensitive(False)
         self._stop_requested = False
@@ -2639,6 +2681,10 @@ class SafeBoxGUI:
                 cmd.append("--identity-mask")
             if quarantine_export:
                 cmd.append("--quarantine-export")
+            if landlock:
+                cmd.append("--landlock")
+            if non_dumpable:
+                cmd.append("--non-dumpable")
             cmd.extend(
                 [
                     ram,

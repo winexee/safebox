@@ -2534,6 +2534,161 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
             "LANG=C.UTF-8|LC_ALL=C.UTF-8|LC_MESSAGES=C.UTF-8",
         )
 
+    def test_wave3_landlock_abi_enforcement_fallback_and_non_dumpable(self):
+        import ctypes
+        import errno
+        import importlib.util
+        import io
+
+        ll_path = os.path.join(REPO_ROOT, "usr", "share", "safebox", "guest_landlock.py")
+        spec = importlib.util.spec_from_file_location("guest_landlock", ll_path)
+        guest_landlock = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guest_landlock)
+
+        # 1. ABI struct sizes and bitmask checks (v1-v4, no v5 IOCTL_DEV bit 15)
+        self.assertEqual(ctypes.sizeof(guest_landlock.LandlockRulesetAttrV1), 8)
+        self.assertEqual(ctypes.sizeof(guest_landlock.LandlockRulesetAttrV4), 16)
+        self.assertEqual(guest_landlock.LANDLOCK_PATH_BENEATH_SIZE, 12)
+        self.assertEqual(guest_landlock.handled_fs_mask_for_abi(1), 0x1FFF)
+        self.assertEqual(guest_landlock.handled_fs_mask_for_abi(2), 0x3FFF)
+        self.assertEqual(guest_landlock.handled_fs_mask_for_abi(3), 0x7FFF)
+        self.assertEqual(guest_landlock.handled_fs_mask_for_abi(5), 0x7FFF)
+
+        # 2. Graceful fallback when kernel returns ENOSYS
+        class FakeLibcNosys:
+            def syscall(self, *args):
+                ctypes.set_errno(errno.ENOSYS)
+                return -1
+
+            def prctl(self, *args):
+                return 0
+
+        stderr_buf = io.StringIO()
+        with unittest.mock.patch.object(guest_landlock.sys, "stderr", stderr_buf):
+            ok, abi, status = guest_landlock.apply_landlock(libc=FakeLibcNosys())
+        self.assertFalse(ok)
+        self.assertIsNone(abi)
+        self.assertEqual(status, "unsupported")
+        self.assertIn("[WATCHDOG] Landlock desteklenmiyor, atlandi", stderr_buf.getvalue())
+
+        # 3. Graceful FS skip under experimental_sudo (when block_tcp=False)
+        class FakeLibcAbi4:
+            def syscall(self, nr, *args):
+                if nr.value == guest_landlock.SYS_LANDLOCK_CREATE_RULESET and args[2].value == 1:
+                    return 4
+                return -1
+
+            def prctl(self, *args):
+                return 0
+
+        stderr_sudo = io.StringIO()
+        with unittest.mock.patch.object(guest_landlock.sys, "stderr", stderr_sudo):
+            ok, abi, status = guest_landlock.apply_landlock(
+                experimental_sudo=True, block_tcp=False, libc=FakeLibcAbi4()
+            )
+        self.assertFalse(ok)
+        self.assertEqual(abi, 4)
+        self.assertEqual(status, "skipped_sudo")
+        self.assertIn("Deneysel sudo", stderr_sudo.getvalue())
+
+        # 4. Real kernel enforcement in isolated subprocess (if kernel supports Landlock)
+        live_abi = guest_landlock.detect_landlock_abi()
+        if live_abi is not None and live_abi >= 1:
+            with tempfile.TemporaryDirectory() as tmp:
+                ro_dir = os.path.join(tmp, "ro_dir")
+                rw_dir = os.path.join(tmp, "rw_dir")
+                os.makedirs(ro_dir)
+                os.makedirs(rw_dir)
+                with open(os.path.join(ro_dir, "existing.txt"), "w", encoding="utf-8") as fh:
+                    fh.write("read-ok")
+
+                probe = (
+                    "import os, sys\n"
+                    f"ro_dir, rw_dir = {ro_dir!r}, {rw_dir!r}\n"
+                    "assert open(os.path.join(ro_dir, 'existing.txt')).read() == 'read-ok'\n"
+                    "try:\n"
+                    "    open(os.path.join(ro_dir, 'denied.txt'), 'w').write('no')\n"
+                    "    sys.exit(2)\n"
+                    "except PermissionError:\n"
+                    "    pass\n"
+                    "open(os.path.join(rw_dir, 'allowed.txt'), 'w').write('yes')\n"
+                    "print('LANDLOCK_ENFORCED_OK')\n"
+                )
+                cmd = [
+                    sys.executable,
+                    ll_path,
+                    "--landlock",
+                    "--custom-only",
+                    "--ro-path",
+                    ro_dir,
+                    "--rw-path",
+                    rw_dir,
+                ]
+                for sys_ro in ("/usr", "/lib", "/lib64", "/bin", "/etc", "/proc", "/dev"):
+                    if os.path.exists(sys_ro):
+                        cmd.extend(["--ro-path", sys_ro])
+                cmd.extend(["--", sys.executable, "-c", probe])
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+                self.assertEqual(
+                    res.returncode,
+                    0,
+                    f"stdout={res.stdout} stderr={res.stderr}",
+                )
+                self.assertIn("LANDLOCK_ENFORCED_OK", res.stdout)
+                self.assertIn("Landlock LSM etkinleştirildi", res.stderr)
+
+        # 5. Real PR_SET_DUMPABLE=0 check in isolated subprocess
+        # (Note: Linux resets dumpable on execve of readable binaries, so verify in-process after prctl)
+        dump_probe = (
+            "import ctypes, importlib.util\n"
+            f"spec = importlib.util.spec_from_file_location('guest_landlock', {ll_path!r})\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "assert mod.apply_non_dumpable() is True\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "val = libc.prctl(3, 0, 0, 0, 0)\n"  # PR_GET_DUMPABLE == 3
+            "assert val == 0, f'expected dumpable=0, got {val}'\n"
+            "print('NON_DUMPABLE_OK')\n"
+        )
+        res_nd = subprocess.run(
+            [sys.executable, "-c", dump_probe],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            res_nd.returncode, 0, f"stdout={res_nd.stdout} stderr={res_nd.stderr}"
+        )
+        self.assertIn("NON_DUMPABLE_OK", res_nd.stdout)
+        self.assertIn("PR_SET_DUMPABLE=0", res_nd.stderr)
+
+        # 6. Isolation score reflects landlock (+5, or 0 under experimental_sudo) and non_dumpable (+1)
+        ll_score = safebox_gui_state.calculate_isolation_score(
+            sandbox_mode="rootfs",
+            seccomp=True,
+            landlock=True,
+            non_dumpable=True,
+            language="tr",
+        )
+        self.assertEqual(ll_score["score"], 96)
+        self.assertTrue(
+            any(f["key"] == "isolation_factor_landlock" for f in ll_score["factors"])
+        )
+        self.assertTrue(
+            any(f["key"] == "isolation_factor_non_dumpable" for f in ll_score["factors"])
+        )
+        sudo_ll = safebox_gui_state.calculate_isolation_score(
+            sandbox_mode="rootfs",
+            seccomp=True,
+            experimental_sudo=True,
+            landlock=True,
+            language="en",
+        )
+        self.assertEqual(sudo_ll["score"], 75)
+        self.assertTrue(
+            any(f["key"] == "isolation_factor_landlock_sudo" for f in sudo_ll["factors"])
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

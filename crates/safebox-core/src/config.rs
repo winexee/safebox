@@ -101,6 +101,8 @@ pub struct SandboxConfig {
     pub strict_seccomp: bool,
     pub identity_mask: bool,
     pub quarantine_export: bool,
+    pub landlock: bool,
+    pub non_dumpable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -512,6 +514,24 @@ where
             ));
         }
     };
+    let mut landlock = match env::var("SAFEBOX_LANDLOCK").ok().as_deref() {
+        None | Some("") | Some("0") => false,
+        Some("1") => true,
+        Some(other) => {
+            return Err(format!(
+                "[HATA] Geçersiz SAFEBOX_LANDLOCK değeri: {other} (0 veya 1 olmalı)"
+            ));
+        }
+    };
+    let mut non_dumpable = match env::var("SAFEBOX_NON_DUMPABLE").ok().as_deref() {
+        None | Some("") | Some("0") => false,
+        Some("1") => true,
+        Some(other) => {
+            return Err(format!(
+                "[HATA] Geçersiz SAFEBOX_NON_DUMPABLE değeri: {other} (0 veya 1 olmalı)"
+            ));
+        }
+    };
     let mut positionals: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -587,6 +607,12 @@ where
             }
             "--quarantine-export" => {
                 quarantine_export = true;
+            }
+            "--landlock" => {
+                landlock = true;
+            }
+            "--non-dumpable" => {
+                non_dumpable = true;
             }
             "--share-dir" => {
                 i += 1;
@@ -689,6 +715,8 @@ where
         strict_seccomp,
         identity_mask,
         quarantine_export,
+        landlock,
+        non_dumpable,
     }))
 }
 
@@ -1329,6 +1357,8 @@ mod tests {
         assert!(!def_cfg.strict_seccomp);
         assert!(!def_cfg.identity_mask);
         assert!(!def_cfg.quarantine_export);
+        assert!(!def_cfg.landlock);
+        assert!(!def_cfg.non_dumpable);
 
         let CliAction::Run(custom) = parse_args([
             "--pids-max",
@@ -1337,6 +1367,8 @@ mod tests {
             "--strict-seccomp",
             "--identity-mask",
             "--quarantine-export",
+            "--landlock",
+            "--non-dumpable",
             "--share-dir=/tmp/nonexistent",
         ])
         .unwrap() else {
@@ -1347,6 +1379,8 @@ mod tests {
         assert!(custom.strict_seccomp);
         assert!(custom.identity_mask);
         assert!(custom.quarantine_export);
+        assert!(custom.landlock);
+        assert!(custom.non_dumpable);
 
         let CliAction::Run(eq_cfg) =
             parse_args(["--pids-max=2048", "--disable-swap", "--share-dir=/tmp/x"]).unwrap()

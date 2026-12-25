@@ -68,7 +68,9 @@ pub(crate) fn write_state_json(
          \x20 \"pids_max\": {},\n\
          \x20 \"disable_swap\": {},\n\
          \x20 \"identity_mask\": {},\n\
-         \x20 \"quarantine_export\": {}\n\
+         \x20 \"quarantine_export\": {},\n\
+         \x20 \"landlock\": {},\n\
+         \x20 \"non_dumpable\": {}\n\
          }}\n",
         json_escape(VERSION),
         cfg.mode.as_str(),
@@ -90,7 +92,9 @@ pub(crate) fn write_state_json(
         cfg.pids_max,
         cfg.disable_swap,
         cfg.identity_mask,
-        cfg.quarantine_export
+        cfg.quarantine_export,
+        cfg.landlock,
+        cfg.non_dumpable
     );
     sys::write_secure_file(path, payload.as_bytes())
 }
@@ -652,6 +656,16 @@ fn try_build_status_json_payload(
     } else {
         None
     };
+    let landlock = if running {
+        extract_json_bool(&state_raw, "landlock")
+    } else {
+        None
+    };
+    let non_dumpable = if running {
+        extract_json_bool(&state_raw, "non_dumpable")
+    } else {
+        None
+    };
     let audio = if running {
         extract_json_bool(&state_raw, "audio")
     } else {
@@ -703,6 +717,8 @@ fn try_build_status_json_payload(
          \x20 \"disable_swap\": {},\n\
          \x20 \"identity_mask\": {},\n\
          \x20 \"quarantine_export\": {},\n\
+         \x20 \"landlock\": {},\n\
+         \x20 \"non_dumpable\": {},\n\
          \x20 \"audio\": {},\n\
          \x20 \"share_folder\": {},\n\
          \x20 \"cgroup_ok\": {cgroup_ok},\n\
@@ -746,6 +762,8 @@ fn try_build_status_json_payload(
         opt_bool(disable_swap),
         opt_bool(identity_mask),
         opt_bool(quarantine_export),
+        opt_bool(landlock),
+        opt_bool(non_dumpable),
         opt_bool(audio),
         opt_bool(share_folder),
         opt_str(no_new_privs),
@@ -1080,6 +1098,8 @@ mod tests {
             strict_seccomp: false,
             identity_mask: false,
             quarantine_export: false,
+            landlock: false,
+            non_dumpable: false,
         };
         write_state_json(&paths.state_json, &cfg, 2, ":10", DEFAULT_HOSTNAME, None).unwrap();
         assert_eq!(

@@ -38,6 +38,8 @@ fn print_help() {
          \x20 --strict-seccomp    Ağ kapalıyken AF_INET/AF_INET6 (localhost dahil) soketlerini de engelle\n\
          \x20 --identity-mask     Rastgele hostname (safebox-<hex>), TZ=UTC ve C.UTF-8 uygula\n\
          \x20 --quarantine-export Kontrollü çıkış/karantina klasörü (/home/safebox/Karantina-Cikis -> ~/SafeBox-Karantina, 0600/non-exec)\n\
+         \x20 --landlock          Guest tarafında isteğe bağlı Landlock LSM kilidi (zarif geri düşüşlü)\n\
+         \x20 --non-dumpable      Guest oturumunda PR_SET_DUMPABLE=0 uygula (ptrace/core dump koruması)\n\
          \x20 --rootfs <YOL>      Varsayılan /var/lib/safebox/rootfs yerine özel RootFS yolu kullan (test amaçlı)\n\
          \x20 --share-dir <YOL>   Varsayılan paylaşım/varlık dizini yerine özel dizin kullan\n\
          \x20 -h, --help          Yardım metnini göster\n\
