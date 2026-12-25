@@ -1,3 +1,29 @@
+# SafeBox v2.5.0
+
+## Türkçe
+
+- **İsteğe Bağlı (Opt-in) Katmanlı Güvenlik Özellikleri (1–3. Dalga):**
+  - **Canlı İzolasyon Skoru ve Watchdog Olay Günlüğü:** 0–100 puanlı salt-okunur risk/koruma kırılımı; `pids.events`, `memory.events` ve pano kırpma/ANSI-BiDi temizleme olayları Watchdog günlüğünde raporlanır.
+  - **Cgroup v2 DoS Ayarları ve Süreç Sertleştirmesi:** Yapılandırılabilir `--pids-max` (`512` / `1536` / `2048`), `--disable-swap` / `--allow-swap`, `RLIMIT_CORE=0` (soft+hard) ve ağ kapalıyken `AF_INET`/`AF_INET6` soketlerini kesen opt-in `--strict-seccomp` eklendi.
+  - **Kimlik/İz Maskeleme (`--identity-mask`) ve Pano Boyut Seçici:** Oturumluk rastgele hostname, `TZ=UTC`, `C.UTF-8` ve seçilebilir `64 KiB` / `256 KiB` / `1 MiB` pano sınırı eklendi.
+  - **Kontrollü Çıkış / Karantina Klasörü (`--quarantine-export`):** FD-tabanlı `openat` + `O_NOFOLLOW`, `fstat` doğrulaması, kota sınırları ve `0600` (çalıştırma bitsiz) çıktı ile `~/SafeBox-Karantina/<UTC-id>/` aktarımı eklendi.
+  - **Guest Landlock LSM (`--landlock`) ve Exec Öncesi `--non-dumpable`:** Guest `python3` + `ctypes` (`guest_landlock.py`) üzerinden ABI v1–v4 Landlock desteği (desteklenmeyen çekirdekte ve `experimental_sudo` altında zarif geri düşüşlü).
+- **Çoklu Dağıtım Desteği ve Paketleme:**
+  - GTK4/Libadwaita arayüzü `Libadwaita >= 1.2` uyumluluğuna geçirildi (Debian 12 / Pardus 23 / Debian 13 / Ubuntu 22.04+ / 24.04+ / Arch Linux).
+  - `.deb` paketleri `-Zxz` sıkıştırma ile üretilir; Debian 12, Pardus 23, Debian 13, Ubuntu 24.04+ ve Arch Linux (`pkg.tar.zst` + `PKGBUILD`) için temiz kurulum testli çoklu dağıtım sürüm hattı eklendi.
+
+## English
+
+- **Opt-in Layered Security Features (Waves 1–3):**
+  - **Live Isolation Score & Watchdog Event Log:** Non-blocking 0–100 score with per-setting explanations, plus cgroup v2 `pids.events`/`memory.events` and clipboard truncation/sanitization event reporting.
+  - **Cgroup v2 DoS Controls & Process Hardening:** Configurable `--pids-max` (`512` / `1536` / `2048`), `--disable-swap` / `--allow-swap`, `RLIMIT_CORE=0` (soft+hard), and opt-in `--strict-seccomp` (`AF_INET`/`AF_INET6` denial when network is off).
+  - **Identity/Trace Masking (`--identity-mask`) & Clipboard Size Selector:** Per-session random hostname, `TZ=UTC`, `C.UTF-8`, and `64 KiB` / `256 KiB` / `1 MiB` clipboard size limits.
+  - **Controlled Exit / Quarantine Outbox (`--quarantine-export`):** FD-relative `openat` + `O_NOFOLLOW` + `fstat` validation with quotas and `0600` (non-exec) export into `~/SafeBox-Karantina/<UTC-id>/`.
+  - **Guest Landlock LSM (`--landlock`) & Pre-exec `--non-dumpable`:** Guest `python3` + `ctypes` (`guest_landlock.py`) supporting Landlock ABI v1–v4 with graceful fallback on unsupported kernels and under `experimental_sudo`.
+- **Multi-Distro Compatibility & Packaging:**
+  - Migrated GTK4/Libadwaita UI to `Libadwaita >= 1.2` (Debian 12 / Pardus 23 / Debian 13 / Ubuntu 22.04+ / 24.04+ / Arch Linux).
+  - Switched `.deb` compression to `-Zxz` and added a multi-distro release pipeline with real clean-install verification for Debian 12, Pardus 23, Debian 13, Ubuntu 24.04+, and Arch Linux.
+
 # SafeBox v2.4.0
 
 ## Türkçe

@@ -4,12 +4,13 @@
 # verified only via static CI cross-compilation rather than live ARM64 runs.
 # debootstrap is available in the official Arch [extra] repository (not AUR).
 pkgname=safebox
-pkgver=2.4.0
+pkgver=2.5.0
 pkgrel=1
 pkgdesc='Rust-powered Bubblewrap sandbox desktop'
 arch=('x86_64')
 url='https://github.com/winexee/safebox'
 license=('MIT')
+options=('!debug')
 depends=(
   'bubblewrap'
   'dbus'
@@ -62,6 +63,15 @@ package() {
 
   install -d "$pkgdir/usr/share/safebox"
   cp -a usr/share/safebox/. "$pkgdir/usr/share/safebox/"
+  if [ -s "$srcdir/rootfs.squashfs" ]; then
+    install -Dm644 "$srcdir/rootfs.squashfs" "$pkgdir/usr/share/safebox/rootfs.squashfs"
+  elif [ -s "$startdir/rootfs.squashfs" ]; then
+    install -Dm644 "$startdir/rootfs.squashfs" "$pkgdir/usr/share/safebox/rootfs.squashfs"
+  fi
+  if [ "${SAFEBOX_REQUIRE_ROOTFS:-0}" = "1" ] && [ ! -s "$pkgdir/usr/share/safebox/rootfs.squashfs" ]; then
+    echo "ERROR: rootfs.squashfs is required for release packaging but missing or empty!" >&2
+    return 1
+  fi
   find "$pkgdir/usr/share/safebox" -type d -name '__pycache__' -exec rm -rf {} +
   chmod -R u+rwX,go+rX,go-w "$pkgdir/usr/share/safebox"
   chmod 755 "$pkgdir/usr/share/safebox/guest-init" \

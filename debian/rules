@@ -23,7 +23,7 @@ override_dh_auto_install:
 	dh_auto_install
 
 override_dh_builddeb:
-	dh_builddeb -- -Zzstd -z1
+	dh_builddeb -- -Zxz -z1
 
 override_dh_auto_clean:
 	cargo clean || true

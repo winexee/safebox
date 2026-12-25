@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
-[![Release](https://img.shields.io/badge/Release-v2.4.0-brightgreen.svg)](https://github.com/winexee/safebox/releases)
+[![Release](https://img.shields.io/badge/Release-v2.5.0-brightgreen.svg)](https://github.com/winexee/safebox/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.82+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
@@ -12,7 +12,7 @@
 
 SafeBox is a **Rust** and **Bubblewrap**-based Linux namespace sandbox that provides a separate desktop session. It helps protect host files, but it is not a virtual machine (VM) and shares the host's Linux kernel.
 
-**v2.4.0:** Hardens `Isolated RootFS` defaults to fail-closed (`EXIT_MISSING_ROOTFS`) when `rootfs.squashfs` is missing or corrupt, closes host `/run/systemd/resolve` varlink socket exposure, blocks `TIOCSTI`/`TIOCLINUX` ioctls in Seccomp cBPF (`x86_64`/`aarch64`), adds `guest-init` env hygiene and strict `TZ`/audio-socket checks, trusts default `.desktop` launchers with verified `gio` checksums + `org.xfce.taskmanager` icon, and forwards `LANG`/`LC_MESSAGES` to D-Bus/XFCE. The published `.deb` bundles the XFCE `rootfs.squashfs` image; `Host Read-Only` runs only when explicitly selected.
+**v2.5.0:** Adds opt-in layered security controls (Live Isolation Score & Watchdog event log, configurable `pids.max` / `MemorySwapMax=0`, `RLIMIT_CORE=0`, `--strict-seccomp`, `--identity-mask`, clipboard size selector, FD-based `O_NOFOLLOW` `--quarantine-export`, guest `--landlock` LSM, and `--non-dumpable`), Libadwaita `>= 1.2` UI compatibility, `-Zxz` `.deb` compression, and verified multi-distro packages for Debian 12, Pardus 23, Debian 13, Ubuntu 24.04+, and Arch Linux. The published packages bundle the XFCE `rootfs.squashfs` image; `Host Read-Only` runs only when explicitly selected.
 
 > ⚠️ **Isolation boundary:** SafeBox does not provide hardware virtualization. Guest applications share the host kernel. Network, audio, and writable sharing are separate permissions; read the limitations below, especially before inspecting suspicious software.
 

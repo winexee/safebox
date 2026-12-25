@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
-[![Release](https://img.shields.io/badge/Release-v2.4.0-brightgreen.svg)](https://github.com/winexee/safebox/releases)
+[![Release](https://img.shields.io/badge/Release-v2.5.0-brightgreen.svg)](https://github.com/winexee/safebox/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.82+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
@@ -12,7 +12,7 @@
 
 SafeBox, Linux üzerinde ayrı bir masaüstü oturumu sunan, **Rust** ve **Bubblewrap** tabanlı, **çok katmanlı izolasyon (defense-in-depth)** sağlayan bir namespace sanal alanıdır. Ana sistem dosyalarını korumaya yardımcı olur; bir sanal makine (VM) değildir ve ana makinenin Linux çekirdeğini paylaşır.
 
-**v2.4.0:** Eksik/bozuk `rootfs.squashfs` durumunda fail-closed (`EXIT_MISSING_ROOTFS`) varsayılanı, `/run/systemd/resolve` varlink soket sızıntısının kapatılması, Seccomp cBPF `TIOCSTI`/`TIOCLINUX` engeli (`x86_64`/`aarch64`), `guest-init` ortam değişkeni hijyeni, sıkı `TZ`/ses soketi doğrulaması, tüm varsayılan `.desktop` başlatıcılarının doğrulanmış `gio` checksum güveni + `org.xfce.taskmanager` ikonu ve `LANG`/`LC_MESSAGES` → D-Bus/XFCE yerel ayar aktarımı ile gelir. Gömülü XFCE `rootfs.squashfs` imajı yayımlanan `.deb` paketine dahildir; `Host Read-Only` yalnızca kullanıcı açıkça seçtiğinde çalışır.
+**v2.5.0:** Çok katmanlı opt-in güvenlik özellikleri (Canlı İzolasyon Skoru & Watchdog olay günlüğü, yapılandırılabilir `pids.max` / `MemorySwapMax=0`, `RLIMIT_CORE=0`, `--strict-seccomp`, `--identity-mask`, pano boyut seçici, FD-tabanlı `O_NOFOLLOW` `--quarantine-export`, guest `--landlock` LSM ve `--non-dumpable`), Libadwaita `>= 1.2` uyumluluğu, `-Zxz` `.deb` sıkıştırması ve Debian 12 / Pardus 23 / Debian 13 / Ubuntu 24.04+ / Arch Linux için çoklu dağıtım paketleriyle gelir. Gömülü XFCE `rootfs.squashfs` imajı yayımlanan paketlere dahildir; `Host Read-Only` yalnızca kullanıcı açıkça seçtiğinde çalışır.
 
 > ⚠️ **İzolasyon sınırı:** SafeBox donanım sanallaştırması sağlamaz. Konuk uygulamalar ana makinenin çekirdeğini paylaşır. Ağ, ses ve yazılabilir paylaşım izinleri ayrıca açılabilir; özellikle şüpheli yazılımlar için aşağıdaki sınırlamaları okuyun.
 
@@ -72,16 +72,23 @@ SafeBox, Linux üzerinde ayrı bir masaüstü oturumu sunan, **Rust** ve **Bubbl
 
 ## 🚀 Kurulum, paketleme ve çalıştırma
 
-### Hazır `.deb` paketi (önerilen)
+### Hazır Dağıtım Paketleri (önerilen)
 
-Ubuntu 24.04+ / Debian 13+ (`amd64`) için son sürüm paketini ve checksum dosyasını indirin:
+Her dağıtım için uygun paketi [GitHub Releases (Latest)](https://github.com/winexee/safebox/releases/latest) sayfasından indirin ve `SHA256SUMS.txt` ile doğrulayın:
 
-- **İndir:** [Güncel `.deb` paketi](https://github.com/winexee/safebox/releases/latest/download/safebox_latest_amd64.deb) · [`SHA256SUMS`](https://github.com/winexee/safebox/releases/latest/download/SHA256SUMS) · [Tüm sürümler](https://github.com/winexee/safebox/releases/latest)
+| Dağıtım | İndirilecek Paket | Kurulum Komutu |
+|---|---|---|
+| **Debian 12 (Bookworm) / LMDE 6** | `safebox_2.5.0-1_debian12_amd64.deb` | `sudo apt install ./safebox_2.5.0-1_debian12_amd64.deb` |
+| **Pardus 23** | `safebox_2.5.0-1_pardus23_amd64.deb` | `sudo apt install ./safebox_2.5.0-1_pardus23_amd64.deb` |
+| **Debian 13 (Trixie)** | `safebox_2.5.0-1_debian13_amd64.deb` | `sudo apt install ./safebox_2.5.0-1_debian13_amd64.deb` |
+| **Ubuntu 24.04+ / Mint 22+ / Pop!_OS** | `safebox_2.5.0-1_ubuntu24.04_amd64.deb` | `sudo apt install ./safebox_2.5.0-1_ubuntu24.04_amd64.deb` |
+| **Genel Debian/Ubuntu uyumlu (en geniş `glibc`)** | `safebox_latest_amd64.deb` | `sudo apt install ./safebox_latest_amd64.deb` |
+| **Arch Linux / EndeavourOS / Manjaro / CachyOS** | `safebox-2.5.0-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./safebox-2.5.0-1-x86_64.pkg.tar.zst` |
 
 ```bash
 curl -fLO https://github.com/winexee/safebox/releases/latest/download/safebox_latest_amd64.deb
-curl -fLO https://github.com/winexee/safebox/releases/latest/download/SHA256SUMS
-sha256sum -c SHA256SUMS
+curl -fLO https://github.com/winexee/safebox/releases/latest/download/SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
 sudo apt install ./safebox_latest_amd64.deb
 ```
 

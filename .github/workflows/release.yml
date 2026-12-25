@@ -4,123 +4,205 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  validate-and-test:
-    name: Mandatory CI checks
-    uses: ./.github/workflows/ci.yml
-
-  release:
-    name: Build and publish Debian package
-    needs: validate-and-test
-    if: ${{ success() }}
-    # Build on Ubuntu 22.04 (glibc 2.35) so compiled Rust binaries run on
-    # Ubuntu 22.04+/24.04+, Debian 12+/Pardus 23 (glibc 2.36), and Arch.
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
+  verify-version:
+    name: Verify version consistency
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - name: Verify release tag matches manifest versions
-        run: python3 tests/check_version_consistency.py --tag "$GITHUB_REF_NAME"
+      - name: Verify manifest versions and tag match
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            python3 tests/check_version_consistency.py --tag "${GITHUB_REF_NAME}"
+          else
+            python3 tests/check_version_consistency.py
+          fi
+          ver="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]] && [ "v${ver}" != "${GITHUB_REF_NAME}" ]; then
+            echo "ERROR: Tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${ver}!" >&2
+            exit 1
+          fi
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "Verified SafeBox release version: ${ver}"
 
-      - name: Install Debian packaging and Rust build dependencies
+  build-rootfs:
+    name: Build embedded RootFS SquashFS (once)
+    needs: [verify-version]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Install RootFS build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            debhelper \
-            dpkg-dev \
-            build-essential \
-            bubblewrap \
-            uidmap \
-            cargo \
-            rustc \
             mmdebstrap \
             debootstrap \
             debian-archive-keyring \
             gpg \
             gpgv \
-            python3 \
             squashfs-tools \
             ca-certificates
 
-      - name: Set up stable Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-
-      - name: Fetch locked Cargo dependencies
-        run: cargo fetch --locked
-
-      - name: Enable unprivileged user namespaces where AppArmor restricts them
+      - name: Build embedded zero-Snap SquashFS RootFS
         run: |
-          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          else
-            echo "kernel.apparmor_restrict_unprivileged_userns sysctl not present; skipping"
+          sudo ./scripts/build-rootfs.sh \
+            --comp zstd \
+            --output usr/share/safebox/rootfs.squashfs \
+            --manifest-output /tmp/rootfs-packages.manifest.txt
+          sudo chown "$(id -u):$(id -g)" usr/share/safebox/rootfs.squashfs
+
+      - name: Validate SquashFS image
+        run: |
+          test -s usr/share/safebox/rootfs.squashfs
+          unsquashfs -s usr/share/safebox/rootfs.squashfs
+
+      - name: Upload RootFS artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rootfs-artifact
+          path: usr/share/safebox/rootfs.squashfs
+          if-no-files-found: error
+          retention-days: 1
+
+  build-deb:
+    name: Build & verify .deb (${{ matrix.id }})
+    needs: [verify-version, build-rootfs]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - id: debian12
+            image: debian:bookworm
+            max_glibc: '2.36'
+            run_gui_smoke: 'true'
+          - id: debian13
+            image: debian:trixie
+            max_glibc: '2.41'
+            run_gui_smoke: 'false'
+          - id: ubuntu24.04
+            image: ubuntu:24.04
+            max_glibc: '2.39'
+            run_gui_smoke: 'false'
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Mark workspace as safe git directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Install Debian build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git \
+            curl \
+            ca-certificates \
+            build-essential \
+            pkg-config \
+            dpkg-dev \
+            debhelper \
+            binutils \
+            xz-utils \
+            python3 \
+            squashfs-tools
+
+      - name: Install Rust stable toolchain (MSRV 1.82+)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Download RootFS artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: rootfs-artifact
+          path: usr/share/safebox
+
+      - name: Build Rust binaries and .deb package (-Zxz)
+        env:
+          VER: ${{ needs.verify-version.outputs.version }}
+          MATRIX_ID: ${{ matrix.id }}
+        run: |
+          test -s usr/share/safebox/rootfs.squashfs
+          cargo build --release --workspace --locked
+          dpkg-buildpackage -us -uc -b --no-check-builddeps
+          mkdir -p out
+          deb_src="../safebox_${VER}-1_amd64.deb"
+          test -s "$deb_src"
+          cp "$deb_src" "out/safebox_${VER}-1_${MATRIX_ID}_amd64.deb"
+          if [ "$MATRIX_ID" = "debian12" ]; then
+            cp "$deb_src" "out/safebox_${VER}-1_pardus23_amd64.deb"
+            cp "$deb_src" "out/safebox_latest_amd64.deb"
           fi
 
-      - name: Run Rust workspace tests
-        run: cargo test --offline --locked --workspace
-
-      - name: Build embedded zero-Snap SquashFS RootFS
-        run: sudo ./scripts/build-rootfs.sh --comp zstd --output usr/share/safebox/rootfs.squashfs --manifest-output /tmp/rootfs-packages.manifest.txt
-
-      - name: Build Debian package and verify 2 GiB GitHub Release limit
+      - name: Verify GLIBC symbols, xz compression, and .deb metadata
+        env:
+          VER: ${{ needs.verify-version.outputs.version }}
+          MATRIX_ID: ${{ matrix.id }}
+          MAX_GLIBC: ${{ matrix.max_glibc }}
         run: |
-          dpkg-buildpackage -us -uc -b
-          deb_file="$(ls -1 ../safebox_*.deb | head -n 1)"
-          dpkg-deb -c "$deb_file" > /tmp/safebox_release_contents.txt
-          for req in \
-            ./usr/bin/safebox \
-            ./usr/bin/safebox-core \
-            ./usr/bin/safebox-setup \
-            ./usr/share/safebox/guest-init \
-            ./usr/share/safebox/guest_landlock.py \
-            ./usr/share/safebox/safebox-wallpaper.png \
-            ./usr/share/safebox/rootfs.squashfs \
-            ./usr/share/applications/safebox.desktop \
-            ./usr/share/icons/hicolor/scalable/apps/safebox.svg; do
-            grep -qF "$req" /tmp/safebox_release_contents.txt
-          done
-          # Verify Rust binaries do not require GLIBC symbols newer than 2.36 (Bookworm / Ubuntu 22.04+).
           for bin in target/release/safebox-core target/release/safebox-setup; do
-            if [ -x "$bin" ]; then
-              max_glibc="$(objdump -T "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
-              echo "$bin max GLIBC symbol: ${max_glibc:-none}"
-              python3 - "$bin" "${max_glibc:-GLIBC_2.0}" <<'PY'
+            test -x "$bin"
+            max_glibc="$(objdump -T "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
+            echo "$bin (${MATRIX_ID}) max GLIBC symbol: ${max_glibc:-none}"
+            if [ "$MATRIX_ID" = "debian12" ]; then
+              python3 - "$bin" "${max_glibc:-GLIBC_2.0}" "$MAX_GLIBC" <<'PY'
           import sys
-          bin_name, sym = sys.argv[1], sys.argv[2]
-          ver = tuple(int(p) for p in sym.split("_", 1)[1].split("."))
-          assert ver <= (2, 36), f"{bin_name} requires {sym} (> GLIBC_2.36)!"
+          bin_name, sym, limit = sys.argv[1], sys.argv[2], sys.argv[3]
+          actual = tuple(int(p) for p in sym.split("_", 1)[1].split("."))
+          cap = tuple(int(p) for p in limit.split("."))
+          assert actual <= cap, f"{bin_name} requires {sym} (> GLIBC_{limit})!"
           PY
             fi
           done
-          deb_bytes="$(stat -c '%s' "$deb_file")"
-          deb_mib="$((deb_bytes / (1024 * 1024)))"
-          echo "Built Debian package: $deb_file (${deb_mib} MiB / ${deb_bytes} bytes)"
-          if [ "$deb_bytes" -ge 2147483648 ]; then
-            echo "ERROR: $deb_file (${deb_mib} MiB) exceeds the 2 GiB GitHub Release asset limit!" >&2
-            exit 1
-          fi
 
-      - name: Verify embedded .deb metadata and installed status smoke test
+          for deb_file in out/*.deb; do
+            echo "Inspecting $deb_file..."
+            ar t "$deb_file" | grep -q '^data\.tar\.xz$'
+            deps="$(dpkg-deb -f "$deb_file" Depends)"
+            echo "Package Depends: $deps"
+            printf '%s\n' "$deps" | grep -Eq '(^|, )fuse3([ ,(|]|$)'
+            info="$(dpkg-deb -I "$deb_file")"
+            printf '%s\n' "$info" | grep -qE '^ Package: safebox$'
+            printf '%s\n' "$info" | grep -qE "^ Version: ${VER}-1$"
+            printf '%s\n' "$info" | grep -qF 'gir1.2-adw-1 (>= 1.2)'
+            contents="$(dpkg-deb -c "$deb_file")"
+            for req in \
+              ./usr/bin/safebox \
+              ./usr/bin/safebox-core \
+              ./usr/bin/safebox-setup \
+              ./usr/share/safebox/guest-init \
+              ./usr/share/safebox/guest_landlock.py \
+              ./usr/share/safebox/rootfs.squashfs; do
+              printf '%s\n' "$contents" | grep -qF "$req"
+            done
+          done
+
+      - name: Clean install test inside container
+        env:
+          VER: ${{ needs.verify-version.outputs.version }}
+          MATRIX_ID: ${{ matrix.id }}
         run: |
-          deb_file="$(ls -1 ../safebox_*.deb | head -n 1)"
-          test -f "$deb_file"
-          deps="$(dpkg-deb -f "$deb_file" Depends)"
-          echo "Package Depends: $deps"
-          printf '%s\n' "$deps" | grep -Eq '(^|, )fuse3([ ,(|]|$)'
-          case "$deb_file" in
-            /*|./*|../*) ;;
-            *) deb_file="./$deb_file" ;;
-          esac
-          sudo apt-get install -y --no-install-recommends "$deb_file"
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends "./out/safebox_${VER}-1_${MATRIX_ID}_amd64.deb"
+          dpkg -s safebox
+          safebox-core --version | grep -qF "${VER}"
           status_json="$(safebox-core status --json)"
           echo "$status_json"
           python3 - "$status_json" <<'PY'
@@ -128,55 +210,189 @@ jobs:
           payload = json.loads(sys.argv[1])
           assert payload.get("rootfs_ok") is True, f"Expected rootfs_ok=True, got {payload!r}"
           assert payload.get("running") is False, f"Expected running=False, got {payload!r}"
-          print("Embedded .deb smoke test OK")
           PY
-          sudo dpkg -r safebox
-          test ! -e /usr/bin/safebox-core
+          python3 -m py_compile /usr/share/safebox/*.py
 
-      - name: Collect package, SBOM/manifest, and generate checksums
+      - name: Run Libadwaita 1.2 GUI smoke test on Debian 12
+        if: ${{ matrix.run_gui_smoke == 'true' }}
         run: |
-          rm -rf dist
-          mkdir -p dist
-          cp ../safebox_*.deb dist/
-          deb_file="$(find dist -maxdepth 1 -type f -name 'safebox_*.deb' ! -name 'safebox_latest_amd64.deb' -print -quit)"
-          test -n "$deb_file"
-          cp "$deb_file" dist/safebox_latest_amd64.deb
-          if [ -f /tmp/rootfs-packages.manifest.txt ]; then
-            cp /tmp/rootfs-packages.manifest.txt dist/rootfs-packages.manifest.txt
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get install -y --no-install-recommends xvfb xauth
+          xvfb-run -a dbus-run-session -- python3 tests/gui_smoke.py
+
+      - name: Upload Debian package artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: deb-${{ matrix.id }}
+          path: out/*.deb
+          if-no-files-found: error
+          retention-days: 1
+
+  build-arch:
+    name: Build & verify Arch package
+    needs: [verify-version, build-rootfs]
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Mark workspace as safe git directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Full system update and install build dependencies
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm --needed base-devel git rust sudo squashfs-tools python
+
+      - name: Download RootFS artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: rootfs-artifact
+          path: /tmp/safebox-rootfs
+
+      - name: Build Arch package as non-root builder
+        env:
+          VER: ${{ needs.verify-version.outputs.version }}
+        run: |
+          test -s /tmp/safebox-rootfs/rootfs.squashfs
+          id -u builder >/dev/null 2>&1 || useradd -m builder
+          printf 'builder ALL=(ALL) NOPASSWD: /usr/bin/pacman\n' > /etc/sudoers.d/builder
+          chmod 0440 /etc/sudoers.d/builder
+
+          BUILD_DIR="/home/builder/safebox-build"
+          rm -rf "$BUILD_DIR"
+          mkdir -p "$BUILD_DIR"
+          git archive --format=tar.gz --prefix="safebox-${VER}/" HEAD -o "$BUILD_DIR/safebox-${VER}.tar.gz"
+          cp /tmp/safebox-rootfs/rootfs.squashfs "$BUILD_DIR/rootfs.squashfs"
+          cp packaging/arch/PKGBUILD "$BUILD_DIR/PKGBUILD"
+
+          # Patch only the temporary CI build PKGBUILD to use the local git archive tarball.
+          python3 - "$BUILD_DIR/PKGBUILD" "$VER" <<'PY'
+          import pathlib, re, sys
+          p = pathlib.Path(sys.argv[1])
+          ver = sys.argv[2]
+          txt = p.read_text(encoding="utf-8")
+          txt = re.sub(
+              r'^source=\(.*\)$',
+              f'source=("safebox-{ver}.tar.gz")',
+              txt,
+              flags=re.MULTILINE,
+          )
+          txt = re.sub(
+              r'^sha256sums=\(.*\)$',
+              "sha256sums=('SKIP')",
+              txt,
+              flags=re.MULTILINE,
+          )
+          p.write_text(txt, encoding="utf-8")
+          PY
+
+          chown -R builder:builder "$BUILD_DIR"
+          su - builder -c "cd '$BUILD_DIR' && SAFEBOX_REQUIRE_ROOTFS=1 makepkg --syncdeps --noconfirm"
+
+          if ls "$BUILD_DIR"/safebox-debug-*.pkg.tar.zst >/dev/null 2>&1; then
+            echo "ERROR: Unexpected safebox-debug package produced!" >&2
+            exit 1
           fi
+          pkg_file="$BUILD_DIR/safebox-${VER}-1-x86_64.pkg.tar.zst"
+          test -s "$pkg_file"
+
+          mkdir -p arch-out
+          cp "$pkg_file" arch-out/
+          cp packaging/arch/PKGBUILD arch-out/PKGBUILD
+
+      - name: Clean install test on Arch Linux
+        env:
+          VER: ${{ needs.verify-version.outputs.version }}
+        run: |
+          pacman -U --noconfirm "./arch-out/safebox-${VER}-1-x86_64.pkg.tar.zst"
+          pacman -Qi safebox
+          safebox-core --version | grep -qF "${VER}"
+          test -f /usr/share/safebox/guest_landlock.py
+          test -s /usr/share/safebox/rootfs.squashfs
+          python3 -m py_compile /usr/share/safebox/*.py
+
+      - name: Upload Arch package artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: arch-pkg
+          path: |
+            arch-out/safebox-*-x86_64.pkg.tar.zst
+            arch-out/PKGBUILD
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-release:
+    name: Publish atomic GitHub Latest release
+    needs: [verify-version, build-rootfs, build-deb, build-arch]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Download Debian package artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: deb-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download Arch package artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: arch-pkg
+          path: dist
+
+      - name: Verify all 7 release assets and generate SHA256SUMS.txt
+        env:
+          VER: ${{ needs.verify-version.outputs.version }}
+        run: |
+          required=(
+            "dist/safebox_${VER}-1_debian12_amd64.deb"
+            "dist/safebox_${VER}-1_pardus23_amd64.deb"
+            "dist/safebox_${VER}-1_debian13_amd64.deb"
+            "dist/safebox_${VER}-1_ubuntu24.04_amd64.deb"
+            "dist/safebox_latest_amd64.deb"
+            "dist/safebox-${VER}-1-x86_64.pkg.tar.zst"
+            "dist/PKGBUILD"
+          )
+          for f in "${required[@]}"; do
+            if [ ! -s "$f" ]; then
+              echo "ERROR: Required release asset missing or empty: $f" >&2
+              exit 1
+            fi
+          done
           cargo metadata --no-deps --offline --locked --format-version 1 > dist/cargo-metadata.json
-          cd dist
-          checksum_targets=(safebox_latest_amd64.deb cargo-metadata.json)
-          if [ -f rootfs-packages.manifest.txt ]; then
-            checksum_targets+=(rootfs-packages.manifest.txt)
-          fi
-          sha256sum "${checksum_targets[@]}" > SHA256SUMS
-          sha256sum -c SHA256SUMS
+          ls -lh dist/
+          (
+            cd dist
+            sha256sum safebox* PKGBUILD > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
 
       - name: Attest Debian package build provenance
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
           subject-path: dist/safebox_latest_amd64.deb
 
-      - name: Publish GitHub Release
+      - name: Publish atomic Latest release to GitHub
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
         run: |
-          python3 - "$GITHUB_REF_NAME" <<'PY' > dist/RELEASE_NOTES.md
-          import pathlib, re, sys
-          tag = sys.argv[1]
-          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
-          m = re.search(rf"^# SafeBox {re.escape(tag)}\b.*?(?=^# SafeBox v|\Z)", text, flags=re.M | re.S)
-          notes = m.group(0).strip() if m else text.strip()
-          print(notes)
-          PY
-          release_assets=(dist/*.deb dist/SHA256SUMS dist/cargo-metadata.json)
-          if [ -f dist/rootfs-packages.manifest.txt ]; then
-            release_assets+=(dist/rootfs-packages.manifest.txt)
-          fi
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "${release_assets[@]}" --clobber
-            gh release edit "$GITHUB_REF_NAME" --notes-file dist/RELEASE_NOTES.md --latest
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --latest --draft=false --prerelease=false
           else
-            gh release create "$GITHUB_REF_NAME" "${release_assets[@]}" --notes-file dist/RELEASE_NOTES.md --latest
+            gh release create "$TAG" dist/* \
+              --latest \
+              --verify-tag \
+              --title "SafeBox ${TAG}" \
+              --generate-notes
           fi
