@@ -10,7 +10,7 @@
 
 🌐 **[English documentation (README.en.md)](README.en.md)** · 🏗️ **[Mimari ve geliştirici rehberi](docs/ARCHITECTURE.md)** · 🛡️ **[Güvenlik politikası](SECURITY.md)**
 
-SafeBox, Linux üzerinde ayrı bir masaüstü oturumu sunan, **Rust** ve **Bubblewrap** tabanlı bir namespace sanal alanıdır. Ana sistem dosyalarını korumaya yardımcı olur; bir sanal makine (VM) değildir ve ana makinenin Linux çekirdeğini paylaşır.
+SafeBox, Linux üzerinde ayrı bir masaüstü oturumu sunan, **Rust** ve **Bubblewrap** tabanlı, **çok katmanlı izolasyon (defense-in-depth)** sağlayan bir namespace sanal alanıdır. Ana sistem dosyalarını korumaya yardımcı olur; bir sanal makine (VM) değildir ve ana makinenin Linux çekirdeğini paylaşır.
 
 **v2.4.0:** Eksik/bozuk `rootfs.squashfs` durumunda fail-closed (`EXIT_MISSING_ROOTFS`) varsayılanı, `/run/systemd/resolve` varlink soket sızıntısının kapatılması, Seccomp cBPF `TIOCSTI`/`TIOCLINUX` engeli (`x86_64`/`aarch64`), `guest-init` ortam değişkeni hijyeni, sıkı `TZ`/ses soketi doğrulaması, tüm varsayılan `.desktop` başlatıcılarının doğrulanmış `gio` checksum güveni + `org.xfce.taskmanager` ikonu ve `LANG`/`LC_MESSAGES` → D-Bus/XFCE yerel ayar aktarımı ile gelir. Gömülü XFCE `rootfs.squashfs` imajı yayımlanan `.deb` paketine dahildir; `Host Read-Only` yalnızca kullanıcı açıkça seçtiğinde çalışır.
 
@@ -46,16 +46,28 @@ SafeBox, Linux üzerinde ayrı bir masaüstü oturumu sunan, **Rust** ve **Bubbl
 - Seccomp klasik BPF (cBPF) filtresi varsayılan olarak etkindir ve `no_new_privs` uygulanır (genişletilmiş yüksek riskli syscall engel listesi + `socket()` için yalnızca `AF_UNIX`, `AF_INET`, `AF_INET6`, `AF_NETLINK` izin listesi). Cgroup v2 ayrıca CPU, RAM, takas ve görev sınırlarını uygular.
 - Gömülü `rootfs.squashfs` salt okunur bağlanır. `/home/safebox`, `/tmp`, `/var` ve `/run` gibi oturum alanları geçici `tmpfs` olarak hazırlanır.
 - Xephyr her oturumda `-tst` (XTEST kapalı) ve host adını içermeyen `0600` izinli `Xauthority` çerezi ile başlatılır; çerez konuk içine salt okunur bağlanır. Metin pano köprüsü açıldığında ANSI/OSC, NUL ve BiDi kontrol dizileri temizlenir.
-- CLI ile doğrudan çalıştırma: `safebox-core --mode <host|rootfs> --desktop <xfce|openbox|icewm|auto> [--net] [--audio] [--share] [--import-file <yol>] [--experimental-writable] [--experimental-sudo]`. Çalışan oturumu görmek için `safebox-core status --json`, durdurmak için `safebox-core stop` kullanın. GUI Konsolu’nda `developer` komutuyla geliştirici araçlarını açtıktan sonra `test ultra` tanılama testlerini çalıştırır.
+- CLI ile doğrudan çalıştırma: `safebox-core --mode <host|rootfs> --desktop <xfce|openbox|icewm|auto> [--pids-max <N>] [--allow-swap] [--strict-seccomp] [--identity-mask] [--quarantine-export] [--landlock] [--non-dumpable] [--import-file <yol>] [--experimental-writable] [--experimental-sudo]`. Çalışan oturumu görmek için `safebox-core status --json`, durdurmak için `safebox-core stop` kullanın. GUI Konsolu’nda `developer` komutuyla geliştirici araçlarını açtıktan sonra `test ultra` tanılama testlerini çalıştırır.
+
+### İsteğe bağlı (Opt-in) Katmanlı Güvenlik Özellikleri
+
+| Özellik | CLI / GUI Anahtarı | Açıklama |
+|---|---|---|
+| **Canlı İzolasyon Skoru & Watchdog Olay Günlüğü** | Arayüzde otomatik (salt-okunur) | 0–100 puan, açık ayarların risk/koruma açıklamaları; `pids.events`, `memory.events` ve pano kırpma/temizleme olaylarını Watchdog günlüğüne yazar. |
+| **Cgroup v2 DoS Sınırları** | `--pids-max <N>`, `--disable-swap` / `--allow-swap` | Varsayılan `TasksMax=1536` ve `MemorySwapMax=0`; GUI Kaynaklar sayfasından `512` (Sıkı) / `1536` (Varsayılan) / `2048` (Geliştirici) seçilebilir. |
+| **Ek Sıkı Seccomp** | `--strict-seccomp` (`chk_strict_seccomp`) | Ağ kapalıyken `localhost` (`127.0.0.1`/`::1`) dahil `AF_INET`/`AF_INET6` soketlerini de `EPERM` ile engeller; `sudo`/Geliştirici çağrılarını bozmaz. |
+| **Kimlik / İz Maskeleme** | `--identity-mask` (`chk_identity_mask`) | Her oturumda rastgele `safebox-xxxxxxxx` hostname, `TZ=UTC` ve `C.UTF-8` yerel ayarı uygular. |
+| **Pano Boyut Sınırı Seçici** | `clipboard_size_combo` (`64 KiB` / `256 KiB` / `1 MiB`) | Düz metin pano köprüsünde boyut sınırı seçimi; aşım ve ANSI/BiDi temizleme olayları Watchdog’a bildirilir. |
+| **Kontrollü Çıkış / Karantina Klasörü** | `--quarantine-export` (`chk_quarantine_export`) | `/home/safebox/Karantina-Cikis` altındaki dosyaları kapanışta FD-tabanlı `openat` + `O_NOFOLLOW` ve kotalarla `0600` (çalıştırma bitsiz) olarak `~/SafeBox-Karantina/<UTC-id>/` altına aktarır; symlink, hardlink ve özel dosyaları reddeder. |
+| **Landlock LSM Ek Kilidi** | `--landlock` (`chk_landlock`) | Guest `python3` + `ctypes` (`guest_landlock.py`) ile çekirdek Landlock ABI v1–v4 kuralları uygular; desteklenmeyen çekirdeklerde veya `experimental_sudo` altında zarif geri düşüş yapar. |
+| **Exec Öncesi Döküm Kilidi** | `--non-dumpable` (`chk_non_dumpable`) | Exec öncesi guest sarmalayıcı katmanında `PR_SET_DUMPABLE=0` uygular (`exec` sonrası core dump koruması `RLIMIT_CORE=0` ile devam eder). |
 
 ## 📋 Desteklenen sistemler
 
 | Sistem | Durum |
 |---|---|
-| Ubuntu 24.04 LTS ve sonrası | GUI ve çalışma zamanı desteklenir; Rust MSRV `1.82` (`1.82.0` CI’de doğrulanır). `apparmor_restrict_unprivileged_userns=1` altında isteğe bağlı `debian/apparmor/safebox-core` taslağı kaynak depoda sunulur. |
-| Debian 13 (Trixie) ve sonrası | GUI ve çalışma zamanı desteklenir. |
-| Ubuntu 22.04 LTS | Core/CLI desteklenir; depodaki Libadwaita sürümü GUI’nin `>= 1.4` gereksinimini karşılamaz. |
-| Arch Linux (`x86_64`) | `packaging/arch/PKGBUILD` ile paketleme desteklenir. |
+| Ubuntu 22.04 LTS / 24.04 LTS ve türevleri (Mint, Pop!_OS, Zorin) | GUI (`Libadwaita >= 1.2`) ve çalışma zamanı desteklenir; yayımlanan `.deb` ikilileri `ubuntu-22.04` (`glibc 2.35`) tabanında derlenir. `apparmor_restrict_unprivileged_userns=1` altında isteğe bağlı `debian/apparmor/safebox-core` taslağı sunulur. |
+| Debian 12 (Bookworm) / Debian 13 (Trixie) / Pardus 23 / LMDE | GUI (`Libadwaita >= 1.2`) ve çalışma zamanı desteklenir (`glibc 2.36+`). |
+| Arch Linux ve türevleri (`x86_64` — EndeavourOS, Manjaro, CachyOS) | `packaging/arch/PKGBUILD` ile paketleme ve çalışma zamanı desteklenir. |
 | ARM64 (`aarch64`) | CI çapraz derlemesi mevcut; canlı ARM64 çalışma zamanı doğrulanmış değildir. |
 
 ## 🚀 Kurulum, paketleme ve çalıştırma
@@ -133,13 +145,18 @@ sudo snap install safebox --classic
 
 `classic` confinement, Bubblewrap namespace’leri, Cgroup ve RootFS kurulumunun çalışabilmesi için gereklidir.
 
-## ⚠️ Bilinen sınırlar
+## 🛡️ Tehdit Modeli ve Bilinen Sınırlılıklar
 
-- Varsayılan oturumda sanal alan içinde `sudo`, `apt install` ve `snap` ile paket kuramazsınız: RootFS salt okunurdur, çalışma alanları geçici `tmpfs`’tir ve `no_new_privs` yetki yükseltmeyi engeller. (İzole RootFS modunda isteğe bağlı `--experimental-writable` ve `--experimental-sudo` seçenekleri oturumluk yazılabilir OverlayFS ve sistemde `uidmap` + `/etc/subuid`–`/etc/subgid` varsa `--tmp-overlay /` ile Multi-UID / yoksa tek-UID sarmalayıcısı sağlar; ana makinede gerçek root yetkisi vermez ve host diskte subuid sahipli artık dosya bırakmaz.)
-- `debian/apparmor/safebox-core` dosyası `flags=(unconfined)` ile yalnızca Ubuntu 24.04+ üzerinde isteğe bağlı bir `userns` uyumluluk taslağıdır; zorunlu AppArmor kısıtlaması (MAC confinement) sağlamaz ve kurulu olmadığında SafeBox güvenli biçimde tek-UID yedeğine döner.
-- SafeBox ana makinenin Linux çekirdeğini paylaşır; tam donanım/çekirdek yalıtımı sağlamaz. Ağır sistem değişiklikleri, Windows `.exe`/Wine kurulumu veya zararlı yazılım analizi için QEMU/KVM tabanlı tam sanal makine kullanın.
-- Ofis ve benzeri uygulamalar için kurulum gerektirmeyen taşınabilir `.AppImage` dosyalarını, paylaşım klasörü etkinse oradan `./uygulama.AppImage --appimage-extract-and-run` ile çalıştırabilirsiniz. Çıkarma geçici alanı RAM/tmpfs kullanabilir; bellek sınırını göz önünde bulundurun.
-- Host Read-Only modunda ana sistem uygulamaları görünür, ancak salt okunurdur. Yazılabilir paylaşım yalnızca isteğe bağlı olarak izole RootFS modunda açılabilir.
+SafeBox, **çok katmanlı izolasyon (derinlemesine savunma / defense-in-depth)** yaklaşımıyla günlük keşif, şüpheli dosya inceleme ve geçici çalışma alanları için riski azaltır; ancak bir sanal makine (VM) değildir:
+
+- **Ortak Linux çekirdeği:** Konuk süreçler ana makinenin Linux çekirdeğini paylaşır. Çekirdek sıfır-gün açıklarına karşı donanım sanallaştırması (QEMU/KVM) yerine geçmez.
+- **Kasıtlı iletişim kanalları:** Ağ paylaşımı (`--share-net`) ana makine ağına ve soyut Unix soketlerine erişim açar; metin pano köprüsü (özellikle Sanal Alan → Ana Sistem yönü) metin sızıntısı riskini artırır; Xephyr X11 katmanı paylaşımlı ekran penceresi sunar (`-tst` ve oturumluk `Xauthority` ile sertleştirilmiştir); donanım GPU hızlandırması izolasyon gereği kapalı tutulur.
+- **`PR_SET_DUMPABLE=0` ve `execve()` sınırı:** Linux çekirdeği okunabilir/non-setuid bir ikilinin `execve()` çağrısında `dumpable` bayrağını `1` (`SUID_DUMP_USER`) değerine geri sıfırlar. Bu nedenle `exec` sonrası core dump koruması `RLIMIT_CORE=0` (soft+hard), `ptrace` koruması ise PID ad alanı + Seccomp filtresi ile sağlanır; `--non-dumpable` yalnızca `exec` öncesi sarmalayıcı katmanı için ek sertleştirmedir.
+- **Landlock ABI çekirdek farkı:** Dosya sistemi kuralları Linux `5.13+` (ABI v1–v3), TCP port engeli Linux `6.7+` (ABI v4+, yalnızca ağ kapalı + `--strict-seccomp` açıkken) gerektirir. Eski çekirdeklerde veya `--experimental-sudo` altında zarif geri düşüş yapılır.
+- **Varsayılan salt-okunur oturum:** Varsayılan oturumda sanal alan içinde `sudo`, `apt install` ve `snap` ile paket kuramazsınız: RootFS salt okunurdur, çalışma alanları geçici `tmpfs`’tir ve `no_new_privs` yetki yükseltmeyi engeller. (**Tam İzole RootFS** modunda isteğe bağlı `--experimental-writable` ve `--experimental-sudo` seçenekleri oturumluk yazılabilir OverlayFS ve sistemde `uidmap` + `/etc/subuid`–`/etc/subgid` varsa `--tmp-overlay /` ile Multi-UID / yoksa tek-UID sarmalayıcısı sağlar; ana makinede gerçek root yetkisi vermez.)
+- `debian/apparmor/safebox-core` dosyası `flags=(unconfined)` ile yalnızca Ubuntu 24.04+ üzerinde isteğe bağlı bir `userns` uyumluluk taslağıdır; zorunlu AppArmor MAC confinement sağlamaz.
+- Host Read-Only modunda ana sistem uygulamaları salt okunur görünür; yazılabilir paylaşım yalnızca isteğe bağlı olarak Tam İzole RootFS modunda açılabilir.
+- Non-systemd dağıtımlarda (`systemd-run` yoksa) Cgroup v2 kaynak sınırları uygulanamadığı için SafeBox fail-closed (çıkış kodu `107`) davranır.
 
 ## 🧪 Doğrulama
 

@@ -1856,9 +1856,9 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, "usr", "share", "safebox", "safebox_gui.py"), encoding="utf-8") as fh:
             gui_text = fh.read()
         self.assertNotIn("subprocess.run(cmd, timeout=", gui_text)
-        self.assertIn("Adw.NavigationSplitView", gui_text)
+        self.assertIn("Adw.Leaflet", gui_text)
         self.assertIn("Adw.PreferencesGroup", gui_text)
-        self.assertIn("Adw.SpinRow", gui_text)
+        self.assertIn("Gtk.SpinButton", gui_text)
         self.assertIn("query_core_status", gui_text)
         self.assertIn("_allowed_cpu_count", gui_text)
         self.assertNotIn('"/var/lib/safebox/rootfs/.safebox-rootfs-complete"', gui_text)
@@ -2688,6 +2688,58 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
         self.assertTrue(
             any(f["key"] == "isolation_factor_landlock_sudo" for f in sudo_ll["factors"])
         )
+
+    def test_distro_portability_diagnostics_and_adw12_gui_compatibility(self):
+        import safebox_diagnostics
+
+        # 1. Verify safebox_gui.py has zero Libadwaita 1.4+ / GTK 4.10+ only widgets
+        with open(
+            os.path.join(REPO_ROOT, "usr", "share", "safebox", "safebox_gui.py"),
+            "r",
+            encoding="utf-8",
+        ) as fh:
+            gui_src = fh.read()
+        for forbidden in (
+            "Adw.ToolbarView",
+            "Adw.NavigationSplitView",
+            "Adw.NavigationPage",
+            "Adw.Breakpoint",
+            "Adw.SpinRow",
+            "Adw.SwitchRow",
+            "Gtk.FileDialog",
+        ):
+            self.assertNotIn(forbidden, gui_src, f"Found Libadwaita 1.4+ widget {forbidden}")
+
+        # 2. Verify debian/control allows Libadwaita 1.2+ and debian/install ships guest_landlock.py
+        with open(os.path.join(REPO_ROOT, "debian", "control"), "r", encoding="utf-8") as fh:
+            control_txt = fh.read()
+        self.assertIn("gir1.2-adw-1 (>= 1.2)", control_txt)
+        with open(os.path.join(REPO_ROOT, "debian", "install"), "r", encoding="utf-8") as fh:
+            install_txt = fh.read()
+        self.assertIn("usr/share/safebox/guest_landlock.py", install_txt)
+
+        # 3. Verify distro hints (Ubuntu AppArmor, Debian userns, FUSE, Arch subuid, non-systemd)
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "apparmor_restrict_unprivileged_userns"), "w") as fh:
+                fh.write("1\n")
+            with open(os.path.join(tmp, "unprivileged_userns_clone"), "w") as fh:
+                fh.write("0\n")
+            hints = safebox_diagnostics.collect_host_portability_hints(
+                language="tr",
+                proc_sys_kernel=tmp,
+                fuse_dev=os.path.join(tmp, "no_fuse"),
+                subuid_path=os.path.join(tmp, "no_subuid"),
+                subgid_path=os.path.join(tmp, "no_subgid"),
+                which=lambda _name: None,
+                username="testuser",
+                uid=1000,
+            )
+            joined = "\n".join(hints)
+            self.assertIn("apparmor_restrict_unprivileged_userns=1", joined)
+            self.assertIn("unprivileged_userns_clone=0", joined)
+            self.assertIn("FUSE", joined)
+            self.assertIn("subuid", joined)
+            self.assertIn("systemd-run", joined)
 
 
 if __name__ == "__main__":

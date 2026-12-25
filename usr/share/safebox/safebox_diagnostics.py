@@ -5,6 +5,7 @@
 import getpass
 import glob
 import os
+import shutil
 import subprocess
 
 from safebox_gui_state import allowed_cpu_count, cpu_list_count
@@ -70,6 +71,11 @@ _MESSAGES = {
         "summary": "\n[SONUÇ] PASS: {passed} | FAIL: {failed} | UNKNOWN: {unknown} (Toplam: {total} Test)",
         "ultra_err_header": "--- Ultra Detaylı Hata Listesi ---",
         "no_tests": "\n[SONUÇ] Test yapılamadı.",
+        "hint_apparmor_userns": "⚠ Ubuntu/AppArmor: kernel.apparmor_restrict_unprivileged_userns=1 etkin; bwrap kısıtlanırsa 'sudo apt install apparmor-profiles && sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/ && sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict' uygulayın.",
+        "hint_debian_userns": "⚠ Debian/linux-hardened: kernel.unprivileged_userns_clone=0; Bubblewrap için 'sudo sysctl -w kernel.unprivileged_userns_clone=1' gerekir.",
+        "hint_fuse_missing": "⚠ FUSE (/dev/fuse veya fusermount3) bulunamadı: SquashFS imajı unsquashfs ile diske açılacak (önerilen paketler: fuse3, squashfuse).",
+        "hint_subid_missing": "⚠ /etc/subuid veya /etc/subgid içinde kullanıcı aralığı yok (Arch/minimal kurulum): Deneysel sudo Multi-UID için 'sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 {user}' çalıştırabilirsiniz (yoksa tek-UID yedeğine düşülür).",
+        "hint_no_systemd_run": "⚠ Non-systemd ortam (systemd-run bulunamadı): Cgroup v2 kapsam kısıtları (RAM/CPU/PID) uygulanamaz (güvenlik gereği fail-closed: çıkış kodu 107).",
     },
     "en": {
         "host_ready": "✓ Instant Host Mode: bwrap and Xephyr ready (RootFS: {rootfs_status}).",
@@ -130,8 +136,75 @@ _MESSAGES = {
         "summary": "\n[RESULT] PASS: {passed} | FAIL: {failed} | UNKNOWN: {unknown} (Total: {total} Tests)",
         "ultra_err_header": "--- Ultra Failure Details ---",
         "no_tests": "\n[RESULT] No tests executed.",
+        "hint_apparmor_userns": "⚠ Ubuntu/AppArmor: kernel.apparmor_restrict_unprivileged_userns=1 is active; if bwrap is denied, install apparmor-profiles and load /etc/apparmor.d/bwrap-userns-restrict.",
+        "hint_debian_userns": "⚠ Debian/linux-hardened: kernel.unprivileged_userns_clone=0; run 'sudo sysctl -w kernel.unprivileged_userns_clone=1' for Bubblewrap.",
+        "hint_fuse_missing": "⚠ FUSE (/dev/fuse or fusermount3) unavailable: SquashFS RootFS will fall back to unsquashfs extraction (install fuse3 and squashfuse).",
+        "hint_subid_missing": "⚠ Missing /etc/subuid or /etc/subgid range for {user} (common on Arch/minimal installs): run 'sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 {user}' for Multi-UID experimental sudo (falls back to single-UID otherwise).",
+        "hint_no_systemd_run": "⚠ Non-systemd host (systemd-run not found): cgroup v2 scope limits (RAM/CPU/PIDs) cannot be enforced (fail-closed exit 107).",
     },
 }
+
+
+def _read_sysctl_file(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def _has_subid_entry(path, username, uid):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            uid_s = str(uid)
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split(":")
+                if len(parts) == 3 and parts[0].strip() in (username, uid_s):
+                    try:
+                        if int(parts[1]) > 0 and int(parts[2]) >= 1000:
+                            return True
+                    except ValueError:
+                        continue
+    except OSError:
+        return False
+    return False
+
+
+def collect_host_portability_hints(
+    *,
+    language="tr",
+    proc_sys_kernel="/proc/sys/kernel",
+    fuse_dev="/dev/fuse",
+    subuid_path="/etc/subuid",
+    subgid_path="/etc/subgid",
+    which=shutil.which,
+    username=None,
+    uid=None,
+):
+    """Return distro-specific portability/kernel hints (Ubuntu/Debian/Arch/non-systemd)."""
+    lang = "en" if language == "en" else "tr"
+    t = lambda key, **kw: _MESSAGES[lang][key].format(**kw)
+    user = username if username is not None else getpass.getuser()
+    uid_val = os.getuid() if uid is None else uid
+    hints = []
+
+    if _read_sysctl_file(os.path.join(proc_sys_kernel, "apparmor_restrict_unprivileged_userns")) == "1":
+        hints.append(t("hint_apparmor_userns"))
+    if _read_sysctl_file(os.path.join(proc_sys_kernel, "unprivileged_userns_clone")) == "0":
+        hints.append(t("hint_debian_userns"))
+    if not os.path.exists(fuse_dev) or not (which("fusermount3") or which("fusermount")):
+        hints.append(t("hint_fuse_missing"))
+    if not (
+        _has_subid_entry(subuid_path, user, uid_val)
+        and _has_subid_entry(subgid_path, user, uid_val)
+    ):
+        hints.append(t("hint_subid_missing", user=user))
+    if not which("systemd-run"):
+        hints.append(t("hint_no_systemd_run"))
+    return hints
 
 
 def is_isolated_rootfs_root_mount(mountinfo_text, rootfs_path):
@@ -195,6 +268,9 @@ def run_diagnostics(
     errors = []
 
     try:
+        for hint in collect_host_portability_hints(language=lang):
+            log_fn(hint)
+
         # Test 1: Mode Readiness (Host RO or RootFS)
         tests_total += 1
         status_data = query_status_fn()

@@ -176,6 +176,41 @@ def read_recent_engine_log(path, max_bytes=_MAX_ENGINE_LOG_BYTES):
         return [], safe_display_text(error)
 
 
+class _CompatSwitchRow:
+    """Libadwaita 1.2-compatible switch row backed by Adw.ActionRow + Gtk.Switch."""
+
+    def __init__(self, row, switch):
+        self._row = row
+        self._switch = switch
+
+    def get_active(self):
+        return self._switch.get_active()
+
+    def set_active(self, active):
+        self._switch.set_active(bool(active))
+
+    def get_sensitive(self):
+        return self._row.get_sensitive()
+
+    def set_sensitive(self, sensitive):
+        self._row.set_sensitive(bool(sensitive))
+        self._switch.set_sensitive(bool(sensitive))
+
+    def set_title(self, title):
+        self._row.set_title(title)
+
+    def set_subtitle(self, subtitle):
+        self._row.set_subtitle(subtitle)
+
+    def add_suffix(self, widget):
+        self._row.add_suffix(widget)
+
+    def connect(self, signal, callback, *args):
+        if signal == "notify::active":
+            return self._switch.connect(signal, callback, *args)
+        return self._row.connect(signal, callback, *args)
+
+
 class SafeBoxGUI:
     def __init__(self, application):
         Gtk, Adw, GLib, Gdk = _GTK
@@ -243,7 +278,7 @@ class SafeBoxGUI:
         self._install_styles()
         Adw.StyleManager.get_default().connect("notify::dark", self._sync_theme_class)
         self._sync_theme_class()
-        toolbar = Adw.ToolbarView()
+        root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         header = Adw.HeaderBar()
         self.window_title = Adw.WindowTitle.new(
             translate(self.language, "app_title"),
@@ -255,9 +290,11 @@ class SafeBoxGUI:
         self.navigation_button.set_visible(False)
         self.navigation_button.connect("toggled", self._toggle_navigation_panel)
         header.pack_start(self.navigation_button)
-        toolbar.add_top_bar(header)
-        toolbar.set_content(self._create_navigation())
-        self.window.set_content(toolbar)
+        root_box.append(header)
+        nav_content = self._create_navigation()
+        nav_content.set_vexpand(True)
+        root_box.append(nav_content)
+        self.window.set_content(root_box)
 
         self.append_log(translate(self.language, "sandbox_ready_log", version=self.version))
         self.append_log(translate(self.language, "console_help_hint"))
@@ -348,25 +385,19 @@ class SafeBoxGUI:
             self.nav_list.append(row)
         self.nav_list.connect("row-selected", self._on_navigation_selected)
         sidebar_box.append(self.nav_list)
+        sidebar_box.set_size_request(210, -1)
+        self.sidebar_box = sidebar_box
+        self.pages.set_hexpand(True)
+        self.pages.set_vexpand(True)
 
-        split_view = Adw.NavigationSplitView()
-        self.sidebar_page = Adw.NavigationPage(
-            child=sidebar_box, title=translate(self.language, "navigation")
-        )
-        self.content_page = Adw.NavigationPage(
-            child=self.pages, title=translate(self.language, "app_title")
-        )
-        split_view.set_sidebar(self.sidebar_page)
-        split_view.set_content(self.content_page)
-        self.split_view = split_view
-        split_view.connect("notify::collapsed", self._on_split_collapsed)
-        breakpoint = Adw.Breakpoint.new(
-            Adw.BreakpointCondition.parse("max-width: 700sp")
-        )
-        breakpoint.add_setter(split_view, "collapsed", True)
-        self.window.add_breakpoint(breakpoint)
+        leaflet = Adw.Leaflet()
+        leaflet.set_can_navigate_back(True)
+        leaflet.append(sidebar_box)
+        leaflet.append(self.pages)
+        self.split_view = leaflet
+        leaflet.connect("notify::folded", self._on_split_collapsed)
         self.nav_list.select_row(self.nav_rows[0])
-        return split_view
+        return leaflet
 
     def _build_overview(self):
         Gtk = self.Gtk
@@ -452,11 +483,14 @@ class SafeBoxGUI:
             page_increment=1,
             value=self.user_settings["cpu_limit"],
         )
-        self.cpu_combo = Adw.SpinRow.new(adjustment, 1, 0)
-        self._bind(self.cpu_combo, "set_title", "cpu")
+        cpu_row = Adw.ActionRow()
+        self._bind(cpu_row, "set_title", "cpu")
+        self.cpu_combo = Gtk.SpinButton.new(adjustment, 1, 0)
         self.cpu_combo.set_digits(0)
-        self.cpu_combo.connect("notify::value", self._on_resource_setting_changed)
-        resources.add(self.cpu_combo)
+        self.cpu_combo.set_valign(Gtk.Align.CENTER)
+        self.cpu_combo.connect("value-changed", self._on_resource_setting_changed)
+        cpu_row.add_suffix(self.cpu_combo)
+        resources.add(cpu_row)
         self.ram_limits = available_ram_limits()
         if self.user_settings["ram_limit"] not in self.ram_limits:
             self.user_settings["ram_limit"] = max(self.ram_limits)
@@ -525,32 +559,27 @@ class SafeBoxGUI:
             setattr(self, attribute, value)
 
         display = self._preferences_group(page, "display_settings")
-        self.hardware_acceleration = Adw.SwitchRow()
-        self._bind(self.hardware_acceleration, "set_title", "hardware_acceleration")
-        self._bind(
-            self.hardware_acceleration,
-            "set_subtitle",
+        self.hardware_acceleration = self._compat_switch_row(
+            display,
+            "hardware_acceleration",
+            "hardware_acceleration",
             "hardware_acceleration_description",
+            DEFAULT_PERMISSIONS.hardware_acceleration,
         )
-        self.hardware_acceleration.set_active(DEFAULT_PERMISSIONS.hardware_acceleration)
         self.hardware_acceleration.set_sensitive(False)
-        display.add(self.hardware_acceleration)
         self._add_scrolled_page(page, "resources")
 
     def _permission_row(self, group, attribute, title_key, subtitle_key, enabled, warning):
-        row = self.Adw.SwitchRow()
-        self._bind(row, "set_title", title_key)
-        self._bind(row, "set_subtitle", subtitle_key)
-        row.set_active(enabled)
-        group.add(row)
-        setattr(self, attribute, row)
+        wrapper = self._compat_switch_row(
+            group, attribute, title_key, subtitle_key, enabled
+        )
         if warning:
             badge = self.Gtk.Label()
             badge.add_css_class("permission-warning-pill")
             badge.set_valign(self.Gtk.Align.CENTER)
             self._bind(badge, "set_text", "high_impact")
-            row.add_suffix(badge)
-        return row
+            wrapper.add_suffix(badge)
+        return wrapper
 
     def _compat_switch_row(self, group, attribute, title_key, subtitle_key, enabled):
         """Libadwaita 1.2-compatible switch row using Adw.ActionRow + Gtk.Switch."""
@@ -563,8 +592,9 @@ class SafeBoxGUI:
         row.add_suffix(switch)
         row.set_activatable_widget(switch)
         group.add(row)
-        setattr(self, attribute, switch)
-        return switch
+        wrapper = _CompatSwitchRow(row, switch)
+        setattr(self, attribute, wrapper)
+        return wrapper
 
     def _build_permissions(self):
         page = self._page_box()
@@ -854,31 +884,22 @@ class SafeBoxGUI:
         )
         self.profile_combo.connect("notify::selected", self._on_profile_selected)
 
-        self.watchdog_switch = self.Adw.SwitchRow()
-        self._bind(self.watchdog_switch, "set_title", "watchdog")
-        self._bind(
-            self.watchdog_switch,
-            "set_subtitle",
+        self.watchdog_switch = self._compat_switch_row(
+            preferences,
+            "watchdog_switch",
+            "watchdog",
             "watchdog_description",
+            self.watchdog_enabled,
         )
-        self.watchdog_switch.set_active(self.watchdog_enabled)
         self.watchdog_switch.connect("notify::active", self._on_watchdog_changed)
-        preferences.add(self.watchdog_switch)
 
         experimental = self._preferences_group(page, "experimental_features")
-        self.chk_experimental_sudo = self.Adw.SwitchRow()
-        self._bind(
-            self.chk_experimental_sudo,
-            "set_title",
+        self.chk_experimental_sudo = self._compat_switch_row(
+            experimental,
+            "chk_experimental_sudo",
             "experimental_sudo",
-        )
-        self._bind(
-            self.chk_experimental_sudo,
-            "set_subtitle",
             "experimental_sudo_description",
-        )
-        self.chk_experimental_sudo.set_active(
-            DEFAULT_PERMISSIONS.experimental_sudo
+            DEFAULT_PERMISSIONS.experimental_sudo,
         )
         self.experimental_badge = self.Gtk.Label()
         self.experimental_badge.add_css_class("permission-warning-pill")
@@ -888,7 +909,6 @@ class SafeBoxGUI:
         self.chk_experimental_sudo.connect(
             "notify::active", self._on_permission_toggled
         )
-        experimental.add(self.chk_experimental_sudo)
 
         self._update_permission_availability()
         self._refresh_settings_choices()
@@ -1554,8 +1574,6 @@ class SafeBoxGUI:
         self.window_title.set_title(translate(self.language, "app_title"))
         self.window_title.set_subtitle(translate(self.language, "subtitle"))
         self.navigation_button.set_label(translate(self.language, "navigation"))
-        self.sidebar_page.set_title(translate(self.language, "navigation"))
-        self.content_page.set_title(translate(self.language, "app_title"))
         for key in ("overview", "resources", "permissions", "console", "settings", "about"):
             child = self.pages.get_child_by_name(key)
             self.pages.get_page(child).set_title(translate(self.language, key))
@@ -1595,19 +1613,23 @@ class SafeBoxGUI:
                     "about",
                 )[int(row.get_name())]
             )
-            if self.split_view.get_collapsed():
-                self.split_view.set_show_content(True)
+            if self.split_view.get_folded():
+                self.split_view.set_visible_child(self.pages)
                 self.navigation_button.set_active(True)
 
     def _on_split_collapsed(self, split_view, _property):
-        collapsed = split_view.get_collapsed()
-        self.navigation_button.set_visible(collapsed)
-        if collapsed:
-            self.navigation_button.set_active(split_view.get_show_content())
+        folded = split_view.get_folded()
+        self.navigation_button.set_visible(folded)
+        if folded:
+            self.navigation_button.set_active(
+                split_view.get_visible_child() == self.pages
+            )
 
     def _toggle_navigation_panel(self, button):
-        if hasattr(self, "split_view") and self.split_view.get_collapsed():
-            self.split_view.set_show_content(button.get_active())
+        if hasattr(self, "split_view") and self.split_view.get_folded():
+            self.split_view.set_visible_child(
+                self.pages if button.get_active() else self.sidebar_box
+            )
 
     def _combo_value(self, row):
         model = row.get_model()

@@ -17,7 +17,9 @@ jobs:
     name: Build and publish Debian package
     needs: validate-and-test
     if: ${{ success() }}
-    runs-on: ubuntu-24.04
+    # Build on Ubuntu 22.04 (glibc 2.35) so compiled Rust binaries run on
+    # Ubuntu 22.04+/24.04+, Debian 12+/Pardus 23 (glibc 2.36), and Arch.
+    runs-on: ubuntu-22.04
     permissions:
       contents: write
       id-token: write
@@ -79,11 +81,25 @@ jobs:
             ./usr/bin/safebox-core \
             ./usr/bin/safebox-setup \
             ./usr/share/safebox/guest-init \
+            ./usr/share/safebox/guest_landlock.py \
             ./usr/share/safebox/safebox-wallpaper.png \
             ./usr/share/safebox/rootfs.squashfs \
             ./usr/share/applications/safebox.desktop \
             ./usr/share/icons/hicolor/scalable/apps/safebox.svg; do
             grep -qF "$req" /tmp/safebox_release_contents.txt
+          done
+          # Verify Rust binaries do not require GLIBC symbols newer than 2.36 (Bookworm / Ubuntu 22.04+).
+          for bin in target/release/safebox-core target/release/safebox-setup; do
+            if [ -x "$bin" ]; then
+              max_glibc="$(objdump -T "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
+              echo "$bin max GLIBC symbol: ${max_glibc:-none}"
+              python3 - "$bin" "${max_glibc:-GLIBC_2.0}" <<'PY'
+          import sys
+          bin_name, sym = sys.argv[1], sys.argv[2]
+          ver = tuple(int(p) for p in sym.split("_", 1)[1].split("."))
+          assert ver <= (2, 36), f"{bin_name} requires {sym} (> GLIBC_2.36)!"
+          PY
+            fi
           done
           deb_bytes="$(stat -c '%s' "$deb_file")"
           deb_mib="$((deb_bytes / (1024 * 1024)))"
