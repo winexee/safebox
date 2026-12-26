@@ -74,10 +74,12 @@ def main():
                 "NO_AT_BRIDGE",
                 "SNAP",
                 "SNAP_VERSION",
+                "SAFEBOX_DISABLE_UPDATE_CHECK",
             )
         }
         os.environ["XDG_CONFIG_HOME"] = config_home
         os.environ["XDG_RUNTIME_DIR"] = runtime_home
+        os.environ["SAFEBOX_DISABLE_UPDATE_CHECK"] = "1"
         os.environ.pop("WAYLAND_DISPLAY", None)
         os.environ.pop("SNAP", None)
         os.environ.pop("SNAP_VERSION", None)
@@ -264,7 +266,7 @@ def main():
                 assert gui.desktop_environment_combo.get_selected() == 0
                 assert gui.host_mode_notice.get_visible() == (expected_mode == "host")
 
-                # Verify profile transitions None -> Geliştirici (3) -> Sıkı (1) -> Dengeli (2) on RootFS without GObject re-entrancy.
+                # Verify profile transitions None -> Esnek (3) -> Sıkı (1) -> Dengeli (2) on RootFS without GObject re-entrancy.
                 gui.clipboard_combo.set_selected(2)
                 gui.profile_combo.set_selected(3)
                 assert gui.selected_profile == "dev"

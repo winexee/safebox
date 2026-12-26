@@ -2696,6 +2696,16 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
             self.assertIn("subuid", joined)
             self.assertIn("systemd-run", joined)
 
+    def test_gui_version_comparison_and_update_status(self):
+        self.assertEqual(safebox_gui.parse_version_tuple("v2.6.10"), (2, 6, 10))
+        self.assertEqual(safebox_gui.parse_version_tuple("2.6.4"), (2, 6, 4))
+        self.assertIsNone(safebox_gui.parse_version_tuple("invalid"))
+        self.assertEqual(safebox_gui.compare_versions("2.6.4", "2.6.4"), "up_to_date")
+        self.assertEqual(safebox_gui.compare_versions("2.6.4", "2.6.10"), "outdated")
+        self.assertEqual(safebox_gui.compare_versions("2.6.4", "2.5.9"), "up_to_date")
+        self.assertEqual(safebox_gui.compare_versions("v2.6.4", "v2.6.10"), "outdated")
+        self.assertEqual(safebox_gui.compare_versions("2.6.4", "bad"), "unknown")
+
 
 if __name__ == "__main__":
     unittest.main()

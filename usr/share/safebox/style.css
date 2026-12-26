@@ -1,0 +1,493 @@
+/* SafeBox Modern Arayüz Light Design System (GTK 4.8.3 / Libadwaita 1.2.2 compatible) */
+
+@define-color window_bg_color #F3F5F8;
+@define-color window_fg_color #1B2430;
+@define-color view_bg_color #F6F8FA;
+@define-color view_fg_color #1B2430;
+@define-color headerbar_bg_color #F3F5F8;
+@define-color headerbar_fg_color #1B2430;
+@define-color headerbar_border_color #DFE4EC;
+@define-color card_bg_color #FFFFFF;
+@define-color card_fg_color #1B2430;
+@define-color popover_bg_color #FFFFFF;
+@define-color popover_fg_color #1B2430;
+@define-color borders #DFE4EC;
+@define-color accent_bg_color #0067C0;
+@define-color accent_fg_color #FFFFFF;
+@define-color accent_color #0067C0;
+@define-color success_color #1E8E3E;
+@define-color warning_color #B25E09;
+@define-color error_color #C5221F;
+
+@define-color sb_window_bg #F3F5F8;
+@define-color sb_sidebar_bg #EBEEF3;
+@define-color sb_nav_active_bg #E3ECF7;
+@define-color sb_card_bg #FFFFFF;
+@define-color sb_border #DFE4EC;
+@define-color sb_outline_border #CFD6E0;
+@define-color sb_text #1B2430;
+@define-color sb_heading #111827;
+@define-color sb_muted #5A6577;
+@define-color sb_accent #0067C0;
+@define-color sb_accent_hover #005A9E;
+@define-color sb_accent_soft #E3ECF7;
+@define-color sb_console_bg #F6F8FA;
+@define-color sb_ready_dot #1E8E3E;
+@define-color sb_warn_bg #FEF3E2;
+@define-color sb_warn_fg #B25E09;
+@define-color sb_danger_bg #C5221F;
+@define-color sb_danger_hover #A51D1A;
+
+/* Base window and typography */
+window.safebox-main,
+window.safebox-main.background {
+    background-color: @window_bg_color;
+    color: @window_fg_color;
+    font-family: "Inter", "Cantarell", "Noto Sans", sans-serif;
+}
+
+window.safebox-main headerbar {
+    background-color: @sb_window_bg;
+    color: @sb_text;
+    border-bottom: 1px solid @sb_border;
+    box-shadow: none;
+}
+
+/* Popover transparency fix for GTK4/Adw 1.2 */
+window.safebox-main popover,
+window.safebox-main popover.background,
+popover,
+popover.background {
+    background: transparent;
+    background-color: transparent;
+    box-shadow: none;
+}
+
+window.safebox-main popover > contents,
+window.safebox-main popover.background > contents {
+    background-color: @popover_bg_color;
+    color: @popover_fg_color;
+    border: 1px solid @sb_border;
+    border-radius: 8px;
+    box-shadow: none;
+}
+
+window.safebox-main popover > arrow,
+window.safebox-main popover.background > arrow {
+    background-color: @popover_bg_color;
+}
+
+/* Sidebar */
+.sb-sidebar {
+    background-color: @sb_sidebar_bg;
+    border-right: 1px solid @sb_border;
+}
+
+.sb-sidebar list.navigation-sidebar {
+    background-color: transparent;
+    padding: 8px;
+}
+
+.sb-sidebar list.navigation-sidebar > row {
+    border-radius: 6px;
+    margin-bottom: 2px;
+    padding: 0;
+    color: @sb_text;
+    border-left: 3px solid transparent;
+    background-color: transparent;
+}
+
+.sb-sidebar list.navigation-sidebar > row:hover {
+    background-color: alpha(@sb_accent, 0.06);
+}
+
+.sb-sidebar list.navigation-sidebar > row:selected {
+    background-color: @sb_nav_active_bg;
+    color: @sb_accent;
+    border-left: 3px solid @sb_accent;
+    font-weight: 600;
+}
+
+.sb-sidebar list.navigation-sidebar > row:selected image {
+    color: @sb_accent;
+}
+
+.sb-sidebar-footer {
+    color: @sb_muted;
+    font-size: 12px;
+    padding: 12px 16px;
+    border-top: 1px solid @sb_border;
+}
+
+/* Typography */
+.sb-page-title {
+    font-size: 22px;
+    font-weight: 700;
+    color: @sb_heading;
+}
+
+.sb-page-subtitle {
+    font-size: 13px;
+    color: @sb_muted;
+}
+
+.sb-section-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: @sb_heading;
+    margin-top: 8px;
+    margin-bottom: 4px;
+}
+
+.sb-card-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: @sb_heading;
+}
+
+.sb-card-subtitle,
+.muted {
+    color: @sb_muted;
+    font-size: 12.5px;
+}
+
+.sb-footer-note {
+    color: @sb_muted;
+    font-size: 12px;
+    margin-top: 4px;
+}
+
+/* Flat cards & PreferencesGroups */
+.sb-card {
+    background-color: @card_bg_color;
+    color: @card_fg_color;
+    border: 1px solid @sb_border;
+    border-radius: 8px;
+    padding: 14px 16px;
+}
+
+.sb-card-list {
+    background-color: @card_bg_color;
+    color: @card_fg_color;
+    border: 1px solid @sb_border;
+    border-radius: 8px;
+}
+
+.sb-card-list > row {
+    padding: 14px 16px;
+    border-bottom: 1px solid @sb_border;
+    background-color: transparent;
+}
+
+.sb-card-list > row:last-child {
+    border-bottom: none;
+}
+
+.sb-summary-value {
+    color: @sb_muted;
+    font-size: 13px;
+    font-weight: 500;
+}
+
+window.safebox-main preferencesgroup > box > label.heading {
+    font-size: 13px;
+    font-weight: 600;
+    color: @sb_heading;
+    margin-bottom: 6px;
+}
+
+window.safebox-main list.boxed-list {
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+}
+
+window.safebox-main list.boxed-list > row {
+    background-color: @card_bg_color;
+    color: @card_fg_color;
+    border: 1px solid @sb_border;
+    border-radius: 8px;
+    margin-bottom: 8px;
+    padding: 4px 6px;
+    box-shadow: none;
+}
+
+window.safebox-main list.boxed-list > row:last-child {
+    margin-bottom: 0;
+}
+
+/* Status dot and badges */
+.sb-status-dot {
+    min-width: 8px;
+    min-height: 8px;
+    border-radius: 999px;
+    background-color: @sb_ready_dot;
+}
+
+.sb-status-dot-warn {
+    background-color: @sb_warn_fg;
+}
+
+.status-pill {
+    background-color: alpha(@sb_ready_dot, 0.12);
+    color: @sb_ready_dot;
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.warning-pill {
+    background-color: @sb_warn_bg;
+    color: @sb_warn_fg;
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.permission-warning-pill {
+    background-color: @sb_warn_bg;
+    color: @sb_warn_fg;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    min-height: 0;
+}
+
+.sb-version-pill {
+    background-color: @sb_accent_soft;
+    color: @sb_accent;
+    border-radius: 999px;
+    padding: 4px 12px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+/* Buttons */
+window.safebox-main button.suggested-action {
+    background-color: @sb_accent;
+    color: @accent_fg_color;
+    border: 1px solid @sb_accent;
+    border-radius: 6px;
+    padding: 7px 16px;
+    font-weight: 600;
+    box-shadow: none;
+}
+
+window.safebox-main button.suggested-action:hover {
+    background-color: @sb_accent_hover;
+    border-color: @sb_accent_hover;
+}
+
+window.safebox-main button.destructive-action {
+    background-color: @sb_danger_bg;
+    color: #FFFFFF;
+    border: 1px solid @sb_danger_bg;
+    border-radius: 6px;
+    padding: 7px 16px;
+    font-weight: 600;
+    box-shadow: none;
+}
+
+window.safebox-main button.destructive-action:hover {
+    background-color: @sb_danger_hover;
+    border-color: @sb_danger_hover;
+}
+
+window.safebox-main button.sb-outline,
+window.safebox-main linkbutton.sb-outline {
+    background-color: @card_bg_color;
+    color: @sb_text;
+    border: 1px solid @sb_outline_border;
+    border-radius: 6px;
+    padding: 6px 14px;
+    font-weight: 500;
+    box-shadow: none;
+}
+
+window.safebox-main button.sb-outline:hover,
+window.safebox-main linkbutton.sb-outline:hover {
+    background-color: @sb_window_bg;
+}
+
+/* Segmented profile toggle group */
+.sb-profile-segment > button {
+    background-color: @card_bg_color;
+    color: @sb_text;
+    border: 1px solid @sb_outline_border;
+    padding: 6px 14px;
+    font-weight: 500;
+    box-shadow: none;
+}
+
+.sb-profile-segment > button:hover {
+    background-color: @sb_window_bg;
+}
+
+.sb-profile-segment > button:checked {
+    background-color: @sb_accent;
+    color: @accent_fg_color;
+    border-color: @sb_accent;
+    font-weight: 600;
+}
+
+/* Switches */
+window.safebox-main switch:checked {
+    background-color: @sb_accent;
+}
+
+/* Steppers */
+.stepper-box button {
+    min-width: 32px;
+    padding-left: 8px;
+    padding-right: 8px;
+    background-color: @card_bg_color;
+    border: 1px solid @sb_outline_border;
+    box-shadow: none;
+}
+
+.stepper-box button:hover {
+    background-color: @sb_window_bg;
+}
+
+.stepper-box entry {
+    min-width: 48px;
+    background-color: @card_bg_color;
+    border: 1px solid @sb_outline_border;
+    box-shadow: none;
+}
+
+/* Console */
+.console-frame {
+    background-color: @sb_console_bg;
+    border: 1px solid @sb_border;
+    border-radius: 6px;
+}
+
+.console,
+.console text {
+    background-color: @sb_console_bg;
+    color: @sb_text;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", "Monospace", monospace;
+    font-size: 12.5px;
+}
+
+/* Dark theme overrides when AdwStyleManager is dark */
+window.safebox-main:not(.light),
+window.safebox-main:not(.light).background {
+    background-color: #1C2128;
+    color: #E6EDF3;
+}
+
+window.safebox-main:not(.light) headerbar {
+    background-color: #1C2128;
+    color: #E6EDF3;
+    border-bottom: 1px solid #373E47;
+}
+
+window.safebox-main:not(.light) popover > contents,
+window.safebox-main:not(.light) popover.background > contents {
+    background-color: #22272E;
+    color: #E6EDF3;
+    border: 1px solid #373E47;
+}
+
+window.safebox-main:not(.light) popover > arrow,
+window.safebox-main:not(.light) popover.background > arrow {
+    background-color: #22272E;
+}
+
+window.safebox-main:not(.light) .sb-sidebar {
+    background-color: #161B22;
+    border-right: 1px solid #373E47;
+}
+
+window.safebox-main:not(.light) .sb-sidebar list.navigation-sidebar > row {
+    color: #E6EDF3;
+}
+
+window.safebox-main:not(.light) .sb-sidebar list.navigation-sidebar > row:selected {
+    background-color: #1F2D3D;
+    color: #58A6FF;
+    border-left: 3px solid #58A6FF;
+}
+
+window.safebox-main:not(.light) .sb-sidebar list.navigation-sidebar > row:selected image {
+    color: #58A6FF;
+}
+
+window.safebox-main:not(.light) .sb-sidebar-footer {
+    color: #8B949E;
+    border-top: 1px solid #373E47;
+}
+
+window.safebox-main:not(.light) .sb-page-title,
+window.safebox-main:not(.light) .sb-section-title,
+window.safebox-main:not(.light) .sb-card-title,
+window.safebox-main:not(.light) preferencesgroup > box > label.heading {
+    color: #F0F6FC;
+}
+
+window.safebox-main:not(.light) .sb-page-subtitle,
+window.safebox-main:not(.light) .sb-card-subtitle,
+window.safebox-main:not(.light) .muted,
+window.safebox-main:not(.light) .sb-footer-note,
+window.safebox-main:not(.light) .sb-summary-value {
+    color: #8B949E;
+}
+
+window.safebox-main:not(.light) .sb-card,
+window.safebox-main:not(.light) .sb-card-list,
+window.safebox-main:not(.light) list.boxed-list > row {
+    background-color: #22272E;
+    color: #E6EDF3;
+    border-color: #373E47;
+}
+
+window.safebox-main:not(.light) .sb-card-list > row {
+    border-bottom-color: #373E47;
+}
+
+window.safebox-main:not(.light) button.sb-outline,
+window.safebox-main:not(.light) linkbutton.sb-outline,
+window.safebox-main:not(.light) .sb-profile-segment > button,
+window.safebox-main:not(.light) .stepper-box button,
+window.safebox-main:not(.light) .stepper-box entry {
+    background-color: #22272E;
+    color: #E6EDF3;
+    border-color: #444C56;
+}
+
+window.safebox-main:not(.light) button.sb-outline:hover,
+window.safebox-main:not(.light) linkbutton.sb-outline:hover,
+window.safebox-main:not(.light) .sb-profile-segment > button:hover,
+window.safebox-main:not(.light) .stepper-box button:hover {
+    background-color: #2D333B;
+}
+
+window.safebox-main:not(.light) .sb-profile-segment > button:checked {
+    background-color: #1F6FEB;
+    border-color: #1F6FEB;
+    color: #FFFFFF;
+}
+
+window.safebox-main:not(.light) .sb-version-pill {
+    background-color: #1F2D3D;
+    color: #58A6FF;
+}
+
+window.safebox-main:not(.light) .warning-pill,
+window.safebox-main:not(.light) .permission-warning-pill {
+    background-color: rgba(210, 153, 34, 0.18);
+    color: #E3B341;
+}
+
+window.safebox-main:not(.light) .console-frame,
+window.safebox-main:not(.light) .console,
+window.safebox-main:not(.light) .console text {
+    background-color: #161B22;
+    color: #E6EDF3;
+    border-color: #373E47;
+}

@@ -5,6 +5,7 @@
 import glob
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -12,8 +13,10 @@ import stat
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 
-from safebox_diagnostics import run_diagnostics
+from safebox_diagnostics import collect_host_portability_hints, run_diagnostics
 from safebox_gui_state import (
     fit_resolution_to_workarea,
     ACTIVE_POLL_INTERVAL_SECONDS,
@@ -70,7 +73,21 @@ _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 _MAX_ERROR_LINE_CHARS = 512
 _MAX_ENGINE_LOG_BYTES = 64 * 1024
 
-APP_CSS = """
+_STYLE_CSS_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "style.css"
+)
+_FALLBACK_APP_CSS = """
+@define-color window_bg_color #F3F5F8;
+@define-color window_fg_color #1B2430;
+@define-color card_bg_color #FFFFFF;
+@define-color card_fg_color #1B2430;
+@define-color popover_bg_color #FFFFFF;
+@define-color popover_fg_color #1B2430;
+@define-color view_bg_color #F6F8FA;
+@define-color view_fg_color #1B2430;
+@define-color borders #DFE4EC;
+@define-color accent_bg_color #0067C0;
+@define-color accent_fg_color #FFFFFF;
 window.safebox-main, window.safebox-main.background { background-color: @window_bg_color; color: @window_fg_color; }
 window.safebox-main popover,
 window.safebox-main popover.background,
@@ -84,23 +101,579 @@ window.safebox-main popover > contents,
 window.safebox-main popover.background > contents {
     background-color: @popover_bg_color;
     color: @popover_fg_color;
-    border-radius: 12px;
+    border-radius: 8px;
 }
 window.safebox-main popover > arrow,
 window.safebox-main popover.background > arrow {
     background-color: @popover_bg_color;
 }
-.hero { background-color: @card_bg_color; color: @card_fg_color; border: 1px solid @borders; border-radius: 14px; padding: 22px; }
-.status-pill { background-color: alpha(@success_bg_color, 0.16); color: @success_color; border-radius: 999px; padding: 5px 10px; }
-.warning-pill { background-color: alpha(@warning_bg_color, 0.16); color: @warning_color; border-radius: 999px; padding: 4px 9px; }
-.permission-warning-pill { background-color: alpha(@warning_bg_color, 0.16); color: @warning_color; border-radius: 999px; font-size: 11px; padding: 2px 8px; min-height: 0; }
-.muted { color: alpha(@window_fg_color, 0.7); }
-.console-frame { background-color: @view_bg_color; border: 1px solid @borders; border-radius: 12px; }
-.console { background-color: @view_bg_color; color: @view_fg_color; }
-button.suggested-action { background-color: @accent_bg_color; color: @accent_fg_color; }
-.stepper-box button { min-width: 32px; padding-left: 8px; padding-right: 8px; }
-.stepper-box entry { min-width: 48px; }
 """
+
+
+def _load_app_css():
+    try:
+        with open(_STYLE_CSS_PATH, "r", encoding="utf-8") as css_fh:
+            return css_fh.read()
+    except OSError:
+        return _FALLBACK_APP_CSS
+
+
+APP_CSS = _load_app_css()
+
+_UI_LABELS = {
+    "tr": {
+        "sidebar_footer_checking": "v{version} · Kontrol ediliyor",
+        "sidebar_footer_up_to_date": "v{version} · Güncel",
+        "sidebar_footer_outdated": "v{version} · Güncel değil",
+        "sidebar_footer_offline": "v{version} · Çevrimdışı",
+        "sidebar_footer_update_tooltip": "Yeni sürüm mevcut: v{latest}",
+        "overview_ready_title": "Oturum başlatılmaya hazır",
+        "overview_running_title": "Yalıtılmış oturum çalışıyor",
+        "overview_starting_title": "Sanal alan başlatılıyor…",
+        "overview_stopping_title": "Sanal alan durduruluyor…",
+        "overview_missing_title": "RootFS kurulumu gerekiyor",
+        "overview_diagnostics_btn": "Tanılama",
+        "overview_summary_profile": "Aktif Profil",
+        "overview_summary_resources": "Kaynak Tahsisi",
+        "overview_summary_display": "Ekran Yapılandırması",
+        "overview_summary_isolation": "Yalıtım ve Maskeleme",
+        "overview_mode_windowed": "Pencere Modu",
+        "overview_mode_fullscreen": "Tam Ekran",
+        "overview_isolation_standard": "Standart Yalıtım",
+        "overview_footer": "Son durum: SafeBox v{version} hazır · Ayarlar sol menüdeki ilgili bölümlerden yönetilir.",
+        "resources_subtitle": "İşlemci, bellek, süreç ve sanal ekran sınırlarını yapılandırın",
+        "resources_group_hardware": "Donanım Kaynakları",
+        "resources_group_display": "Sanal Ekran",
+        "permissions_subtitle": "Güvenlik profili, ağ erişimi, yalıtım ve dosya paylaşımı",
+        "permissions_group_profile": "Güvenlik Profili",
+        "permissions_active_profile": "Aktif Profil",
+        "permissions_group_isolation": "İzinler ve Yalıtım",
+        "console_subtitle": "Oturum günlüğü, sistem tanılama ve komut satırı",
+        "settings_subtitle": "Uygulama tercihleri, tema ve varsayılan davranışlar",
+        "about_subtitle": "Uygulama bilgileri, sürüm ve kullanılan bileşenler",
+        "about_hero_desc": "Güvenli keşif için özel ve yalıtılmış Linux masaüstü",
+        "about_version_pill": "Sürüm {version}",
+        "about_group_system": "Sistem ve Altyapı",
+        "about_row_core": "Çekirdek ve Arayüz",
+        "about_val_core": "Rust · Python · GTK4 / Libadwaita",
+        "about_row_engine": "Yalıtım Motoru",
+        "about_val_engine": "Bubblewrap · fuse-overlayfs",
+        "about_row_layers": "Güvenlik Katmanları",
+        "about_val_layers": "Seccomp BPF · Landlock · UTC",
+        "about_row_target": "Hedef Sistem",
+        "about_group_links": "Bağlantılar",
+        "about_links_title": "Proje Deposu ve Belgeler",
+        "about_release_notes": "Sürüm Notları",
+        "about_github": "GitHub",
+    },
+    "en": {
+        "sidebar_footer_checking": "v{version} · Checking",
+        "sidebar_footer_up_to_date": "v{version} · Up to date",
+        "sidebar_footer_outdated": "v{version} · Update available",
+        "sidebar_footer_offline": "v{version} · Offline",
+        "sidebar_footer_update_tooltip": "New version available: v{latest}",
+        "overview_ready_title": "Session ready to start",
+        "overview_running_title": "Isolated session is running",
+        "overview_starting_title": "Starting sandbox…",
+        "overview_stopping_title": "Stopping sandbox…",
+        "overview_missing_title": "RootFS setup required",
+        "overview_diagnostics_btn": "Diagnostics",
+        "overview_summary_profile": "Active Profile",
+        "overview_summary_resources": "Resource Allocation",
+        "overview_summary_display": "Display Configuration",
+        "overview_summary_isolation": "Isolation & Masking",
+        "overview_mode_windowed": "Windowed",
+        "overview_mode_fullscreen": "Fullscreen",
+        "overview_isolation_standard": "Standard Isolation",
+        "overview_footer": "Status: SafeBox v{version} ready · Manage settings from the sidebar sections.",
+        "resources_subtitle": "Configure CPU, memory, process, and virtual display limits",
+        "resources_group_hardware": "Hardware Resources",
+        "resources_group_display": "Virtual Display",
+        "permissions_subtitle": "Security profile, network access, isolation, and file sharing",
+        "permissions_group_profile": "Security Profile",
+        "permissions_active_profile": "Active Profile",
+        "permissions_group_isolation": "Permissions &amp; Isolation",
+        "console_subtitle": "Session log, system diagnostics, and command line",
+        "settings_subtitle": "Application preferences, theme, and default behaviors",
+        "about_subtitle": "Application information, version, and components",
+        "about_hero_desc": "A private, isolated Linux desktop for safer exploration",
+        "about_version_pill": "Version {version}",
+        "about_group_system": "System & Infrastructure",
+        "about_row_core": "Core & Interface",
+        "about_val_core": "Rust · Python · GTK4 / Libadwaita",
+        "about_row_engine": "Isolation Engine",
+        "about_val_engine": "Bubblewrap · fuse-overlayfs",
+        "about_row_layers": "Security Layers",
+        "about_val_layers": "Seccomp BPF · Landlock · UTC",
+        "about_row_target": "Target System",
+        "about_group_links": "Links",
+        "about_links_title": "Project Repository & Docs",
+        "about_release_notes": "Release Notes",
+        "about_github": "GitHub",
+    },
+}
+
+
+def _ui_label(language, key, **kwargs):
+    lang_map = _UI_LABELS.get(language, _UI_LABELS["tr"])
+    text = lang_map.get(key, _UI_LABELS["en"].get(key, key))
+    return text.format(**kwargs) if kwargs else text
+
+
+def _detect_host_os_name(os_release_path="/etc/os-release"):
+    """Return the host operating system name from /etc/os-release or platform fallback."""
+    info = {}
+    try:
+        with open(os_release_path, "r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+                    value = value[1:-1]
+                info[key.strip()] = value
+    except OSError:
+        info = {}
+    if not info and hasattr(platform, "freedesktop_os_release"):
+        try:
+            info = platform.freedesktop_os_release()
+        except OSError:
+            info = {}
+    pretty = (info.get("PRETTY_NAME") or "").strip()
+    if pretty:
+        return pretty
+    name = (info.get("NAME") or "").strip()
+    version_id = (info.get("VERSION_ID") or "").strip()
+    if name:
+        return f"{name} {version_id}".strip()
+    return "Linux"
+
+
+_GITHUB_RELEASES_API_URL = (
+    "https://api.github.com/repos/winexee/safebox/releases/latest"
+)
+_UPDATE_CHECK_INITIAL_DELAY_SECONDS = 3
+_UPDATE_CHECK_INTERVAL_SECONDS = 3600
+_UPDATE_CHECK_TIMEOUT_SECONDS = 5
+_SEMVER_RE = re.compile(r"^[vV]?(\d+(?:\.\d+)*)")
+
+
+def parse_version_tuple(version_str):
+    """Parse a version or tag string like 'v2.6.10' into a numeric tuple (2, 6, 10)."""
+    if not isinstance(version_str, str):
+        return None
+    match = _SEMVER_RE.match(version_str.strip())
+    if not match:
+        return None
+    parts = [int(part) for part in match.group(1).split(".")]
+    return tuple(parts) if parts else None
+
+
+def compare_versions(current_version, latest_version):
+    """Compare current and latest version strings numerically.
+
+    Returns 'outdated' if latest > current, 'up_to_date' if latest <= current,
+    or 'unknown' if either string cannot be parsed.
+    """
+    cur = parse_version_tuple(current_version)
+    lat = parse_version_tuple(latest_version)
+    if cur is None or lat is None:
+        return "unknown"
+    max_len = max(len(cur), len(lat))
+    cur_padded = cur + (0,) * (max_len - len(cur))
+    lat_padded = lat + (0,) * (max_len - len(lat))
+    return "outdated" if lat_padded > cur_padded else "up_to_date"
+
+
+def fetch_latest_release_version(
+    timeout=_UPDATE_CHECK_TIMEOUT_SECONDS, repo_dir=None
+):
+    """Fetch the latest SafeBox release tag via GitHub API, with read-only git fallback."""
+    try:
+        req = urllib.request.Request(
+            _GITHUB_RELEASES_API_URL,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "SafeBox",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) == 200:
+                payload = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
+                tag = payload.get("tag_name") if isinstance(payload, dict) else None
+                if isinstance(tag, str) and parse_version_tuple(tag) is not None:
+                    return tag.strip().lstrip("vV")
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        pass
+
+    # Read-only fallback: git ls-remote --tags origin (never modifies working tree)
+    candidate_dir = repo_dir or os.path.abspath(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..")
+    )
+    if os.path.isdir(os.path.join(candidate_dir, ".git")) and shutil.which("git"):
+        try:
+            res = subprocess.run(
+                ["git", "-C", candidate_dir, "ls-remote", "--tags", "origin"],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if res.returncode == 0:
+                best_tuple = None
+                best_ver = None
+                for line in res.stdout.splitlines():
+                    parts = line.split()
+                    if len(parts) < 2:
+                        continue
+                    ref = parts[1]
+                    if not ref.startswith("refs/tags/") or ref.endswith("^{}"):
+                        continue
+                    tag_name = ref[len("refs/tags/") :]
+                    parsed = parse_version_tuple(tag_name)
+                    if parsed is not None and (best_tuple is None or parsed > best_tuple):
+                        best_tuple = parsed
+                        best_ver = tag_name.lstrip("vV")
+                if best_ver:
+                    return best_ver
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return None
+
+
+def collect_health_diagnostics(
+    gui_version,
+    language="tr",
+    status_data=None,
+    resolve_bin_fn=resolve_bin,
+    which_fn=shutil.which,
+    settings_path=None,
+    engine_log_path=None,
+):
+    """Run a comprehensive read-only health scan and return (lines, ok, warn, err, first_fix)."""
+    tr = language == "tr"
+    lines = []
+    ok_count = 0
+    warn_count = 0
+    err_count = 0
+    first_fix = None
+
+    def add_info(msg):
+        prefix = "[BİLGİ]" if tr else "[INFO]"
+        lines.append((f"{prefix} {msg}", False))
+
+    def add_ok(msg):
+        nonlocal ok_count
+        ok_count += 1
+        lines.append((f"[OK] {msg}", False))
+
+    def add_warn(msg):
+        nonlocal warn_count
+        warn_count += 1
+        prefix = "[UYARI]" if tr else "[WARN]"
+        lines.append((f"{prefix} {msg}", False))
+
+    def add_err(msg, fix=None):
+        nonlocal err_count, first_fix
+        err_count += 1
+        if fix and first_fix is None:
+            first_fix = fix
+        prefix = "[HATA]" if tr else "[ERROR]"
+        lines.append((f"{prefix} {msg}", True))
+
+    add_info(
+        f"SafeBox sağlık taraması başlatılıyor (GUI v{gui_version})..."
+        if tr
+        else f"Starting SafeBox health scan (GUI v{gui_version})..."
+    )
+
+    # 1. Core binary path, version match, and --ram-mb support
+    core_bin = resolve_bin_fn("safebox-core")
+    if not core_bin or not os.path.isfile(core_bin) or not os.access(core_bin, os.X_OK):
+        fix = "cargo build --release"
+        add_err(
+            (
+                f"safebox-core ikilisi bulunamadı veya çalıştırılamıyor: {core_bin} (Çözüm: {fix})"
+                if tr
+                else f"safebox-core binary missing or not executable: {core_bin} (Fix: {fix})"
+            ),
+            fix=fix,
+        )
+    else:
+        core_ver = None
+        has_ram_mb = False
+        try:
+            ver_res = subprocess.run(
+                [core_bin, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            ver_out = (ver_res.stdout or ver_res.stderr or "").strip()
+            ver_match = re.search(r"(\d+\.\d+(?:\.\d+)*)", ver_out)
+            if ver_match:
+                core_ver = ver_match.group(1)
+        except (OSError, subprocess.TimeoutExpired):
+            core_ver = None
+
+        try:
+            help_res = subprocess.run(
+                [core_bin, "--help"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            help_out = (help_res.stdout or "") + "\n" + (help_res.stderr or "")
+            has_ram_mb = "--ram-mb" in help_out
+        except (OSError, subprocess.TimeoutExpired):
+            has_ram_mb = False
+
+        if core_ver != gui_version or not has_ram_mb:
+            fix = "cargo build --release"
+            detail_parts = []
+            if core_ver != gui_version:
+                detail_parts.append(
+                    f"sürüm uyuşmuyor (bulunan: {core_ver or 'bilinmiyor'}, beklenen: {gui_version})"
+                    if tr
+                    else f"version mismatch (found: {core_ver or 'unknown'}, expected: {gui_version})"
+                )
+            if not has_ram_mb:
+                detail_parts.append(
+                    "--ram-mb bayrağı desteklenmiyor"
+                    if tr
+                    else "--ram-mb flag not supported"
+                )
+            add_err(
+                (
+                    f"safebox-core ({core_bin}): {', '.join(detail_parts)}. Çözüm: {fix}"
+                    if tr
+                    else f"safebox-core ({core_bin}): {', '.join(detail_parts)}. Fix: {fix}"
+                ),
+                fix=fix,
+            )
+        else:
+            add_ok(
+                f"safebox-core uyumlu: v{core_ver} ({core_bin}, --ram-mb destekli)"
+                if tr
+                else f"safebox-core compatible: v{core_ver} ({core_bin}, --ram-mb supported)"
+            )
+
+    # 2. Critical system tools on PATH
+    required_tools = (
+        ("bwrap", True, "sudo apt install bubblewrap"),
+        ("Xephyr", True, "sudo apt install xserver-xephyr"),
+        ("systemd-run", True, "systemd"),
+        ("dbus-daemon", True, "sudo apt install dbus"),
+        ("fuse-overlayfs", False, "sudo apt install fuse-overlayfs"),
+    )
+    found_tools = []
+    for tool_name, is_critical, pkg_hint in required_tools:
+        tool_path = which_fn(tool_name)
+        if tool_path and os.access(tool_path, os.X_OK):
+            found_tools.append(tool_name)
+        elif is_critical:
+            add_err(
+                (
+                    f"Gerekli sistem aracı eksik: {tool_name} (Çözüm: {pkg_hint})"
+                    if tr
+                    else f"Missing required system tool: {tool_name} (Fix: {pkg_hint})"
+                ),
+                fix=pkg_hint,
+            )
+        else:
+            add_warn(
+                f"İsteğe bağlı araç eksik: {tool_name} — OverlayFS için önerilir ({pkg_hint})"
+                if tr
+                else f"Optional tool missing: {tool_name} — recommended for OverlayFS ({pkg_hint})"
+            )
+    if found_tools:
+        add_ok(
+            f"Sistem araçları hazır: {', '.join(found_tools)}"
+            if tr
+            else f"System tools ready: {', '.join(found_tools)}"
+        )
+
+    # 3. Kernel / device permissions (/dev/fuse & user namespaces)
+    if os.path.exists("/dev/fuse"):
+        if os.access("/dev/fuse", os.R_OK | os.W_OK):
+            add_ok(
+                "/dev/fuse erişilebilir (okuma/yazma)"
+                if tr
+                else "/dev/fuse accessible (read/write)"
+            )
+        else:
+            add_warn(
+                "/dev/fuse mevcut ancak yazma izni kısıtlı (fuse grubunu/izinlerini kontrol edin)"
+                if tr
+                else "/dev/fuse exists but write permission is restricted (check fuse permissions)"
+            )
+    else:
+        add_warn(
+            "/dev/fuse bulunamadı; FUSE/OverlayFS bağlamaları sınırlı olabilir"
+            if tr
+            else "/dev/fuse not found; FUSE/OverlayFS mounts may be limited"
+        )
+
+    portability_hints = collect_host_portability_hints(
+        language=language, which=which_fn
+    )
+    if portability_hints:
+        for hint in portability_hints:
+            cleaned = hint.lstrip("⚠ ").strip()
+            add_warn(cleaned)
+    else:
+        add_ok(
+            "Çekirdek kullanıcı ad alanı (userns) ve taşınabilirlik kontrolleri temiz"
+            if tr
+            else "Kernel user namespace and portability checks passed"
+        )
+
+    # 4. RootFS and settings.json integrity
+    rootfs_path = (
+        status_data.get("rootfs_path")
+        if isinstance(status_data, dict) and status_data.get("rootfs_path")
+        else "/var/lib/safebox/rootfs"
+    )
+    rootfs_ok_flag = (
+        status_data.get("rootfs_ok") if isinstance(status_data, dict) else None
+    )
+    if rootfs_ok_flag is True:
+        add_ok(
+            f"RootFS hazır: {rootfs_path}"
+            if tr
+            else f"RootFS ready: {rootfs_path}"
+        )
+    elif os.path.isdir(rootfs_path) and os.path.isdir(
+        os.path.join(rootfs_path, "usr")
+    ):
+        add_ok(
+            f"RootFS dizini mevcut: {rootfs_path}"
+            if tr
+            else f"RootFS directory present: {rootfs_path}"
+        )
+    elif has_bundled_rootfs_squashfs():
+        add_ok(
+            "Gömülü RootFS SquashFS imajı mevcut"
+            if tr
+            else "Bundled RootFS SquashFS image available"
+        )
+    else:
+        fix = "sudo safebox-setup --yes"
+        add_warn(
+            f"RootFS dizini bulunamadı ({rootfs_path}); Tam İzole RootFS için kurulum gerekir ({fix})"
+            if tr
+            else f"RootFS directory not found ({rootfs_path}); run {fix} for Isolated RootFS"
+        )
+
+    cfg_path = settings_path or os.path.join(
+        os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+        "safebox",
+        "settings.json",
+    )
+    if not os.path.exists(cfg_path):
+        add_ok(
+            f"Yapılandırma dosyası henüz oluşturulmadı (varsayılanlar kullanılıyor): {cfg_path}"
+            if tr
+            else f"Settings file not yet created (using defaults): {cfg_path}"
+        )
+    else:
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as sf:
+                cfg_data = json.load(sf)
+            if not isinstance(cfg_data, dict):
+                raise ValueError("JSON root is not an object")
+            stale_paths = []
+            for key, val in cfg_data.items():
+                if isinstance(val, str) and (
+                    val.startswith("/") or val.startswith("~/")
+                ):
+                    expanded = os.path.expanduser(val)
+                    if not os.path.exists(expanded):
+                        stale_paths.append(f"{key}={val}")
+            if stale_paths:
+                add_warn(
+                    (
+                        f"settings.json içinde mevcut olmayan yol bulundu: {', '.join(stale_paths)}"
+                        if tr
+                        else f"Missing path(s) found in settings.json: {', '.join(stale_paths)}"
+                    )
+                )
+            else:
+                add_ok(
+                    f"Yapılandırma geçerli JSON: {cfg_path}"
+                    if tr
+                    else f"Configuration is valid JSON: {cfg_path}"
+                )
+        except (OSError, ValueError) as exc:
+            fix = f"mv {cfg_path} {cfg_path}.bak"
+            add_err(
+                (
+                    f"settings.json okunamadı veya bozuk ({cfg_path}): {safe_display_text(exc)}"
+                    if tr
+                    else f"settings.json unreadable or invalid ({cfg_path}): {safe_display_text(exc)}"
+                ),
+                fix=fix,
+            )
+
+    # 5. Previous engine log error summary (strictly read-only)
+    log_path = engine_log_path or os.path.expanduser(
+        "~/.local/share/safebox/safebox-engine.log"
+    )
+    if os.path.isfile(log_path):
+        recent_lines, read_err = read_recent_engine_log(log_path)
+        if read_err:
+            add_warn(
+                f"Motor günlüğü okunamadı ({log_path}): {read_err}"
+                if tr
+                else f"Could not read engine log ({log_path}): {read_err}"
+            )
+        else:
+            err_entries = [
+                safe_display_text(ln, max_chars=200)
+                for ln in recent_lines
+                if any(
+                    marker in ln.lower()
+                    for marker in ("[hata]", "[error]", "bwrap:", "failed to exec")
+                )
+            ]
+            if err_entries:
+                sample = " | ".join(err_entries[-3:])
+                add_warn(
+                    f"Önceki motor günlüğünde {len(err_entries)} hata kaydı var ({log_path}): {sample}"
+                    if tr
+                    else f"Previous engine log contains {len(err_entries)} error(s) ({log_path}): {sample}"
+                )
+            else:
+                add_ok(
+                    f"Son motor günlüğü temiz ({log_path})"
+                    if tr
+                    else f"Recent engine log is clean ({log_path})"
+                )
+    else:
+        add_ok(
+            "Önceki motor günlüğü kaydı bulunmuyor"
+            if tr
+            else "No previous engine log entries"
+        )
+
+    # 6. Summary line
+    summary = (
+        f"Tanılama tamamlandı: {ok_count} başarılı, {warn_count} uyarı, {err_count} hata."
+        if tr
+        else f"Diagnostics complete: {ok_count} passed, {warn_count} warnings, {err_count} errors."
+    )
+    if err_count > 0 and first_fix:
+        summary += (
+            f" Önerilen ilk adım: {first_fix}"
+            if tr
+            else f" Recommended first step: {first_fix}"
+        )
+    add_info(summary)
+    return lines, ok_count, warn_count, err_count, first_fix
 
 
 def _make_tree_owner_rwx(root_dir):
@@ -361,6 +934,12 @@ class SafeBoxGUI:
         self._busy_starting = False
         self._busy_importing = False
         self._busy_installing = False
+        self._busy_diagnostics = False
+        self._update_status = "checking"
+        self._latest_version = None
+        self._update_check_in_progress = False
+        self._update_init_source_id = None
+        self._update_poll_source_id = None
         self._saved_strict_seccomp = None
         self._saved_landlock = None
         self._cpu_clamp_status = None
@@ -446,13 +1025,11 @@ class SafeBoxGUI:
         self.append_log(translate(self.language, "console_help_hint"))
         self.refresh_status()
         self._schedule_status_poll()
+        self._schedule_update_checks()
 
     def _install_styles(self):
         provider = self.Gtk.CssProvider()
-        if hasattr(provider, "load_from_string"):
-            provider.load_from_string(APP_CSS)
-        else:
-            provider.load_from_data(APP_CSS.encode("utf-8"))
+        provider.load_from_data(APP_CSS.encode("utf-8"))
         self.Gtk.StyleContext.add_provider_for_display(
             self.Gdk.Display.get_default(),
             provider,
@@ -464,11 +1041,37 @@ class SafeBoxGUI:
         getattr(widget, method)(translate(self.language, key))
         return widget
 
+    def _bind_ui(self, widget, method, key, **kwargs):
+        if not hasattr(self, "_ui_translatable"):
+            self._ui_translatable = []
+        self._ui_translatable.append((widget, method, key, kwargs))
+        getattr(widget, method)(_ui_label(self.language, key, **kwargs))
+        return widget
+
     def _page_box(self):
-        box = self.Gtk.Box(orientation=self.Gtk.Orientation.VERTICAL, spacing=16)
-        for side in ("top", "bottom", "start", "end"):
-            getattr(box, f"set_margin_{side}")(22)
+        box = self.Gtk.Box(orientation=self.Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_margin_top(24)
+        box.set_margin_bottom(24)
+        box.set_margin_start(32)
+        box.set_margin_end(32)
         return box
+
+    def _page_header(self, page, title_key, subtitle_key, is_ui_subtitle=True):
+        header_box = self.Gtk.Box(orientation=self.Gtk.Orientation.VERTICAL, spacing=4)
+        header_box.set_margin_bottom(4)
+        title = self.Gtk.Label(xalign=0)
+        title.add_css_class("sb-page-title")
+        self._bind(title, "set_text", title_key)
+        header_box.append(title)
+        subtitle = self.Gtk.Label(xalign=0, wrap=True)
+        subtitle.add_css_class("sb-page-subtitle")
+        if is_ui_subtitle:
+            self._bind_ui(subtitle, "set_text", subtitle_key)
+        else:
+            self._bind(subtitle, "set_text", subtitle_key)
+        header_box.append(subtitle)
+        page.append(header_box)
+        return header_box
 
     def _add_scrolled_page(self, page, name):
         scrolled = self.Gtk.ScrolledWindow()
@@ -479,11 +1082,14 @@ class SafeBoxGUI:
         scrolled.set_child(page)
         self.pages.add_titled(scrolled, name, translate(self.language, name))
 
-    def _preferences_group(self, page, key):
+    def _preferences_group(self, page, key, ui_title=False):
         group = self.Adw.PreferencesGroup()
-        self._bind(group, "set_title", key)
-        group.set_margin_top(12)
-        group.set_margin_bottom(12)
+        if ui_title:
+            self._bind_ui(group, "set_title", key)
+        else:
+            self._bind(group, "set_title", key)
+        group.set_margin_top(6)
+        group.set_margin_bottom(6)
         page.append(group)
         return group
 
@@ -498,7 +1104,7 @@ class SafeBoxGUI:
         Gtk, Adw = self.Gtk, self.Adw
         self.pages = Gtk.Stack()
         self.pages.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
-        self.pages.set_transition_duration(160)
+        self.pages.set_transition_duration(140)
 
         self._build_overview()
         self._build_resources()
@@ -506,32 +1112,49 @@ class SafeBoxGUI:
         self._build_console()
         self._build_settings()
         self._build_about()
+        self._update_overview_summary()
 
-        sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        sidebar_box.set_margin_top(18)
-        sidebar_box.set_margin_start(12)
-        sidebar_box.set_margin_end(12)
+        sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        sidebar_box.add_css_class("sb-sidebar")
         self.nav_list = Gtk.ListBox()
         self.nav_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
         self.nav_list.add_css_class("navigation-sidebar")
+        self.nav_list.set_vexpand(True)
         self.nav_rows = []
-        for index, key in enumerate(
-            ("overview", "resources", "permissions", "console", "settings", "about")
-        ):
+        nav_items = (
+            ("overview", "go-home-symbolic"),
+            ("resources", "video-display-symbolic"),
+            ("permissions", "security-high-symbolic"),
+            ("console", "utilities-terminal-symbolic"),
+            ("settings", "emblem-system-symbolic"),
+            ("about", "help-about-symbolic"),
+        )
+        for index, (key, icon_name) in enumerate(nav_items):
             row = Gtk.ListBoxRow()
+            row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            row_box.set_margin_top(10)
+            row_box.set_margin_bottom(10)
+            row_box.set_margin_start(12)
+            row_box.set_margin_end(12)
+            icon = Gtk.Image.new_from_icon_name(icon_name)
+            icon.set_pixel_size(16)
             label = Gtk.Label(xalign=0)
-            label.set_margin_top(12)
-            label.set_margin_bottom(12)
-            label.set_margin_start(14)
-            label.set_margin_end(14)
             self._bind(label, "set_text", key)
-            row.set_child(label)
+            row_box.append(icon)
+            row_box.append(label)
+            row.set_child(row_box)
             row.set_name(str(index))
             self.nav_rows.append(row)
             self.nav_list.append(row)
         self.nav_list.connect("row-selected", self._on_navigation_selected)
         sidebar_box.append(self.nav_list)
-        sidebar_box.set_size_request(210, -1)
+
+        self.sidebar_footer = Gtk.Label(xalign=0)
+        self.sidebar_footer.add_css_class("sb-sidebar-footer")
+        self._update_sidebar_footer()
+        sidebar_box.append(self.sidebar_footer)
+
+        sidebar_box.set_size_request(220, -1)
         self.sidebar_box = sidebar_box
         self.pages.set_hexpand(True)
         self.pages.set_vexpand(True)
@@ -548,54 +1171,190 @@ class SafeBoxGUI:
     def _build_overview(self):
         Gtk = self.Gtk
         page = self._page_box()
-        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        hero.add_css_class("hero")
-        hero.set_margin_top(4)
-        title = Gtk.Label(label=f"SafeBox · {self.version}", xalign=0)
-        title.add_css_class("title-1")
-        hero.append(title)
+
+        # Top row: left title + subtitle + status dot/text, right primary Start/Stop button
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        top_left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        top_left.set_hexpand(True)
+        page_title = Gtk.Label(xalign=0)
+        page_title.add_css_class("sb-page-title")
+        self._bind(page_title, "set_text", "overview")
+        top_left.append(page_title)
+
+        sub_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        sub_row.set_valign(Gtk.Align.CENTER)
         self.hero_description = Gtk.Label(xalign=0, wrap=True)
-        self.hero_description.add_css_class("muted")
-        self._bind(self.hero_description, "set_text", "hero_description")
-        hero.append(self.hero_description)
-        status_line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.hero_description.add_css_class("sb-page-subtitle")
+        self._bind(self.hero_description, "set_text", "subtitle")
+        sub_row.append(self.hero_description)
+
+        self.status_dot = Gtk.Box()
+        self.status_dot.add_css_class("sb-status-dot")
+        self.status_dot.set_valign(Gtk.Align.CENTER)
+        sub_row.append(self.status_dot)
+
         self.status_badge = Gtk.Label()
         self.status_badge.add_css_class("status-pill")
-        self.rootfs_badge = Gtk.Label()
-        self.rootfs_badge.add_css_class("warning-pill")
-        self.profile_badge = Gtk.Label()
-        self.profile_badge.add_css_class("status-pill")
-        status_line.append(self.status_badge)
-        status_line.append(self.rootfs_badge)
-        status_line.append(self.profile_badge)
-        hero.append(status_line)
-        self.host_mode_notice = Gtk.Label(xalign=0, wrap=True)
-        self.host_mode_notice.add_css_class("muted")
-        self.host_mode_notice.set_visible(False)
-        hero.append(self.host_mode_notice)
+        self.status_badge.set_valign(Gtk.Align.CENTER)
+        sub_row.append(self.status_badge)
+        top_left.append(sub_row)
+        top_row.append(top_left)
+
+        top_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        top_actions.set_valign(Gtk.Align.CENTER)
+        self.btn_install_rootfs = Gtk.Button()
+        self._bind(self.btn_install_rootfs, "set_label", "install_rootfs")
+        self.btn_install_rootfs.add_css_class("sb-outline")
+        self.btn_install_rootfs.set_valign(Gtk.Align.CENTER)
+        self.btn_install_rootfs.connect("clicked", self._start_rootfs_install)
+        top_actions.append(self.btn_install_rootfs)
+
         self.btn_start = Gtk.Button()
         self._bind(self.btn_start, "set_label", "start")
         self.btn_start.add_css_class("suggested-action")
-        self.btn_start.set_halign(Gtk.Align.START)
+        self.btn_start.set_valign(Gtk.Align.CENTER)
         self.btn_start.connect("clicked", self._on_primary_action_clicked)
-        hero.append(self.btn_start)
-        self.btn_install_rootfs = Gtk.Button()
-        self._bind(self.btn_install_rootfs, "set_label", "install_rootfs")
-        self.btn_install_rootfs.set_halign(Gtk.Align.START)
-        self.btn_install_rootfs.connect("clicked", self._start_rootfs_install)
-        hero.append(self.btn_install_rootfs)
-        page.append(hero)
+        top_actions.append(self.btn_start)
+        top_row.append(top_actions)
+        page.append(top_row)
 
-        security = self._preferences_group(page, "security_summary")
-        for title_key, subtitle_key in (
-            ("privacy", "privacy_description"),
-            ("isolation", "isolation_description"),
-            ("ephemeral", "ephemeral_description"),
-            ("gpu", "gpu_description"),
-            ("readonly", "readonly_description"),
-        ):
-            self._action_row(security, title_key, subtitle_key)
+        # Status card (single horizontal white card)
+        status_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        status_card.add_css_class("sb-card")
+        shield_icon = Gtk.Image.new_from_icon_name("security-high-symbolic")
+        shield_icon.set_pixel_size(24)
+        shield_icon.set_valign(Gtk.Align.CENTER)
+        status_card.append(shield_icon)
+
+        status_text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        status_text_box.set_hexpand(True)
+        self.overview_status_title = Gtk.Label(xalign=0)
+        self.overview_status_title.add_css_class("sb-card-title")
+        self._bind_ui(self.overview_status_title, "set_text", "overview_ready_title")
+        status_text_box.append(self.overview_status_title)
+
+        badges_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.profile_badge = Gtk.Label()
+        self.profile_badge.add_css_class("status-pill")
+        self.rootfs_badge = Gtk.Label()
+        self.rootfs_badge.add_css_class("warning-pill")
+        badges_row.append(self.profile_badge)
+        badges_row.append(self.rootfs_badge)
+        status_text_box.append(badges_row)
+
+        self.host_mode_notice = Gtk.Label(xalign=0, wrap=True)
+        self.host_mode_notice.add_css_class("muted")
+        self.host_mode_notice.set_visible(False)
+        status_text_box.append(self.host_mode_notice)
+        status_card.append(status_text_box)
+
+        self.btn_overview_diagnostics = Gtk.Button()
+        self._bind_ui(
+            self.btn_overview_diagnostics, "set_label", "overview_diagnostics_btn"
+        )
+        self.btn_overview_diagnostics.add_css_class("sb-outline")
+        self.btn_overview_diagnostics.set_valign(Gtk.Align.CENTER)
+        self.btn_overview_diagnostics.connect(
+            "clicked", self._on_overview_diagnostics_clicked
+        )
+        status_card.append(self.btn_overview_diagnostics)
+        page.append(status_card)
+
+        # 4 strictly read-only summary rows in one grouped white card
+        self.overview_summary_list = Gtk.ListBox()
+        self.overview_summary_list.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.overview_summary_list.add_css_class("sb-card-list")
+
+        summary_defs = (
+            ("overview_summary_profile", "overview_val_profile", "security-high-symbolic"),
+            ("overview_summary_resources", "overview_val_resources", "preferences-system-time-symbolic"),
+            ("overview_summary_display", "overview_val_display", "video-display-symbolic"),
+            ("overview_summary_isolation", "overview_val_isolation", "dialog-information-symbolic"),
+        )
+        for title_key, val_attr, icon_name in summary_defs:
+            row = Gtk.ListBoxRow()
+            row.set_activatable(False)
+            row.set_selectable(False)
+            row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            row_icon = Gtk.Image.new_from_icon_name(icon_name)
+            row_icon.set_pixel_size(16)
+            row_box.append(row_icon)
+            row_title = Gtk.Label(xalign=0)
+            row_title.add_css_class("sb-card-title")
+            row_title.set_hexpand(True)
+            self._bind_ui(row_title, "set_text", title_key)
+            row_box.append(row_title)
+
+            val_label = Gtk.Label(xalign=1)
+            val_label.add_css_class("sb-summary-value")
+            setattr(self, val_attr, val_label)
+            row_box.append(val_label)
+
+            row.set_child(row_box)
+            self.overview_summary_list.append(row)
+        page.append(self.overview_summary_list)
+
+        # Quiet bottom status line
+        self.overview_footer = Gtk.Label(xalign=0, wrap=True)
+        self.overview_footer.add_css_class("sb-footer-note")
+        self._bind_ui(
+            self.overview_footer,
+            "set_text",
+            "overview_footer",
+            version=self.version,
+        )
+        page.append(self.overview_footer)
         self._add_scrolled_page(page, "overview")
+
+    def _on_overview_diagnostics_clicked(self, *_args):
+        self.nav_list.select_row(self.nav_rows[3])
+        self._refresh_diagnostics(None)
+
+    def _update_overview_summary(self):
+        if not hasattr(self, "overview_val_profile"):
+            return
+        if getattr(self, "selected_profile", None) is None:
+            prof_text = translate(self.language, "active_profile_none")
+        else:
+            active_name = getattr(self, "active_profile_name", None) or self.selected_profile
+            prof_text = translate(self.language, f"active_profile_{active_name}")
+        self.overview_val_profile.set_text(prof_text)
+
+        if hasattr(self, "cpu_combo") and hasattr(self, "ram_stepper"):
+            cpu_val = int(self.cpu_combo.get_value())
+            ram_mb = int(self.ram_stepper.get_value())
+            self.overview_val_resources.set_text(f"{cpu_val} CPU · {ram_mb} MB RAM")
+
+        if hasattr(self, "res_combo"):
+            res = self._combo_value(self.res_combo) or ""
+            is_fs = (
+                hasattr(self, "chk_start_fullscreen")
+                and self.chk_start_fullscreen.get_active()
+            )
+            mode_lbl = _ui_label(
+                self.language,
+                "overview_mode_fullscreen" if is_fs else "overview_mode_windowed",
+            )
+            self.overview_val_display.set_text(
+                f"{res} · {mode_lbl}" if res else mode_lbl
+            )
+
+        layers = []
+        if hasattr(self, "chk_seccomp") and self.chk_seccomp.get_active():
+            layers.append("Seccomp")
+        if hasattr(self, "chk_landlock") and self.chk_landlock.get_active():
+            layers.append("Landlock")
+        if hasattr(self, "chk_identity_mask") and self.chk_identity_mask.get_active():
+            layers.append("UTC")
+        if hasattr(self, "chk_quarantine_export") and self.chk_quarantine_export.get_active():
+            layers.append("Karantina" if self.language == "tr" else "Quarantine")
+        if hasattr(self, "chk_non_dumpable") and self.chk_non_dumpable.get_active():
+            layers.append("Non-dumpable")
+        self.overview_val_isolation.set_text(
+            " · ".join(layers)
+            if layers
+            else _ui_label(self.language, "overview_isolation_standard")
+        )
 
     def _combo_row(self, group, title_key, values, active):
         row = self.Adw.ComboRow()
@@ -611,7 +1370,11 @@ class SafeBoxGUI:
     def _build_resources(self):
         Gtk, Adw = self.Gtk, self.Adw
         page = self._page_box()
-        resources = self._preferences_group(page, "resource_settings")
+        self._page_header(page, "resources", "resources_subtitle")
+
+        resources = self._preferences_group(
+            page, "resources_group_hardware", ui_title=True
+        )
         self.max_cpu_count = max(1, allowed_cpu_count())
         self.cpu_row = Adw.ActionRow()
         self._bind(self.cpu_row, "set_title", "cpu")
@@ -656,26 +1419,6 @@ class SafeBoxGUI:
         self.ram_row.add_suffix(self.ram_stepper.widget)
         resources.add(self.ram_row)
         self._update_memory_hint()
-        self.resolutions = available_resolutions(
-            *self.screen_workarea, monitor_size=getattr(self, "screen_monitor_size", None)
-        )
-        if not self.resolutions:
-            self.resolutions = ("800x600",)
-        if self.user_settings["resolution"] not in self.resolutions:
-            fitted = fit_resolution_to_workarea(
-                self.user_settings["resolution"], *self.screen_workarea
-            )
-            self.user_settings["resolution"] = (
-                fitted if fitted in self.resolutions else self.resolutions[-1]
-            )
-        self.res_combo = self._combo_row(
-            resources,
-            "resolution",
-            list(self.resolutions),
-            self.resolutions.index(self.user_settings["resolution"]),
-        )
-        self.res_combo.connect("notify::selected", self._on_resource_setting_changed)
-        self._update_resolution_hint()
 
         self.pids_combo = self._combo_row(
             resources,
@@ -699,20 +1442,30 @@ class SafeBoxGUI:
         )
         self.chk_disable_swap.connect("notify::active", self._on_permission_toggled)
 
-        monitor = self._preferences_group(page, "live_monitor")
-        for title_key, attribute in (
-            ("cpu_usage", "cpu_usage_value"),
-            ("memory_usage", "memory_usage_value"),
-            ("pids_usage", "pids_usage_value"),
-        ):
-            row = Adw.ActionRow()
-            self._bind(row, "set_title", title_key)
-            value = Gtk.Label(label=translate(self.language, "resource_sampling"))
-            row.add_suffix(value)
-            monitor.add(row)
-            setattr(self, attribute, value)
+        display = self._preferences_group(
+            page, "resources_group_display", ui_title=True
+        )
+        self.resolutions = available_resolutions(
+            *self.screen_workarea,
+            monitor_size=getattr(self, "screen_monitor_size", None),
+        )
+        if not self.resolutions:
+            self.resolutions = ("800x600",)
+        if self.user_settings["resolution"] not in self.resolutions:
+            fitted = fit_resolution_to_workarea(
+                self.user_settings["resolution"], *self.screen_workarea
+            )
+            self.user_settings["resolution"] = (
+                fitted if fitted in self.resolutions else self.resolutions[-1]
+            )
+        self.res_combo = self._combo_row(
+            display,
+            "resolution",
+            list(self.resolutions),
+            self.resolutions.index(self.user_settings["resolution"]),
+        )
+        self.res_combo.connect("notify::selected", self._on_resource_setting_changed)
 
-        display = self._preferences_group(page, "display_settings")
         self.chk_start_fullscreen = self._compat_switch_row(
             display,
             "chk_start_fullscreen",
@@ -724,6 +1477,7 @@ class SafeBoxGUI:
             "notify::active", self._on_resource_setting_changed
         )
         self._update_resolution_hint()
+
         self.hardware_acceleration = self._compat_switch_row(
             display,
             "hardware_acceleration",
@@ -732,6 +1486,21 @@ class SafeBoxGUI:
             DEFAULT_PERMISSIONS.hardware_acceleration,
         )
         self.hardware_acceleration.set_sensitive(False)
+
+        monitor = self._preferences_group(page, "live_monitor")
+        for title_key, attribute in (
+            ("cpu_usage", "cpu_usage_value"),
+            ("memory_usage", "memory_usage_value"),
+            ("pids_usage", "pids_usage_value"),
+        ):
+            row = Adw.ActionRow()
+            self._bind(row, "set_title", title_key)
+            value = Gtk.Label(label=translate(self.language, "resource_sampling"))
+            value.add_css_class("sb-summary-value")
+            row.add_suffix(value)
+            monitor.add(row)
+            setattr(self, attribute, value)
+
         self._add_scrolled_page(page, "resources")
 
     def _permission_row(self, group, attribute, title_key, subtitle_key, enabled, warning):
@@ -762,8 +1531,72 @@ class SafeBoxGUI:
         return wrapper
 
     def _build_permissions(self):
+        Gtk, Adw = self.Gtk, self.Adw
         page = self._page_box()
-        group = self._preferences_group(page, "permission_settings")
+        self._page_header(page, "permissions", "permissions_subtitle")
+
+        # Security profile segmented button card
+        profile_group = self._preferences_group(
+            page, "permissions_group_profile", ui_title=True
+        )
+        self.profile_segment_row = Adw.ActionRow()
+        self._bind_ui(
+            self.profile_segment_row, "set_title", "permissions_active_profile"
+        )
+        self._bind(
+            self.profile_segment_row, "set_subtitle", "security_profile_description"
+        )
+        seg_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        seg_box.add_css_class("linked")
+        seg_box.add_css_class("sb-profile-segment")
+        seg_box.set_valign(Gtk.Align.CENTER)
+        self.profile_buttons = {}
+        for idx, profile in enumerate(SECURITY_PROFILES):
+            btn = Gtk.ToggleButton()
+            self._bind(btn, "set_label", f"active_profile_{profile}")
+            btn.connect("toggled", self._on_profile_button_toggled, profile)
+            seg_box.append(btn)
+            self.profile_buttons[profile] = btn
+        self.profile_segment_row.add_suffix(seg_box)
+        profile_group.add(self.profile_segment_row)
+
+        # Backing ComboRow synchronized with profile_buttons for API/smoke-test compatibility
+        self.profile_combo = Adw.ComboRow()
+        self._bind(self.profile_combo, "set_title", "security_profile")
+        self._bind(self.profile_combo, "set_subtitle", "security_profile_description")
+        self.profile_combo.set_model(
+            Gtk.StringList.new(
+                [
+                    "—",
+                    *[
+                        translate(self.language, f"profile_{profile}")
+                        for profile in SECURITY_PROFILES
+                    ],
+                ]
+            )
+        )
+        self.profile_combo.set_selected(0)
+        self.profile_combo.connect("notify::selected", self._on_profile_selected)
+
+        group = self._preferences_group(
+            page, "permissions_group_isolation", ui_title=True
+        )
+        self.chk_net = self._permission_row(
+            group, "chk_net", "network", "network_description",
+            DEFAULT_PERMISSIONS.network, True,
+        )
+        self.chk_strict_seccomp = self._permission_row(
+            group,
+            "chk_strict_seccomp",
+            "strict_seccomp",
+            "strict_seccomp_description",
+            DEFAULT_PERMISSIONS.strict_seccomp,
+            False,
+        )
+        self.chk_audio = self._permission_row(
+            group, "chk_audio", "audio", "audio_description",
+            DEFAULT_PERMISSIONS.audio, True,
+        )
         self.chk_seccomp = self._permission_row(
             group, "chk_seccomp", "seccomp", "seccomp_description",
             DEFAULT_PERMISSIONS.seccomp, False,
@@ -774,42 +1607,6 @@ class SafeBoxGUI:
         self._bind(self.seccomp_warning_badge, "set_text", "reduced_protection")
         self.seccomp_warning_badge.set_visible(not DEFAULT_PERMISSIONS.seccomp)
         self.chk_seccomp.add_suffix(self.seccomp_warning_badge)
-        self.chk_strict_seccomp = self._permission_row(
-            group,
-            "chk_strict_seccomp",
-            "strict_seccomp",
-            "strict_seccomp_description",
-            DEFAULT_PERMISSIONS.strict_seccomp,
-            False,
-        )
-        self.chk_net = self._permission_row(
-            group, "chk_net", "network", "network_description",
-            DEFAULT_PERMISSIONS.network, True,
-        )
-        self.chk_audio = self._permission_row(
-            group, "chk_audio", "audio", "audio_description",
-            DEFAULT_PERMISSIONS.audio, True,
-        )
-        self.chk_share = self._permission_row(
-            group, "chk_share", "shared_folder", "shared_folder_description",
-            DEFAULT_PERMISSIONS.shared_folder, True,
-        )
-        self.chk_quarantine_export = self._permission_row(
-            group,
-            "chk_quarantine_export",
-            "quarantine_export",
-            "quarantine_export_description",
-            DEFAULT_PERMISSIONS.quarantine_export,
-            False,
-        )
-        self.chk_experimental_writable = self._permission_row(
-            group,
-            "chk_experimental_writable",
-            "experimental_writable_rootfs",
-            "experimental_writable_rootfs_description",
-            DEFAULT_PERMISSIONS.experimental_writable_rootfs,
-            False,
-        )
         self.chk_identity_mask = self._permission_row(
             group,
             "chk_identity_mask",
@@ -832,6 +1629,38 @@ class SafeBoxGUI:
             "non_dumpable_description",
             DEFAULT_PERMISSIONS.non_dumpable,
         )
+        self.chk_quarantine_export = self._permission_row(
+            group,
+            "chk_quarantine_export",
+            "quarantine_export",
+            "quarantine_export_description",
+            DEFAULT_PERMISSIONS.quarantine_export,
+            False,
+        )
+        self.chk_experimental_writable = self._permission_row(
+            group,
+            "chk_experimental_writable",
+            "experimental_writable_rootfs",
+            "experimental_writable_rootfs_description",
+            DEFAULT_PERMISSIONS.experimental_writable_rootfs,
+            False,
+        )
+        self.chk_share = self._permission_row(
+            group, "chk_share", "shared_folder", "shared_folder_description",
+            DEFAULT_PERMISSIONS.shared_folder, True,
+        )
+        self.chk_experimental_sudo = self._compat_switch_row(
+            group,
+            "chk_experimental_sudo",
+            "experimental_sudo",
+            "experimental_sudo_description",
+            DEFAULT_PERMISSIONS.experimental_sudo,
+        )
+        self.experimental_badge = self.Gtk.Label()
+        self.experimental_badge.add_css_class("permission-warning-pill")
+        self.experimental_badge.set_valign(self.Gtk.Align.CENTER)
+        self._bind(self.experimental_badge, "set_text", "experimental_badge")
+        self.chk_experimental_sudo.add_suffix(self.experimental_badge)
         self.clipboard_combo = self._combo_row(
             group,
             "clipboard_sharing",
@@ -874,6 +1703,7 @@ class SafeBoxGUI:
             self.chk_share,
             self.chk_quarantine_export,
             self.chk_experimental_writable,
+            self.chk_experimental_sudo,
             self.chk_identity_mask,
             self.chk_landlock,
             self.chk_non_dumpable,
@@ -886,29 +1716,66 @@ class SafeBoxGUI:
         self._bind(import_row, "set_subtitle", "import_file_description")
         self.btn_import_file = self.Gtk.Button()
         self._bind(self.btn_import_file, "set_label", "import_file")
+        self.btn_import_file.add_css_class("sb-outline")
         self.btn_import_file.set_valign(self.Gtk.Align.CENTER)
         self.btn_import_file.connect("clicked", self._choose_import_file)
         import_row.add_suffix(self.btn_import_file)
         transfer_group.add(import_row)
         self._add_scrolled_page(page, "permissions")
 
+    def _on_profile_button_toggled(self, button, profile):
+        if self._updating_settings:
+            return
+        if not button.get_active():
+            if self.selected_profile == profile:
+                self._updating_settings = True
+                try:
+                    button.set_active(True)
+                finally:
+                    self._updating_settings = False
+            return
+        target_idx = SECURITY_PROFILES.index(profile) + 1
+        if self.profile_combo.get_selected() != target_idx:
+            self.profile_combo.set_selected(target_idx)
+        else:
+            self._apply_security_profile(profile)
+
+    def _sync_profile_buttons(self):
+        if not hasattr(self, "profile_buttons"):
+            return
+        active_prof = getattr(self, "active_profile_name", None)
+        prev = self._updating_settings
+        self._updating_settings = True
+        try:
+            for prof, btn in self.profile_buttons.items():
+                want = active_prof == prof
+                if btn.get_active() != want:
+                    btn.set_active(want)
+        finally:
+            self._updating_settings = prev
+
     def _build_console(self):
         Gtk = self.Gtk
         page = self._page_box()
-        heading = Gtk.Label(xalign=0)
-        self._bind(heading, "set_text", "logs")
-        heading.add_css_class("title-3")
-        page.append(heading)
-        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self._page_header(page, "console", "console_subtitle")
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card.add_css_class("sb-card")
+        card.set_vexpand(True)
+
+        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         frame.add_css_class("console-frame")
-        frame.set_margin_top(8)
         frame.set_vexpand(True)
         self.console_view = Gtk.TextView()
         self.console_view.set_editable(False)
         self.console_view.set_monospace(True)
         self.console_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
         self.console_view.add_css_class("console")
-        self.error_tag = self.console_view.get_buffer().create_tag("error")
+        buf = self.console_view.get_buffer()
+        self.error_tag = buf.create_tag("error")
+        self.info_tag = buf.create_tag("info")
+        self.warn_tag = buf.create_tag("warning")
+        self.ok_tag = buf.create_tag("ok")
         self._update_error_tag_color()
         for side in ("top", "bottom", "start", "end"):
             getattr(self.console_view, f"set_margin_{side}")(12)
@@ -917,41 +1784,50 @@ class SafeBoxGUI:
         scroll.set_vexpand(True)
         scroll.set_child(self.console_view)
         frame.append(scroll)
+        card.append(frame)
+
         actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        actions.set_halign(Gtk.Align.START)
         self.copy_button = Gtk.Button()
         self._bind(self.copy_button, "set_label", "copy")
+        self.copy_button.add_css_class("sb-outline")
         self.copy_button.connect("clicked", self._copy_log)
         self.clear_button = Gtk.Button()
         self._bind(self.clear_button, "set_label", "clear")
+        self.clear_button.add_css_class("sb-outline")
         self.clear_button.connect("clicked", self._clear_log)
         self.refresh_button = Gtk.Button()
         self._bind(self.refresh_button, "set_label", "refresh")
+        self.refresh_button.add_css_class("sb-outline")
         self.refresh_button.connect("clicked", self._refresh_diagnostics)
         for button in (self.copy_button, self.clear_button, self.refresh_button):
             actions.append(button)
-        page.append(frame)
-        actions.set_margin_top(8)
-        page.append(actions)
+        card.append(actions)
+        page.append(card)
 
-        command = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        command.set_margin_top(8)
+        command_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        command_card.add_css_class("sb-card")
         command_label = Gtk.Label()
+        command_label.add_css_class("sb-card-title")
         self._bind(command_label, "set_text", "command")
-        command.append(command_label)
+        command_card.append(command_label)
         self.cmd_entry = Gtk.Entry()
         self._bind(self.cmd_entry, "set_placeholder_text", "command_placeholder")
         self.cmd_entry.set_hexpand(True)
         self.cmd_entry.connect("activate", self.on_run_command)
-        command.append(self.cmd_entry)
+        command_card.append(self.cmd_entry)
         self.btn_run = Gtk.Button()
         self._bind(self.btn_run, "set_label", "run")
+        self.btn_run.add_css_class("suggested-action")
         self.btn_run.connect("clicked", self.on_run_command)
-        command.append(self.btn_run)
-        page.append(command)
+        command_card.append(self.btn_run)
+        page.append(command_card)
         self.pages.add_titled(page, "console", translate(self.language, "console"))
 
     def _build_settings(self):
         page = self._page_box()
+        self._page_header(page, "settings", "settings_subtitle")
+
         preferences = self._preferences_group(page, "launcher_preferences")
         self.language_combo = self._combo_row(
             preferences,
@@ -1024,25 +1900,6 @@ class SafeBoxGUI:
             "notify::selected", self._on_launcher_mode_changed
         )
 
-        self.profile_combo = self._combo_row(
-            preferences,
-            "security_profile",
-            [
-                "—",
-                *[
-                    translate(self.language, f"profile_{profile}")
-                    for profile in SECURITY_PROFILES
-                ],
-            ],
-            0,
-        )
-        self._bind(
-            self.profile_combo,
-            "set_subtitle",
-            "security_profile_description",
-        )
-        self.profile_combo.connect("notify::selected", self._on_profile_selected)
-
         self.watchdog_switch = self._compat_switch_row(
             preferences,
             "watchdog_switch",
@@ -1052,23 +1909,6 @@ class SafeBoxGUI:
         )
         self.watchdog_switch.connect("notify::active", self._on_watchdog_changed)
 
-        experimental = self._preferences_group(page, "experimental_features")
-        self.chk_experimental_sudo = self._compat_switch_row(
-            experimental,
-            "chk_experimental_sudo",
-            "experimental_sudo",
-            "experimental_sudo_description",
-            DEFAULT_PERMISSIONS.experimental_sudo,
-        )
-        self.experimental_badge = self.Gtk.Label()
-        self.experimental_badge.add_css_class("permission-warning-pill")
-        self.experimental_badge.set_valign(self.Gtk.Align.CENTER)
-        self._bind(self.experimental_badge, "set_text", "experimental_badge")
-        self.chk_experimental_sudo.add_suffix(self.experimental_badge)
-        self.chk_experimental_sudo.connect(
-            "notify::active", self._on_permission_toggled
-        )
-
         self._update_permission_availability()
         self._refresh_settings_choices()
         self._add_scrolled_page(page, "settings")
@@ -1076,42 +1916,109 @@ class SafeBoxGUI:
     def _build_about(self):
         Gtk = self.Gtk
         page = self._page_box()
-        heading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        heading.set_halign(Gtk.Align.CENTER)
-        icon = Gtk.Image.new_from_icon_name("safebox")
-        icon.set_pixel_size(64)
-        heading.append(icon)
-        title = Gtk.Label(label=f"SafeBox {self.version}")
-        title.add_css_class("title-1")
-        heading.append(title)
-        description = Gtk.Label(xalign=0.5, wrap=True)
-        self._bind(description, "set_text", "about_description")
-        description.add_css_class("muted")
-        heading.append(description)
-        page.append(heading)
+        self._page_header(page, "about", "about_subtitle")
 
-        details = self._preferences_group(page, "about")
-        for title_key, value in (
-            ("version", self.version),
-            ("about_architecture", "Rust + Bubblewrap + GTK4/Libadwaita"),
-            ("about_license", "MIT"),
-            ("about_developer", "Mehmet Akif / winexee"),
+        # Top white identity card
+        id_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        id_card.add_css_class("sb-card")
+        shield = Gtk.Image.new_from_icon_name("security-high-symbolic")
+        shield.set_pixel_size(36)
+        shield.set_valign(Gtk.Align.CENTER)
+        id_card.append(shield)
+
+        id_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        id_text.set_hexpand(True)
+        id_title = Gtk.Label(label="SafeBox", xalign=0)
+        id_title.add_css_class("sb-page-title")
+        id_text.append(id_title)
+        id_desc = Gtk.Label(xalign=0, wrap=True)
+        id_desc.add_css_class("sb-card-subtitle")
+        self._bind_ui(id_desc, "set_text", "about_hero_desc")
+        id_text.append(id_desc)
+        id_card.append(id_text)
+
+        ver_pill = Gtk.Label()
+        ver_pill.add_css_class("sb-version-pill")
+        ver_pill.set_valign(Gtk.Align.CENTER)
+        self._bind_ui(ver_pill, "set_text", "about_version_pill", version=self.version)
+        id_card.append(ver_pill)
+        page.append(id_card)
+
+        # System & Infrastructure grouped white card (4 read-only rows)
+        sys_heading = Gtk.Label(xalign=0)
+        sys_heading.add_css_class("sb-section-title")
+        self._bind_ui(sys_heading, "set_text", "about_group_system")
+        page.append(sys_heading)
+
+        sys_list = Gtk.ListBox()
+        sys_list.set_selection_mode(Gtk.SelectionMode.NONE)
+        sys_list.add_css_class("sb-card-list")
+        host_os_name = _detect_host_os_name()
+        for row_title_key, row_val_key in (
+            ("about_row_core", "about_val_core"),
+            ("about_row_engine", "about_val_engine"),
+            ("about_row_layers", "about_val_layers"),
+            ("about_row_target", None),
         ):
-            row = self.Adw.ActionRow()
-            self._bind(row, "set_title", title_key)
-            row.set_subtitle(value)
-            details.add(row)
+            row = Gtk.ListBoxRow()
+            row.set_activatable(False)
+            row.set_selectable(False)
+            row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            lbl_left = Gtk.Label(xalign=0)
+            lbl_left.add_css_class("sb-card-title")
+            lbl_left.set_hexpand(True)
+            self._bind_ui(lbl_left, "set_text", row_title_key)
+            lbl_right = Gtk.Label(xalign=1)
+            lbl_right.add_css_class("sb-summary-value")
+            if row_val_key is None:
+                lbl_right.set_text(host_os_name)
+                self.about_host_os_label = lbl_right
+            else:
+                self._bind_ui(lbl_right, "set_text", row_val_key)
+            row_box.append(lbl_left)
+            row_box.append(lbl_right)
+            row.set_child(row_box)
+            sys_list.append(row)
+        page.append(sys_list)
 
-        repo_row = self.Adw.ActionRow()
-        self._bind(repo_row, "set_title", "github_repository")
-        repo_row.set_subtitle("https://github.com/winexee/safebox")
-        link = Gtk.LinkButton.new_with_label(
-            "https://github.com/winexee/safebox",
-            translate(self.language, "open_github"),
+        # Links card
+        links_heading = Gtk.Label(xalign=0)
+        links_heading.add_css_class("sb-section-title")
+        self._bind_ui(links_heading, "set_text", "about_group_links")
+        page.append(links_heading)
+
+        links_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        links_card.add_css_class("sb-card")
+        links_left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        links_left.set_hexpand(True)
+        links_title = Gtk.Label(xalign=0)
+        links_title.add_css_class("sb-card-title")
+        self._bind_ui(links_title, "set_text", "about_links_title")
+        links_sub = Gtk.Label(label="https://github.com/winexee/safebox", xalign=0)
+        links_sub.add_css_class("sb-card-subtitle")
+        links_left.append(links_title)
+        links_left.append(links_sub)
+        links_card.append(links_left)
+
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_box.set_valign(Gtk.Align.CENTER)
+        releases_btn = Gtk.LinkButton.new_with_label(
+            "https://github.com/winexee/safebox/releases",
+            _ui_label(self.language, "about_release_notes"),
         )
-        self._bind(link, "set_label", "open_github")
-        repo_row.add_suffix(link)
-        details.add(repo_row)
+        self._bind_ui(releases_btn, "set_label", "about_release_notes")
+        releases_btn.add_css_class("sb-outline")
+        github_btn = Gtk.LinkButton.new_with_label(
+            "https://github.com/winexee/safebox",
+            _ui_label(self.language, "about_github"),
+        )
+        self._bind_ui(github_btn, "set_label", "about_github")
+        github_btn.add_css_class("sb-outline")
+        btn_box.append(releases_btn)
+        btn_box.append(github_btn)
+        links_card.append(btn_box)
+        page.append(links_card)
+
         self._add_scrolled_page(page, "about")
 
     def _refresh_settings_choices(self):
@@ -1261,6 +2168,9 @@ class SafeBoxGUI:
         if selected < 1 or selected > len(SECURITY_PROFILES):
             return
         profile = SECURITY_PROFILES[selected - 1]
+        self._apply_security_profile(profile)
+
+    def _apply_security_profile(self, profile):
         self.selected_profile = profile
         profile_values = security_profile_settings(profile)
         self._updating_settings = True
@@ -1416,6 +2326,12 @@ class SafeBoxGUI:
                 self.profile_combo.set_subtitle(
                     translate(self.language, "security_profile_description")
                 )
+            if hasattr(self, "profile_segment_row"):
+                self.profile_segment_row.set_subtitle(
+                    translate(self.language, "security_profile_description")
+                )
+            self._sync_profile_buttons()
+            self._update_overview_summary()
             return
         mode = SANDBOX_MODES[self.sandbox_mode_combo.get_selected()]
         seccomp = self.chk_seccomp.get_active()
@@ -1502,6 +2418,17 @@ class SafeBoxGUI:
         else:
             self.profile_badge.remove_css_class("warning-pill")
             self.profile_badge.add_css_class("status-pill")
+        if hasattr(self, "profile_segment_row"):
+            self.profile_segment_row.set_subtitle(
+                translate(
+                    self.language,
+                    "security_profile_custom_hint"
+                    if profile == "custom"
+                    else "security_profile_description",
+                )
+            )
+        self._sync_profile_buttons()
+        self._update_overview_summary()
 
     def _update_permission_availability(self):
         host_mode = self.sandbox_mode_combo.get_selected() == 0
@@ -1799,12 +2726,14 @@ class SafeBoxGUI:
     def _on_cpu_stepper_changed(self, _value, status):
         self._cpu_clamp_status = status
         self._update_cpu_hint()
+        self._update_overview_summary()
         if not self._updating_settings:
             self._save_user_settings()
 
     def _on_ram_stepper_changed(self, _value, status):
         self._ram_clamp_status = status
         self._update_memory_hint()
+        self._update_overview_summary()
         if not self._updating_settings:
             self._save_user_settings()
 
@@ -1867,6 +2796,7 @@ class SafeBoxGUI:
         self._update_cpu_hint()
         self._update_memory_hint()
         self._update_resolution_hint()
+        self._update_overview_summary()
         if not self._updating_settings:
             self._save_user_settings()
 
@@ -1900,6 +2830,8 @@ class SafeBoxGUI:
     def _update_language(self):
         for widget, method, key in self.translatable:
             getattr(widget, method)(translate(self.language, key))
+        for widget, method, key, kwargs in getattr(self, "_ui_translatable", ()):
+            getattr(widget, method)(_ui_label(self.language, key, **kwargs))
         self.window_title.set_title(translate(self.language, "app_title"))
         self.window_title.set_subtitle(translate(self.language, "subtitle"))
         self.navigation_button.set_label(translate(self.language, "navigation"))
@@ -1913,6 +2845,8 @@ class SafeBoxGUI:
         self._update_resolution_hint()
         self._update_permission_availability()
         self._update_status_labels()
+        self._update_overview_summary()
+        self._update_sidebar_footer()
         self._update_resource_monitor(self._status_data, resample_cpu=False)
 
     def _sync_theme_class(self, *_args):
@@ -1924,13 +2858,15 @@ class SafeBoxGUI:
         self._update_error_tag_color()
 
     def _update_error_tag_color(self):
+        dark = self.Adw.StyleManager.get_default().get_dark()
         if hasattr(self, "error_tag"):
-            color = (
-                "#ff7b63"
-                if self.Adw.StyleManager.get_default().get_dark()
-                else "#e01b24"
-            )
-            self.error_tag.set_property("foreground", color)
+            self.error_tag.set_property("foreground", "#F87171" if dark else "#C5221F")
+        if hasattr(self, "info_tag"):
+            self.info_tag.set_property("foreground", "#60A5FA" if dark else "#0067C0")
+        if hasattr(self, "warn_tag"):
+            self.warn_tag.set_property("foreground", "#FBBF24" if dark else "#B25E09")
+        if hasattr(self, "ok_tag"):
+            self.ok_tag.set_property("foreground", "#3FB950" if dark else "#1E8E3E")
 
     def _on_navigation_selected(self, list_box, row):
         if row is not None:
@@ -1991,9 +2927,28 @@ class SafeBoxGUI:
         if badge_warn:
             self.status_badge.remove_css_class("status-pill")
             self.status_badge.add_css_class("warning-pill")
+            if hasattr(self, "status_dot"):
+                self.status_dot.add_css_class("sb-status-dot-warn")
         else:
             self.status_badge.remove_css_class("warning-pill")
             self.status_badge.add_css_class("status-pill")
+            if hasattr(self, "status_dot"):
+                self.status_dot.remove_css_class("sb-status-dot-warn")
+        if hasattr(self, "overview_status_title"):
+            if self._busy_stopping:
+                title_key = "overview_stopping_title"
+            elif self._busy_starting or busy_importing:
+                title_key = "overview_starting_title"
+            elif running:
+                title_key = "overview_running_title"
+            elif not (
+                (self.sandbox_mode_combo.get_selected() == 0 and parse_host_mode_status(status)[0] is True)
+                or (self.sandbox_mode_combo.get_selected() != 0 and status.get("rootfs_ok") is True)
+            ):
+                title_key = "overview_missing_title"
+            else:
+                title_key = "overview_ready_title"
+            self.overview_status_title.set_text(_ui_label(self.language, title_key))
         rootfs_ready = status.get("rootfs_ok") is True
         host_mode = self.sandbox_mode_combo.get_selected() == 0
         host_mode_ready, _missing_tools = parse_host_mode_status(status)
@@ -2398,9 +3353,125 @@ class SafeBoxGUI:
             except Exception:
                 pass
 
+    def _cancel_update_checks(self):
+        for attr in ("_update_init_source_id", "_update_poll_source_id"):
+            source_id = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if (
+                source_id is not None
+                and hasattr(self, "GLib")
+                and hasattr(self.GLib, "source_remove")
+            ):
+                try:
+                    self.GLib.source_remove(source_id)
+                except Exception:
+                    pass
+
+    def _update_sidebar_footer(self):
+        if not hasattr(self, "sidebar_footer"):
+            return
+        status = getattr(self, "_update_status", "offline")
+        key_map = {
+            "checking": "sidebar_footer_checking",
+            "up_to_date": "sidebar_footer_up_to_date",
+            "outdated": "sidebar_footer_outdated",
+            "offline": "sidebar_footer_offline",
+        }
+        key = key_map.get(status, "sidebar_footer_offline")
+        self.sidebar_footer.set_text(
+            _ui_label(self.language, key, version=self.version)
+        )
+        latest = getattr(self, "_latest_version", None)
+        if status == "outdated" and latest:
+            self.sidebar_footer.set_tooltip_text(
+                _ui_label(
+                    self.language,
+                    "sidebar_footer_update_tooltip",
+                    latest=latest,
+                )
+            )
+        else:
+            self.sidebar_footer.set_tooltip_text(None)
+
+    def _schedule_update_checks(self):
+        if getattr(self, "_closing", False):
+            return
+        if os.environ.get("SAFEBOX_DISABLE_UPDATE_CHECK") == "1":
+            self._update_status = "offline"
+            self._latest_version = None
+            self._update_sidebar_footer()
+            return
+        if not hasattr(self, "GLib") or not hasattr(self.GLib, "timeout_add_seconds"):
+            return
+        self._cancel_update_checks()
+        self._update_status = "checking"
+        self._update_sidebar_footer()
+        self._update_init_source_id = self.GLib.timeout_add_seconds(
+            _UPDATE_CHECK_INITIAL_DELAY_SECONDS, self._trigger_initial_update_check
+        )
+        self._update_poll_source_id = self.GLib.timeout_add_seconds(
+            _UPDATE_CHECK_INTERVAL_SECONDS, self._trigger_periodic_update_check
+        )
+
+    def _trigger_initial_update_check(self):
+        self._update_init_source_id = None
+        if getattr(self, "_closing", False):
+            return False
+        self._run_update_check_async()
+        return False
+
+    def _trigger_periodic_update_check(self):
+        if getattr(self, "_closing", False):
+            self._update_poll_source_id = None
+            return False
+        self._run_update_check_async()
+        return True
+
+    def _run_update_check_async(self):
+        if getattr(self, "_closing", False) or getattr(
+            self, "_update_check_in_progress", False
+        ):
+            return
+        self._update_check_in_progress = True
+
+        def worker():
+            latest = None
+            try:
+                latest = fetch_latest_release_version(
+                    timeout=_UPDATE_CHECK_TIMEOUT_SECONDS
+                )
+            except Exception:
+                latest = None
+            if hasattr(self, "GLib") and hasattr(self.GLib, "idle_add"):
+                self.GLib.idle_add(self._apply_update_check_result, latest)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_update_check_result(self, latest_version):
+        self._update_check_in_progress = False
+        if getattr(self, "_closing", False):
+            return False
+        if not latest_version:
+            self._update_status = "offline"
+            self._latest_version = None
+        else:
+            cmp_result = compare_versions(self.version, latest_version)
+            if cmp_result == "outdated":
+                self._update_status = "outdated"
+                self._latest_version = latest_version
+            elif cmp_result == "up_to_date":
+                self._update_status = "up_to_date"
+                self._latest_version = latest_version
+            else:
+                self._update_status = "offline"
+                self._latest_version = None
+        self._update_sidebar_footer()
+        return False
+
     def _on_window_close_request(self, *_args):
         self._closing = True
         self._cancel_status_poll()
+        self._cancel_update_checks()
         self._stop_clipboard_bridge()
         return False
 
@@ -2498,16 +3569,74 @@ class SafeBoxGUI:
 
     def _refresh_diagnostics(self, button):
         self.refresh_status()
-        self.append_log(translate(self.language, "diagnostics_refreshed"))
+        if getattr(self, "_busy_diagnostics", False):
+            return
+        self._busy_diagnostics = True
+        if hasattr(self, "refresh_button"):
+            self.refresh_button.set_sensitive(False)
+        lang = self.language
+        gui_version = self.version
+        status_snapshot = dict(getattr(self, "_status_data", {}) or {})
+
+        def scan_thread():
+            try:
+                lines, _ok, _warn, _err, _fix = collect_health_diagnostics(
+                    gui_version=gui_version,
+                    language=lang,
+                    status_data=status_snapshot,
+                )
+            except Exception as exc:
+                prefix = "[HATA]" if lang == "tr" else "[ERROR]"
+                lines = [(f"{prefix} {safe_display_text(exc)}", True)]
+
+            def emit_results():
+                self._busy_diagnostics = False
+                if getattr(self, "_closing", False):
+                    return False
+                if hasattr(self, "refresh_button"):
+                    self.refresh_button.set_sensitive(True)
+                for line_text, is_err in lines:
+                    self.append_log(line_text, is_error=is_err)
+                return False
+
+            if hasattr(self, "GLib") and hasattr(self.GLib, "idle_add"):
+                self.GLib.idle_add(emit_results)
+            else:
+                emit_results()
+
+        threading.Thread(target=scan_thread, daemon=True).start()
 
     def append_log(self, text, is_error=False):
         buf = self.console_view.get_buffer()
         line = _ANSI_RE.sub("", str(text))
         start_offset = buf.get_char_count()
         buf.insert(buf.get_end_iter(), line + "\n")
+        stripped = line.lstrip()
         if is_error_log_line(line, is_error):
             buf.apply_tag(
                 self.error_tag,
+                buf.get_iter_at_offset(start_offset),
+                buf.get_end_iter(),
+            )
+        elif hasattr(self, "warn_tag") and stripped.startswith(
+            ("[UYARI]", "[WARN]", "[WARNING]")
+        ):
+            buf.apply_tag(
+                self.warn_tag,
+                buf.get_iter_at_offset(start_offset),
+                buf.get_end_iter(),
+            )
+        elif hasattr(self, "info_tag") and stripped.startswith(
+            ("[BİLGİ]", "[INFO]")
+        ):
+            buf.apply_tag(
+                self.info_tag,
+                buf.get_iter_at_offset(start_offset),
+                buf.get_end_iter(),
+            )
+        elif hasattr(self, "ok_tag") and stripped.startswith("[OK]"):
+            buf.apply_tag(
+                self.ok_tag,
                 buf.get_iter_at_offset(start_offset),
                 buf.get_end_iter(),
             )
@@ -2906,13 +4035,6 @@ class SafeBoxGUI:
     def _show_profile_required_dialog(self):
         title = translate(self.language, "profile_required_title")
         body = translate(self.language, "profile_required_body")
-        if hasattr(self, "Adw") and hasattr(self.Adw, "AlertDialog"):
-            dialog = self.Adw.AlertDialog.new(title, body)
-            dialog.add_response("close", translate(self.language, "close"))
-            dialog.set_default_response("close")
-            dialog.set_close_response("close")
-            dialog.present(self.window)
-            return
         if hasattr(self, "Adw") and hasattr(self.Adw, "MessageDialog"):
             dialog = self.Adw.MessageDialog.new(self.window, title, body)
             dialog.add_response("close", translate(self.language, "close"))
