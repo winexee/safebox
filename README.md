@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
-[![Release](https://img.shields.io/badge/Release-v2.6.4-brightgreen.svg)](https://github.com/winexee/safebox/releases)
+[![Release](https://img.shields.io/badge/Release-v2.7.0-brightgreen.svg)](https://github.com/winexee/safebox/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.82+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
@@ -12,7 +12,7 @@
 
 SafeBox, Linux üzerinde ayrı bir masaüstü oturumu sunan, **Rust** ve **Bubblewrap** tabanlı, **çok katmanlı izolasyon (defense-in-depth)** sağlayan bir namespace sanal alanıdır. Ana sistem dosyalarını korumaya yardımcı olur; bir sanal makine (VM) değildir ve ana makinenin Linux çekirdeğini paylaşır.
 
-**v2.6.4:** `fuse-overlayfs` bağlama takibi ve temizliğini (boşluklu yollar, artımlı kayıt, aktif mount üzerinde `remove_dir_all` koruması) sıkılaştırır, kapsam-içi hatalarda yanıltıcı `107` raporunu kapatır, yardımcı komutlara zaman aşımı ve `unsquashfs` sinyal kesintisi ekler, Multi-UID `/run/safebox/utc.tzif` okuma iznini ve GUI adım kutusu/kısayol/profil tutarlılığını iyileştirir. Gömülü XFCE `rootfs.squashfs` imajı yayımlanan paketlere dahildir; `Host Read-Only` yalnızca kullanıcı açıkça seçtiğinde çalışır.
+**v2.7.0:** 6 sayfalık modern açık tema (ve uyumlu koyu tema) arayüzünü, salt-okunur Genel Bakış özetini, `/etc/os-release` tabanlı dinamik sistem tespitini, arka planda çalışan gelişmiş Tanılama sağlık taramasını, periyodik sürüm/güncelleme durumu kontrolünü ve `Esnek` profil etiketini getirir (GTK 4.8.3 / Libadwaita 1.2.2 uyumlu). Gömülü XFCE `rootfs.squashfs` imajı yayımlanan paketlere dahildir; `Host Read-Only` yalnızca kullanıcı açıkça seçtiğinde çalışır.
 
 > ⚠️ **İzolasyon sınırı:** SafeBox donanım sanallaştırması sağlamaz. Konuk uygulamalar ana makinenin çekirdeğini paylaşır. Ağ, ses ve yazılabilir paylaşım izinleri ayrıca açılabilir; özellikle şüpheli yazılımlar için aşağıdaki sınırlamaları okuyun.
 
@@ -78,12 +78,12 @@ Her dağıtım için uygun paketi [GitHub Releases (Latest)](https://github.com/
 
 | Dağıtım | İndirilecek Paket | Kurulum Komutu |
 |---|---|---|
-| **Debian 12 (Bookworm) / LMDE 6** | `safebox_2.6.4-1_debian12_amd64.deb` | `sudo apt install ./safebox_2.6.4-1_debian12_amd64.deb` |
-| **Pardus 23** | `safebox_2.6.4-1_pardus23_amd64.deb` | `sudo apt install ./safebox_2.6.4-1_pardus23_amd64.deb` |
-| **Debian 13 (Trixie) / Pardus 25** | `safebox_2.6.4-1_debian13_amd64.deb` | `sudo apt install ./safebox_2.6.4-1_debian13_amd64.deb` |
-| **Ubuntu 24.04+ / Mint 22+ / Pop!_OS** | `safebox_2.6.4-1_ubuntu24.04_amd64.deb` | `sudo apt install ./safebox_2.6.4-1_ubuntu24.04_amd64.deb` |
+| **Debian 12 (Bookworm) / LMDE 6** | `safebox_2.7.0-1_debian12_amd64.deb` | `sudo apt install ./safebox_2.7.0-1_debian12_amd64.deb` |
+| **Pardus 23** | `safebox_2.7.0-1_pardus23_amd64.deb` | `sudo apt install ./safebox_2.7.0-1_pardus23_amd64.deb` |
+| **Debian 13 (Trixie) / Pardus 25** | `safebox_2.7.0-1_debian13_amd64.deb` | `sudo apt install ./safebox_2.7.0-1_debian13_amd64.deb` |
+| **Ubuntu 24.04+ / Mint 22+ / Pop!_OS** | `safebox_2.7.0-1_ubuntu24.04_amd64.deb` | `sudo apt install ./safebox_2.7.0-1_ubuntu24.04_amd64.deb` |
 | **Genel Debian/Ubuntu uyumlu (en geniş `glibc`)** | `safebox_latest_amd64.deb` | `sudo apt install ./safebox_latest_amd64.deb` |
-| **Arch Linux / EndeavourOS / Manjaro / CachyOS** | `safebox-2.6.4-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./safebox-2.6.4-1-x86_64.pkg.tar.zst` |
+| **Arch Linux / EndeavourOS / Manjaro / CachyOS** | `safebox-2.7.0-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./safebox-2.7.0-1-x86_64.pkg.tar.zst` |
 
 ```bash
 curl -fLO https://github.com/winexee/safebox/releases/latest/download/safebox_latest_amd64.deb

@@ -1,3 +1,20 @@
+safebox (2.7.0-1) stable; urgency=medium
+
+  * Redesign the GTK4/Libadwaita control center with a flat modern light theme
+    (and matching dark theme), 6-page layout, and GTK 4.8.3 / Libadwaita 1.2.2
+    compatibility via load_from_data.
+  * Make Overview summary rows strictly read-only and detect the host OS
+    dynamically from /etc/os-release in About.
+  * Add an expanded background Diagnostics health scan reporting core version
+    compatibility, system tools, /dev/fuse and userns checks, RootFS/settings
+    integrity, and recent engine log errors.
+  * Add periodic background update status checks in the sidebar footer
+    (Up to date / Update available / Offline) using Python stdlib only.
+  * Rename the developer profile display label to Esnek / Flexible while
+    preserving the internal dev profile identifier.
+
+ -- Mehmet Akif Şahin <mehmetakifsahin500@gmail.com>  Sun, 27 Dec 2026 00:15:00 +0300
+
 safebox (2.6.4-1) stable; urgency=medium
 
   * Harden fuse-overlayfs mount tracking and cleanup: decode /proc/self/mountinfo

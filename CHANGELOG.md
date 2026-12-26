@@ -1,3 +1,21 @@
+# SafeBox v2.7.0 (2026-12-27)
+
+## Türkçe
+
+- **Modern Açık Tema Arayüzü:** 6 sayfalık düz, keskin kenarlıklı modern açık tema tasarımı ve uyumlu koyu tema karşılığı eklendi (`usr/share/safebox/style.css`); GTK 4.8.3 / Libadwaita 1.2.2 (Debian 12 / Pardus 23) uyumluluğu için yalnızca `load_from_data` kullanıldı.
+- **Salt-Okunur Genel Bakış ve Dinamik Sistem Tespiti:** `Genel Bakış` sayfasındaki 4 özet satırı tamamen salt-okunur ve tıklanamaz hâle getirildi; `Hakkında` sayfasındaki `Hedef Sistem` satırı `/etc/os-release` üzerinden çalışan işletim sistemini dinamik olarak gösterir.
+- **Gelişmiş Arka Plan Tanılama Sağlık Taraması:** `Tanılama` butonu artık `safebox-core` sürüm/bayrak uyumu, kritik sistem araçları, `/dev/fuse` ve userns izinleri, RootFS / `settings.json` bütünlüğü ve önceki motor günlüğü hatalarını arka planda tarayarak `[BİLGİ]`, `[OK]`, `[UYARI]`, `[HATA]` etiketleri ve çözüm önerileriyle konsola yazar.
+- **Periyodik Güncelleme Durumu Kontrolü:** Sol kenar çubuğu alt etiketi standart kütüphane (`urllib.request`) ile periyodik olarak sürüm kontrolü yapar ve `Güncel` / `Güncel değil` / `Çevrimdışı` durumunu gösterir.
+- **Esnek Profil Etiketi:** Arayüzdeki `"Geliştirici"` profil görünüm etiketi `"Esnek"` (`Flexible`) olarak güncellendi; iç `dev` profil kimliği ve yapılandırma uyumluluğu korundu.
+
+## English
+
+- **Modern Light Theme UI:** Redesigned the 6-page GTK4/Libadwaita control center with a flat modern light theme and matching dark mode (`usr/share/safebox/style.css`), keeping full GTK 4.8.3 / Libadwaita 1.2.2 compatibility via `load_from_data`.
+- **Read-Only Overview & Dynamic OS Detection:** Made the 4 Overview summary rows strictly read-only and non-clickable, and updated the About `Target System` row to detect the running OS dynamically from `/etc/os-release`.
+- **Expanded Background Diagnostics Health Scan:** Running Diagnostics now performs a non-blocking background health scan covering `safebox-core` version/flag compatibility, required system tools, `/dev/fuse` and userns checks, RootFS and `settings.json` integrity, and recent engine log errors with `[INFO]`, `[OK]`, `[WARN]`, and `[ERROR]` tags.
+- **Periodic Update Status Check:** Replaced the static sidebar footer with a periodic stdlib-only update status indicator (`Up to date` / `Update available` / `Offline`) without blocking startup or modifying local files.
+- **Flexible Profile Label:** Renamed the developer profile display label to `Flexible` (`Esnek` in Turkish) while keeping the internal `dev` profile identifier unchanged.
+
 # SafeBox v2.6.4
 
 ## Türkçe
