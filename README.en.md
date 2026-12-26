@@ -1,4 +1,4 @@
-# 🛡️ SafeBox — Ephemeral, Isolated Linux Desktop
+# SafeBox — Ephemeral, Isolated Linux Desktop
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
@@ -8,60 +8,143 @@
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
 [![safebox](https://snapcraft.io/safebox/badge.svg)](https://snapcraft.io/safebox)
 
-🌐 **[Türkçe dokümantasyon (README.md)](README.md)** · 🏗️ **[Architecture and developer guide](docs/ARCHITECTURE.md)** · 🛡️ **[Security policy](SECURITY.md)**
+**[Türkçe dokümantasyon (README.md)](README.md)** · **[Architecture and developer guide](docs/ARCHITECTURE.md)** · **[Security policy](SECURITY.md)**
 
-SafeBox is a **Rust** and **Bubblewrap**-based Linux namespace sandbox that provides a separate desktop session. It helps protect host files, but it is not a virtual machine (VM) and shares the host's Linux kernel.
+SafeBox is a **Rust** and **Bubblewrap**-based Linux desktop sandbox that provides **layered application and filesystem isolation** (defense-in-depth). It helps protect your personal files and host system directories inside a disposable session, but it is not a hypervisor or virtual machine (VM) and shares the host's Linux kernel.
 
-**v2.7.0:** Introduces a redesigned 6-page modern light theme (and matching dark mode) compatible with GTK 4.8.3 / Libadwaita 1.2.2, strictly read-only Overview summary rows, dynamic `/etc/os-release` host OS detection, an expanded background Diagnostics health scan, periodic sidebar update status checks, and the `Flexible` profile display label. The published packages bundle the XFCE `rootfs.squashfs` image; `Host Read-Only` runs only when explicitly selected.
+**v2.7.0:** Introduces a redesigned 6-page modern light theme and matching dark mode (`Overview`, `Resources & Display`, `Permissions & Sharing`, `Console & Diagnostics`, `Settings`, `About`), strictly read-only `Overview` summary rows, dynamic `/etc/os-release` host OS detection in `Target System`, an expanded background `Diagnostics` health scan (`[INFO]`, `[OK]`, `[WARN]`, `[ERROR]`), periodic sidebar update status checks (`Up to date` / `Update available` / `Offline`), and the `Flexible` profile display label (compatible with GTK 4.8.3 / Libadwaita 1.2.2). Published packages bundle the XFCE `rootfs.squashfs` image; `Host Read-Only` runs only when explicitly selected.
 
-> ⚠️ **Isolation boundary:** SafeBox does not provide hardware virtualization. Guest applications share the host kernel. Network, audio, and writable sharing are separate permissions; read the limitations below, especially before inspecting suspicious software.
+> **Isolation boundary:** SafeBox provides layered application and filesystem isolation, not hardware virtualization. Guest applications share the host Linux kernel. For real malware analysis or kernel-level separation, use a hardware-virtualized VM such as QEMU/KVM.
 
-## ✨ Features
+## Features
 
-### One desktop: XFCE
+### Modern 6-Page Interface (GTK 4.8.3 / Libadwaita 1.2.2)
 
-- **XFCE** is the only default desktop in the embedded RootFS; Cinnamon 2D has been removed.
-- Legacy `cinnamon` and `cinnamon2d` values in old settings or `--desktop`/`SAFEBOX_DESKTOP` inputs are mapped to XFCE for compatibility.
-- In Host Read-Only mode, if XFCE is not installed on the host, SafeBox falls back to **Openbox + `tint2`**. Before launch, the interface warns that host applications (`/usr/share/applications`) will be visible read-only.
+- **Six organized sections:** `Overview`, `Resources & Display`, `Permissions & Sharing`, `Console & Diagnostics`, `Settings`, and `About`.
+- **Pardus 23 / Debian 12 compatibility:** Application styles (`usr/share/safebox/style.css`) load via `load_from_data` without GTK 4.10+ or Libadwaita 1.4+ only widgets. Supports both light and dark themes.
+- **Read-only Overview:** Displays session status, a single dynamic `Start`/`Stop` action, a `Diagnostics` shortcut, and four read-only summary rows (`Active Profile`, `Resource Allocation`, `Display Configuration`, `Isolation & Masking`).
+- **Dynamic OS detection and update status:** The `Target System` row in `About` reads the running operating system from `/etc/os-release`. The sidebar footer performs periodic background version checks using only the Python standard library and displays `Up to date`, `Update available` (with tooltip showing the new version), or `Offline`.
+- **Expanded background Diagnostics scan:** Clicking `Diagnostics` runs a non-blocking background health scan covering `safebox-core` version and `--ram-mb` flag compatibility, required system tools (`bwrap`, `Xephyr`, `systemd-run`, `dbus-daemon`, `fuse-overlayfs`), `/dev/fuse` and userns permissions, RootFS and `settings.json` integrity, and recent engine log errors, outputting actionable `[INFO]`, `[OK]`, `[WARN]`, and `[ERROR]` results.
 
-### XFCE appearance and desktop applications
+### Desktop Environment: XFCE
 
-- Embedded XFCE uses the `Arc-Dark` theme, `Papirus-Dark` icons, the `DMZ-White` cursor, and the `Noto Sans 10` font. The `xfwm4` compositor is disabled (`use_compositing=false`).
-- The bottom panel is `48px`, panel launcher icons are `28px`, and system tray icons are `24px`. The `whiskermenu` plugin is used when available; otherwise XFCE's built-in `applicationsmenu` is used.
-- The wallpaper is `safebox-wallpaper.png`; if the image is unavailable, the desktop background falls back to `#1e222a`.
-- `nm-applet` autostart is hidden to avoid a misleading “Network management is not active” tray message. The host timezone is passed as a validated `TZ` value; if none is valid, the guest timezone is used as a safe fallback.
-- `gio` checksum metadata is set for XFCE desktop shortcuts so they are trusted launchers.
-- The embedded RootFS desktop shortcuts launch Firefox ESR (`firefox-esr`), Mousepad (`mousepad`), Thunar (`thunar`), XFCE Task Manager (`xfce4-taskmanager`), and XFCE Terminal (`xfce4-terminal`).
+- **XFCE** is the default desktop inside the embedded RootFS (`Arc-Dark` theme, `Papirus-Dark` icons, `DMZ-White` cursor, `Noto Sans 10`, `xfwm4` compositing disabled).
+- Embedded RootFS shortcuts include Firefox ESR (`firefox-esr`), Mousepad (`mousepad`), Thunar (`thunar`), XFCE Task Manager (`xfce4-taskmanager`), and XFCE Terminal (`xfce4-terminal`).
+- In Host Read-Only mode, if XFCE is not installed on the host, SafeBox falls back to lightweight **Openbox + `tint2`** with host applications (`/usr/share/applications`) mounted read-only.
 
-### Security profiles, display, and resources
+### Resources and Display
 
-- There are three session profiles: **Strict** — Isolated RootFS, network/audio/sharing/writable overlay off; **Balanced** — Isolated RootFS, network and audio on, sharing and writable overlay off; **Developer** — Isolated RootFS, network, audio, and ephemeral writable OverlayFS on, sharing off. Seccomp is enabled and clipboard sharing and experimental `sudo` are off in all three. (Host Read-Only can be selected separately as a sandbox mode.)
-- The profile indicator follows the active mode and permissions. Manual permission combinations are shown as a custom state; there is no empty profile placeholder. Permission choices are not saved to persistent settings.
-- GUI resolutions are `800x600`, `1024x576`, `1024x768`, `1280x720`, `1366x768`, `1600x900`, and `1920x1080`; the default is `1024x576`. If a selection exceeds the available work area, the interface warns and fits the session to the available size. Xephyr supports resizing (`-resizeable`).
-- The memory setting is a **RAM limit**, not a disk quota: Cgroup v2 applies `MemoryMax` and disables swap with `MemorySwapMax=0`. `/home/safebox` is a temporary, per-session `tmpfs`; its contents do not persist after the session.
+- **CPU and RAM limits:** Configure CPU core count and RAM limit in MB (`Cgroup v2` `MemoryMax`) via centered steppers. The memory limit is RAM, not disk quota; `/home/safebox` lives in ephemeral per-session `tmpfs` and resets on exit.
+- **Process (PIDs) limit and Swap:** Configure maximum concurrent tasks (`512`, `1536`, `2048`) and disable disk swap (`MemorySwapMax=0`) from `Resources & Display`.
+- **Virtual Display:** Choose resolutions from `800x600` to `1920x1080` (default `1024x576`) or enable `Start fullscreen`. Xephyr runs resizable (`-resizeable`) with `-tst` (XTEST disabled) and a per-session `0600` `Xauthority` cookie.
 
-### Security architecture and diagnostics
+## Security Profiles (`Strict`, `Balanced`, `Flexible`)
 
-- Bubblewrap separates user, PID, UTS, IPC, Cgroup, and network namespaces (`--unshare-all`; `--share-net` is added only when network access is enabled), unconditionally drops all capabilities (`--cap-drop ALL`), and blocks nested user namespaces when supported (`--disable-userns --assert-userns-disabled`). The guest hostname is `safebox-sandbox`.
-- A classic BPF (cBPF) Seccomp filter is enabled by default and `no_new_privs` is applied (expanded high-risk syscall denylist + `socket()` domain allowlist for `AF_UNIX`, `AF_INET`, `AF_INET6`, and `AF_NETLINK`). Cgroup v2 also enforces CPU, RAM, swap, and task limits.
-- The embedded `rootfs.squashfs` is mounted read-only. Session paths such as `/home/safebox`, `/tmp`, `/var`, and `/run` are prepared as temporary `tmpfs` filesystems.
-- Each Xephyr session launches with `-tst` (XTEST disabled) and a `0600` `Xauthority` cookie (without the host hostname) mounted read-only inside the guest. When the text clipboard bridge is enabled, ANSI/OSC, NUL, and BiDi control sequences are sanitized.
-- Direct CLI usage: `safebox-core --mode <host|rootfs> --desktop <xfce|openbox|icewm|auto> [--net] [--audio] [--share] [--import-file <path>] [--experimental-writable] [--experimental-sudo]`. Inspect the active session with `safebox-core status --json` and stop it with `safebox-core stop`. In the GUI Console, enter `developer` to enable developer commands, then run `test ultra` for the diagnostic suite.
+SafeBox requires selecting a security profile before starting a session. Profiles apply a starting preset on **Isolated RootFS (XFCE)**; permission toggles are session-only and are never written to persistent config files.
 
-## 📋 Supported systems
+- **Strict:** Keeps network, audio, file sharing, and writable system layers disabled; suited for inspecting untrusted files or documents completely offline.
+- **Balanced:** Enables network and audio for everyday isolated browsing and media while keeping file sharing and writable system layers disabled.
+- **Flexible:** Adds a temporary writable system layer (OverlayFS) on top of network and audio for ephemeral testing inside the session; all system changes are discarded when the session closes.
+
+| Option / Permission | Strict | Balanced | Flexible |
+|---|---|---|---|
+| **Sandbox Mode** | Isolated RootFS (XFCE) | Isolated RootFS (XFCE) | Isolated RootFS (XFCE) |
+| **Seccomp Filter** | On | On | On |
+| **Network Access** | Off | On | On |
+| **Audio Access** | Off | On | On |
+| **Temporary Writable Layer (OverlayFS)** | Off | Off | On |
+| **Writable Shared Folder** | Off | Off | Off |
+| **Experimental `sudo`** | Off | Off | Off |
+| **Clipboard Sharing** | Off | Off | Off |
+| **Strict Seccomp / Identity Mask / Landlock / Quarantine / Non-dumpable** | Off (opt-in) | Off (opt-in) | Off (opt-in) |
+| **PIDs Limit / Disable Swap** | `1536` / On | `1536` / On | `1536` / On |
+
+**Custom profile state:** After choosing a profile, manually changing any session option (network, audio, Seccomp, strict Seccomp, identity masking, Landlock, quarantine export, OverlayFS, shared folder, experimental `sudo`, clipboard mode/size, PIDs limit, or swap toggle) switches the active profile indicator to **Custom**. Clicking any preset button resets session toggles back to that preset.
+
+## Permissions & Sharing Options
+
+Every control on the `Permissions & Sharing` page is documented below in plain terms:
+
+### Network access (`chk_net`)
+- **What it does:** Controls whether apps inside the sandbox can reach the internet and local network.
+- **When enabled:** Browsers and other apps share the host network connection to access online resources.
+- **When disabled / Security note:** The network namespace stays isolated with no external connectivity. Enabling it shares the host network and abstract Unix sockets, so keep it off unless needed.
+
+### Block local network connections too — Strict Seccomp (`chk_strict_seccomp`)
+- **What it does:** When network access is off, also blocks apps inside the sandbox from opening even local (`localhost` / `127.0.0.1` / `::1`) sockets.
+- **When enabled:** `AF_INET` and `AF_INET6` socket creation is denied via Seccomp (and TCP ports are additionally blocked via Landlock on supported kernels).
+- **When disabled / Security note:** Safe to leave off for everyday use. Automatically disabled while `Network access` is enabled or `Seccomp` is disabled.
+
+### Audio access (`chk_audio`)
+- **What it does:** Controls whether sandboxed apps can play sound or access audio devices.
+- **When enabled:** Media, video, and meeting apps connect to the host audio server (PipeWire/PulseAudio).
+- **When disabled / Security note:** The session runs silent. Enabling audio shares the host audio socket and may expose microphone access.
+
+### Seccomp system-call filter (`chk_seccomp`)
+- **What it does:** Filters high-risk Linux kernel system calls made by apps inside the sandbox.
+- **When enabled:** Enabled by default; blocks dangerous kernel and namespace calls and restricts socket families.
+- **When disabled / Security note:** Expands the kernel attack surface significantly and displays a `Reduced defense` warning badge. Keep enabled unless troubleshooting.
+
+### Hide computer name and time zone — Identity & UTC Masking (`chk_identity_mask`)
+- **What it does:** Standardizes the guest hostname, timezone, and locale so apps cannot read host identity traits.
+- **When enabled:** Generates a random `safebox-xxxxxxxx` hostname on each launch and sets `TZ=UTC` and `C.UTF-8`.
+- **When disabled / Security note:** Uses the default `safebox-sandbox` hostname and the host timezone. Recommended for privacy-focused browsing.
+
+### Extra file access lock — Landlock LSM (`chk_landlock`)
+- **What it does:** Adds an in-kernel Landlock filesystem policy restricting apps to explicitly allowed folders.
+- **When enabled:** Enforces Landlock ABI v1–v4 path restrictions (requires Linux `5.13+`).
+- **When disabled / Security note:** Relies on standard Bubblewrap mount isolation. Automatically skipped on unsupported kernels or when `Experimental sudo` is enabled.
+
+### Extra startup memory protection — Non-dumpable (`chk_non_dumpable`)
+- **What it does:** Marks the pre-exec guest wrapper non-dumpable (`PR_SET_DUMPABLE=0`) to harden startup memory against inspection.
+- **When enabled:** Adds extra memory protection during the startup wrapper step.
+- **When disabled / Security note:** Standard runtime core dump protection (`RLIMIT_CORE=0`) and PID namespace isolation remain active automatically.
+
+### Safe file export folder — Quarantine (`chk_quarantine_export`)
+- **What it does:** Provides a controlled one-way export folder for moving files out of the sandbox safely.
+- **When enabled:** Regular files placed in `/home/safebox/Karantina-Cikis` are copied on session exit into `~/SafeBox-Karantina/<UTC-id>/` with mode `0600` (non-executable); symlinks, hardlinks, and special files are rejected.
+- **When disabled / Security note:** All files created inside the session are discarded on exit. If `Writable shared folder` is also active, the UI notes that direct sharing bypasses the one-way quarantine boundary.
+
+### Temporary writable system layer — OverlayFS (`chk_experimental_writable`)
+- **What it does:** Allows modifying normally read-only system directories (`/usr`, `/etc`, `/var`) during the session.
+- **When enabled:** Useful for trying temporary package or config changes; all modifications are discarded on exit (enabled by default in the `Flexible` profile).
+- **When disabled / Security note:** System directories stay read-only. Available only in `Isolated RootFS` mode; host system files are never modified.
+
+### Writable shared folder (`chk_share`)
+- **What it does:** Mounts `~/SafeBox-Paylasim` from your host into the sandbox with read/write access.
+- **When enabled:** Allows direct two-way file transfer between the host and the sandbox.
+- **When disabled / Security note:** No host folder is writable from the sandbox. Enabling it lets sandboxed apps write persistent files to that folder; available only in `Isolated RootFS` mode.
+
+### `sudo` / Elevated privileges — Experimental (`chk_experimental_sudo`)
+- **What it does:** Runs an `Isolated RootFS` session as container `root` (`uid=0`) with `sudo` support.
+- **When enabled:** Combined with `OverlayFS`, lets you run `apt` or system modifications inside the session. Uses a Multi-UID user namespace when `uidmap` (`newuidmap`/`newgidmap` and `/etc/subuid`–`/etc/subgid`) is available, or falls back to a single-UID wrapper.
+- **When disabled / Security note:** Runs as an unprivileged user with `no_new_privs`. Enabling it **never** grants real host root privileges, but expands the in-container privilege surface and disables Landlock while active.
+
+### Clipboard sharing and size limit (`clipboard_combo`, `clipboard_size_combo`)
+- **What it does:** Controls the plain-text clipboard bridge direction and maximum payload per sync (`64 KiB`, `256 KiB` default, `1 MiB`).
+- **When enabled:** Transfers plain text only (`Host to Sandbox`, `Sandbox to Host`, or `Bidirectional`) while stripping unsafe ANSI/OSC, NUL, and BiDi control sequences (requires `xclip` or `xsel` on the host).
+- **When disabled / Security note:** Defaults to `Off`, keeping host and sandbox clipboards isolated. `Sandbox to Host` and `Bidirectional` carry password/token leak risks and display a high-impact warning badge.
+
+### One-time file import (`btn_import_file`)
+- **What it does:** Copies a single regular file (up to `256 MiB`) read-only into `~/Imported` and starts a new sandbox session.
+- **When used:** Lets you inspect a document or archive inside the sandbox without enabling a writable shared folder; the original host file is untouched.
+- **When unused / Security note:** Cannot be triggered while a session is already running; symlinks and special files are rejected.
+
+## Supported Systems
 
 | System | Status |
 |---|---|
-| Debian 12 (Bookworm) / Pardus 23 / Debian 13 (Trixie) | GUI (`Libadwaita >= 1.2`) and runtime supported (`fuse-overlayfs` fallback for older `bwrap`). |
-| Ubuntu 22.04 LTS / 24.04 LTS and derivatives | GUI (`Libadwaita >= 1.2`) and runtime supported; optional `debian/apparmor/safebox-core` draft provided for `apparmor_restrict_unprivileged_userns=1`. |
-| Arch Linux (`x86_64`) | Packaging is supported through `packaging/arch/PKGBUILD`. |
+| Debian 12 (Bookworm) / Pardus 23 / LMDE 6 | GUI (`GTK 4.8.3+`, `Libadwaita >= 1.2`) and runtime supported (`glibc 2.36+`). |
+| Debian 13 (Trixie) / Pardus 25 | GUI (`Libadwaita >= 1.2`) and runtime supported. |
+| Ubuntu 22.04 LTS / 24.04 LTS and derivatives (Mint, Pop!_OS, Zorin) | GUI (`Libadwaita >= 1.2`) and runtime supported; optional `debian/apparmor/safebox-core` draft provided for `apparmor_restrict_unprivileged_userns=1`. |
+| Arch Linux and derivatives (`x86_64` — EndeavourOS, Manjaro, CachyOS) | Supported via `packaging/arch/PKGBUILD` and published `.pkg.tar.zst` package. |
 | ARM64 (`aarch64`) | CI cross-compilation is available; live ARM64 runtime has not been verified. |
 
-## 🚀 Installation, packaging, and running
+## Installation, Packaging, and Running
 
-### Prebuilt distribution packages (recommended)
+### Prebuilt Distribution Packages (Recommended)
 
-Download the package for your distribution from [GitHub Releases (Latest)](https://github.com/winexee/safebox/releases/latest) and verify with `SHA256SUMS.txt`:
+Download the `v2.7.0` package for your distribution from [GitHub Releases (Latest)](https://github.com/winexee/safebox/releases/latest) and verify with `SHA256SUMS.txt`:
 
 | Distribution | Package | Install Command |
 |---|---|---|
@@ -79,20 +162,16 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 sudo apt install ./safebox_latest_amd64.deb
 ```
 
-The package declares `fuse3` for mounting the embedded RootFS and provides `squashfuse`/`squashfs-tools` alternatives; `uidmap` (for Multi-UID `--experimental-sudo`), `xsel | xclip` (for the text clipboard bridge), and `debootstrap` are suggested. After installation, launch the application with `safebox`; uninstall it with `sudo apt remove safebox`.
+The package declares `fuse3` and `fuse-overlayfs` along with `squashfuse`/`squashfs-tools` alternatives; `uidmap` (for Multi-UID `--experimental-sudo`), `xsel | xclip` (for the text clipboard bridge), and `debootstrap` are suggested. Launch with `safebox`; uninstall with `sudo apt remove safebox`.
 
-### Build and install from source
+### Build and Install from Source
 
-On Ubuntu 24.04+ / Debian 13+, install Rust `1.82+` and the runtime dependencies, then run:
-
-If Ubuntu's packaged Rust version is older than `1.82`, install the current `stable` toolchain with [rustup](https://rustup.rs/) before building.
+Install Rust `1.82+` (use [rustup](https://rustup.rs/) if your distro packages an older Rust) and runtime dependencies:
 
 ```bash
 sudo apt update
-sudo apt install build-essential bubblewrap xserver-xephyr x11-utils x11-xserver-utils dbus-x11 dbus-daemon openbox tint2 pcmanfm xterm pkexec python3 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 librsvg2-common adwaita-icon-theme gsettings-desktop-schemas fuse3 squashfuse squashfs-tools systemd
+sudo apt install build-essential bubblewrap xserver-xephyr x11-utils x11-xserver-utils dbus-x11 dbus-daemon openbox tint2 pcmanfm xterm pkexec python3 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 librsvg2-common adwaita-icon-theme gsettings-desktop-schemas fuse3 fuse-overlayfs squashfuse squashfs-tools systemd
 ```
-
-Optionally install `uidmap` for Multi-UID experimental `sudo` and `xsel` or `xclip` for the text clipboard bridge.
 
 ```bash
 git clone https://github.com/winexee/safebox.git
@@ -107,56 +186,54 @@ sudo install -D -m 0644 usr/share/applications/safebox.desktop /usr/share/applic
 safebox
 ```
 
-If the source tree does not contain the bundled RootFS image, SafeBox can use Host Read-Only mode. To build the image separately, install `mmdebstrap` or `debootstrap` and `squashfs-tools`, then run:
+To build the embedded Debian RootFS image locally, install `mmdebstrap` (or `debootstrap`) and `squashfs-tools`, then run:
 
 ```bash
 sudo ./scripts/build-rootfs.sh --comp zstd --output usr/share/safebox/rootfs.squashfs
 ```
 
-`scripts/build-rootfs.sh` enables `${SUITE}-updates` and `${SUITE}-security` with `signed-by`, runs `apt-get upgrade`, and embeds `/etc/safebox-rootfs-build.info` and `/etc/safebox-rootfs-manifest.txt` inside the image (with optional `--manifest-output <path>` export).
-
-To install an optional Ubuntu RootFS, run `sudo safebox-setup`; non-interactive setup is available with `sudo safebox-setup --yes`.
-
 ### Arch Linux
 
-Build and install using the repository's `packaging/arch/PKGBUILD`:
+Build and install locally using `packaging/arch/PKGBUILD` (`x86_64`):
 
 ```bash
 cd packaging/arch
 makepkg -si
 ```
 
-The recipe targets `x86_64`. `debootstrap`, `xsel`, and the SquashFS mount/extraction tools are optional dependencies.
-
 ### Snap
 
-The repository's `snap/snapcraft.yaml` defines a `core24` Snap with `classic` confinement. Build it on a system with Snapcraft, then install from the Store:
+The repository's `snap/snapcraft.yaml` defines a `core24` Snap with `classic` confinement (required for Bubblewrap namespaces and Cgroups):
 
 ```bash
 snapcraft
 sudo snap install safebox --classic
 ```
 
-`classic` confinement is required for Bubblewrap namespaces, Cgroups, and RootFS setup.
+## Threat Model and Known Limitations
 
-## ⚠️ Known limitations
+SafeBox provides **layered application and filesystem isolation** to reduce risk during everyday browsing, file inspection, and temporary experiments, but it is not a hypervisor/VM:
 
-- In default sessions, you cannot install packages with `sudo`, `apt install`, or `snap`: the RootFS is read-only, session work areas are temporary `tmpfs` filesystems, and `no_new_privs` prevents privilege escalation. (In Isolated RootFS mode, optional `--experimental-writable` and `--experimental-sudo` flags enable an ephemeral writable OverlayFS and, when `uidmap` + `/etc/subuid`–`/etc/subgid` are available, a Multi-UID user namespace with `--tmp-overlay /`—falling back to a single-UID wrapper otherwise—without ever granting real host root privileges or leaving subuid-owned files on the host.)
-- `debian/apparmor/safebox-core` uses `flags=(unconfined)` purely as an optional `userns` compatibility draft on Ubuntu 24.04+; it does not provide mandatory AppArmor confinement, and SafeBox falls back safely to the single-UID path when it is not installed.
-- SafeBox shares the host Linux kernel and does not provide full hardware/kernel isolation. Use a QEMU/KVM virtual machine for heavy system modifications, Windows `.exe`/Wine installation, or malware analysis.
-- Portable `.AppImage` files that need no installation can be run from the shared folder, when sharing is enabled, with `./application.AppImage --appimage-extract-and-run`. Extraction may use temporary RAM/`tmpfs` space; account for the memory limit.
-- Host applications are visible but read-only in Host Read-Only mode. Writable sharing can only be enabled optionally in Isolated RootFS mode.
+- **Shared Linux kernel:** Guest processes share the host Linux kernel. It does not replace hardware virtualization (QEMU/KVM) against kernel zero-day vulnerabilities.
+- **Intentional communication channels:** Network sharing (`--share-net`) exposes the host network and abstract Unix sockets; audio sharing may expose the microphone; clipboard sharing (especially Sandbox to Host) increases data-leak risk; hardware GPU passthrough remains disabled by design.
+- **Non-dumpable and `execve()` boundary:** The Linux kernel resets the `dumpable` flag across `execve()` of non-setuid binaries, so post-exec core dump protection is enforced by `RLIMIT_CORE=0`, while `ptrace` isolation relies on PID namespaces and Seccomp.
+- **Landlock kernel requirements:** Filesystem rules require Linux `5.13+` and TCP port blocking requires Linux `6.7+`; older kernels and `--experimental-sudo` sessions fall back gracefully.
+- **Non-systemd environments:** Without `systemd-run`, Cgroup v2 limits cannot be enforced and SafeBox fails closed with exit code `107`.
+- **Direct CLI usage:** Run `safebox-core --mode <host|rootfs> --desktop <xfce|openbox|icewm|auto> [--ram-mb <MB>] [--fullscreen] [--pids-max <N>] [--allow-swap] [--strict-seccomp] [--identity-mask] [--quarantine-export] [--landlock] [--non-dumpable] [--import-file <path>] [--experimental-writable] [--experimental-sudo]`. Inspect with `safebox-core status --json` and stop with `safebox-core stop`.
 
-## 🧪 Verification
+## Verification and Tests
 
-Check release versions and README headings with:
+`v2.7.0` is verified with **110 Rust tests** (`81` `safebox-core` + `29` `safebox-setup`), **65 Python unit tests**, a headless GTK4/Libadwaita GUI smoke test, and version consistency validation:
 
 ```bash
 python3 tests/check_version_consistency.py
+cargo test
+python3 tests/test_safebox.py
+GTK_A11Y=none python3 tests/gui_smoke.py
 ```
 
-For Rust, ShellCheck, and Python checks, see the project CI workflow or the development commands in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). The security model and vulnerability reporting instructions are in [`SECURITY.md`](SECURITY.md).
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for architecture and developer workflows, and [`SECURITY.md`](SECURITY.md) for the security policy.
 
-## 📞 License and support
+## License and Support
 
-SafeBox is released under the MIT License. Report bugs and request features in [GitHub Issues](https://github.com/winexee/safebox/issues). Report security vulnerabilities through [GitHub Security Advisories](https://github.com/winexee/safebox/security/advisories/new), not public issues.
+SafeBox is released under the MIT License. Report bugs and feature requests via [GitHub Issues](https://github.com/winexee/safebox/issues). Report security vulnerabilities privately through [GitHub Security Advisories](https://github.com/winexee/safebox/security/advisories/new).
