@@ -21,7 +21,6 @@ from safebox_gui_state import (
     CLIPBOARD_SIZE_LIMITS,
     DEFAULT_PIDS_MAX,
     PIDS_LIMIT_OPTIONS,
-    available_ram_limits,
     available_resolutions,
     clamp_stepper_value,
     detect_cgroup_event_deltas,
@@ -52,7 +51,6 @@ from safebox_gui_state import (
     parse_host_mode_status,
     poll_interval_seconds,
     profile_index_for_state,
-    ram_limit_exceeds_safe_headroom,
     resolve_bin,
     runtime_dir,
     security_profile_settings,
@@ -288,7 +286,7 @@ class _CenteredStepper:
         if self._syncing:
             return
         text = entry.get_text()
-        digits = "".join(ch for ch in text if ch.isdigit())
+        digits = "".join(ch for ch in text if ch.isascii() and ch.isdigit())
         if digits != text:
             self._syncing = True
             try:
@@ -725,6 +723,7 @@ class SafeBoxGUI:
         self.chk_start_fullscreen.connect(
             "notify::active", self._on_resource_setting_changed
         )
+        self._update_resolution_hint()
         self.hardware_acceleration = self._compat_switch_row(
             display,
             "hardware_acceleration",
@@ -1266,6 +1265,8 @@ class SafeBoxGUI:
         profile_values = security_profile_settings(profile)
         self._updating_settings = True
         try:
+            self._saved_strict_seccomp = None
+            self._saved_landlock = None
             self.sandbox_mode_combo.set_selected(
                 SANDBOX_MODES.index(profile_values["sandbox_mode"])
             )
@@ -1285,6 +1286,28 @@ class SafeBoxGUI:
                 self.clipboard_combo.set_selected(
                     CLIPBOARD_MODES.index(profile_values["clipboard_mode"])
                 )
+            if hasattr(self, "clipboard_size_combo"):
+                self.clipboard_size_combo.set_selected(
+                    CLIPBOARD_SIZE_LIMITS.index(DEFAULT_PERMISSIONS.clipboard_max_bytes)
+                )
+            if hasattr(self, "pids_combo"):
+                self.pids_combo.set_selected(
+                    PIDS_LIMIT_OPTIONS.index(DEFAULT_PERMISSIONS.pids_max)
+                )
+            if hasattr(self, "chk_disable_swap"):
+                self.chk_disable_swap.set_active(DEFAULT_PERMISSIONS.disable_swap)
+            if hasattr(self, "chk_strict_seccomp"):
+                self.chk_strict_seccomp.set_active(DEFAULT_PERMISSIONS.strict_seccomp)
+            if hasattr(self, "chk_identity_mask"):
+                self.chk_identity_mask.set_active(DEFAULT_PERMISSIONS.identity_mask)
+            if hasattr(self, "chk_quarantine_export"):
+                self.chk_quarantine_export.set_active(
+                    DEFAULT_PERMISSIONS.quarantine_export
+                )
+            if hasattr(self, "chk_landlock"):
+                self.chk_landlock.set_active(DEFAULT_PERMISSIONS.landlock)
+            if hasattr(self, "chk_non_dumpable"):
+                self.chk_non_dumpable.set_active(DEFAULT_PERMISSIONS.non_dumpable)
         finally:
             self._updating_settings = False
         self._update_permission_availability()
@@ -1417,6 +1440,14 @@ class SafeBoxGUI:
             overlayfs=overlayfs,
             experimental_sudo=experimental_sudo,
             clipboard_mode=clipboard_mode,
+            strict_seccomp=self._current_strict_seccomp(),
+            identity_mask=self._current_identity_mask(),
+            quarantine_export=self._current_quarantine_export(),
+            landlock=self._current_landlock(),
+            non_dumpable=self._current_non_dumpable(),
+            pids_max=self._current_pids_max(),
+            disable_swap=self._current_disable_swap(),
+            clipboard_max_bytes=self._current_clipboard_max_bytes(),
         )
         profile_name = translate(self.language, f"active_profile_{profile}")
         self.profile_badge.set_text(
@@ -1582,9 +1613,10 @@ class SafeBoxGUI:
         )
         if hasattr(self, "chk_strict_seccomp"):
             net_active = self.chk_net.get_active()
+            strict_blocked = net_active or not seccomp_active
             self._updating_settings = True
             try:
-                if net_active:
+                if strict_blocked:
                     if self._saved_strict_seccomp is None:
                         self._saved_strict_seccomp = (
                             self.chk_strict_seccomp.get_active()
@@ -1606,7 +1638,11 @@ class SafeBoxGUI:
                     self.language,
                     "strict_seccomp_net_note"
                     if net_active
-                    else "strict_seccomp_description",
+                    else (
+                        "seccomp_disabled_warning"
+                        if not seccomp_active
+                        else "strict_seccomp_description"
+                    ),
                 )
             )
         if hasattr(self, "chk_landlock"):
@@ -1662,6 +1698,14 @@ class SafeBoxGUI:
         combo = getattr(self, "res_combo", None)
         if combo is None:
             return
+        start_fullscreen = (
+            hasattr(self, "chk_start_fullscreen")
+            and self.chk_start_fullscreen.get_active()
+        )
+        combo.set_sensitive(not start_fullscreen)
+        if start_fullscreen:
+            combo.set_subtitle("")
+            return
         requested = self._combo_value(combo)
         if requested and resolution_exceeds_workarea(requested, *self.screen_workarea):
             actual = fit_resolution_to_workarea(requested, *self.screen_workarea)
@@ -1698,10 +1742,21 @@ class SafeBoxGUI:
         )
 
     def _on_window_key_pressed(self, _ctrl, keyval, _keycode, _state):
+        blocked_mods = (
+            self.Gdk.ModifierType.CONTROL_MASK
+            | self.Gdk.ModifierType.ALT_MASK
+            | self.Gdk.ModifierType.SUPER_MASK
+            | self.Gdk.ModifierType.SHIFT_MASK
+        )
+        if _state & blocked_mods:
+            return False
         if keyval == self.Gdk.KEY_F11:
             self._toggle_window_fullscreen()
             return True
         if keyval == self.Gdk.KEY_Escape and self.window.is_fullscreen():
+            focus = self.window.get_focus()
+            if focus is not None and isinstance(focus, self.Gtk.Editable):
+                return False
             self.window.unfullscreen()
             return True
         return False
@@ -2637,7 +2692,12 @@ class SafeBoxGUI:
                         extra = ""
                         if status_data.get("running"):
                             disp = status_data.get("display") or "?"
-                            ram = status_data.get("ram_gb") or "?"
+                            if status_data.get("ram_mb"):
+                                ram = f"{status_data['ram_mb']}MB"
+                            elif status_data.get("ram_gb"):
+                                ram = f"{status_data['ram_gb']}GB"
+                            else:
+                                ram = "?"
                             cpu = status_data.get("cpu_cores") or "?"
                             seccomp_st = translate(
                                 lang,
@@ -2803,7 +2863,8 @@ class SafeBoxGUI:
                                 False,
                             )
                     except Exception as e:
-                        self.GLib.idle_add(self.append_log, f"[HATA] {e}", True)
+                        prefix = "[HATA]" if lang == "tr" else "[ERROR]"
+                        self.GLib.idle_add(self.append_log, f"{prefix} {e}", True)
 
                 threading.Thread(target=run_dev_cmd, daemon=True).start()
             else:
@@ -2952,7 +3013,7 @@ class SafeBoxGUI:
                 "start_launching_log",
                 mode=sandbox_mode,
                 desktop=desktop_environment,
-                ram=ram,
+                ram=f"{ram_mb}MB",
                 cpu=cpu,
                 res=res,
                 seccomp=seccomp,

@@ -287,10 +287,10 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
         &format!(
             "#!/usr/bin/env bash\n\
              if [ \"${{1:-}}\" = \"-help\" ] || [ \"${{1:-}}\" = \"--help\" ]; then echo '-resizeable'; exit 0; fi\n\
-             if [ \"${{1:-}}\" = \"--version\" ]; then echo 'bubblewrap 0.12.0'; exit 0; fi\n\
              echo \"$*\" > \"{}\"\n\
              disp=\"${{1#:}}\"\n\
-             touch \"/tmp/.X${{disp}}-lock\" \"/tmp/.X11-unix/X${{disp}}\"\n\
+             printf '%10d\\n' \"$$\" > \"/tmp/.X${{disp}}-lock\"\n\
+             touch \"/tmp/.X11-unix/X${{disp}}\"\n\
              trap \"exit 0\" TERM INT\n\
              if [ \"${{MOCK_XEPHYR_CRASH:-0}}\" = \"1\" ]; then echo 'mock Xephyr startup failure' >&2; sleep 0.6; exit 23; fi\n\
              if [ \"${{MOCK_XEPHYR_FATAL_CODE1:-0}}\" = \"1\" ]; then echo 'Fatal server error: simulated crash' >&2; sleep 0.6; exit 1; fi\n\
@@ -309,9 +309,14 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
         &mock_bin.join("systemd-run"),
         &format!(
             "#!/usr/bin/env bash\n\
-             if [ \"${{1:-}}\" = \"--version\" ]; then echo 'bubblewrap 0.12.0'; exit 0; fi\n\
              echo \"$*\" > \"{}\"\n\
-             while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--exec-bwrap\" ] && [[ \"$1\" != *\"safebox-core\" ]]; do shift; done\n\
+             while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--exec-bwrap\" ] && [[ \"$1\" != *\"safebox-core\" ]]; do\n\
+                 if [ \"$1\" = \"-p\" ]; then\n\
+                     shift\n\
+                     case \"${{1:-}}\" in [A-Za-z0-9]*=*) ;; *) echo \"systemd-run: invalid property: ${{1:-}}\" >&2; exit 1 ;; esac\n\
+                 fi\n\
+                 shift\n\
+             done\n\
              exec \"$@\"\n",
             trace_dir.join("systemd_args").display()
         ),
@@ -321,6 +326,7 @@ fn mocked_full_lifecycle_seccomp_flock_and_xephyr_close() {
         &format!(
             "#!/usr/bin/env bash\n\
              if [ \"${{1:-}}\" = \"--version\" ]; then echo 'bubblewrap 0.12.0'; exit 0; fi\n\
+             if [ \"${{1:-}}\" = \"--help\" ]; then printf '%s\\n' '--disable-userns' '--assert-userns-disabled' '--overlay-src SRC' '--overlay R W D' '--tmp-overlay D'; exit 0; fi\n\
              echo \"$*\" > \"{}\"\n\
              echo \"FD7_BYTES=$(wc -c <&7 2>/dev/null || echo ERR)\" > \"{}\"\n\
              echo '{{\"child-pid\": 99999}}' >&8 2>/dev/null || echo 'FD8=ERR' >> \"{}\"\n\

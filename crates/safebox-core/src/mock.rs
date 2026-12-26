@@ -4,6 +4,7 @@
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 #[cfg(test)]
@@ -93,8 +94,11 @@ pub fn write_mock_environment_with_ram_mb(
     );
     sys::write_secure_file(&paths.etc_mock_dir.join("hosts"), hosts.as_bytes())
         .map_err(io::Error::other)?;
-    sys::write_secure_file(&paths.etc_mock_dir.join("localtime"), UTC_TZIF2)
-        .map_err(io::Error::other)?;
+    let localtime_path = paths.etc_mock_dir.join("localtime");
+    sys::write_secure_file(&localtime_path, UTC_TZIF2).map_err(io::Error::other)?;
+    // Allow non-root UIDs inside Multi-UID namespaces to read /run/safebox/utc.tzif;
+    // host isolation is preserved because etc_mock_dir itself is 0700.
+    fs::set_permissions(&localtime_path, fs::Permissions::from_mode(0o644))?;
     sys::write_secure_file(&paths.etc_mock_dir.join("timezone"), b"UTC\n")
         .map_err(io::Error::other)?;
 
@@ -344,6 +348,14 @@ mod tests {
             );
         }
 
+        assert_eq!(
+            fs::symlink_metadata(paths.etc_mock_dir.join("localtime"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o644
+        );
         // Symlinked mock dir or mock file fails closed
         let victim = tmp.join("victim.txt");
         fs::write(&victim, b"preserve").unwrap();

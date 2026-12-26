@@ -166,14 +166,17 @@ struct StderrCapture {
     had_fatal_xephyr_error: bool,
     apparmor_userns_denied: bool,
     bwrap_error_line: Option<String>,
+    scope_started: bool,
 }
 
 fn format_sandbox_failure_report(
     rc: i32,
     bwrap_error: Option<&str>,
     apparmor_denied: bool,
+    scope_started: bool,
 ) -> (i32, Vec<String>) {
     let mut lines = Vec::new();
+    let code = if rc > 0 { rc } else { 1 };
     if apparmor_denied {
         lines.push(
             "[HATA] Bubblewrap kullanıcı ad alanı oluşturulamadı (muhtemelen Ubuntu 24.04+ AppArmor apparmor_restrict_unprivileged_userns=1 kısıtı). Çözüm: sudo apt install apparmor-profiles && sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/ && sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict"
@@ -188,7 +191,23 @@ fn format_sandbox_failure_report(
             "[BİLGİ] Bu hata Cgroup v2 / systemd-run kaynaklı değildir; yukarıdaki Bubblewrap hata satırını inceleyin."
                 .to_string(),
         );
-        let code = if rc > 0 { rc } else { 1 };
+        return (code, lines);
+    }
+    if apparmor_denied {
+        lines.push(
+            "[BİLGİ] Bu hata Cgroup v2 / systemd-run kaynaklı değildir; yukarıdaki AppArmor / kullanıcı ad alanı satırını inceleyin."
+                .to_string(),
+        );
+        return (code, lines);
+    }
+    if scope_started {
+        lines.push(format!(
+            "[HATA] Sanal alan oturumu beklenmedik biçimde sonlandı (Çıkış kodu: {rc})."
+        ));
+        lines.push(
+            "[BİLGİ] Bu hata Cgroup v2 / systemd-run kaynaklı değildir; yukarıdaki oturum günlük satırlarını inceleyin."
+                .to_string(),
+        );
         return (code, lines);
     }
     lines.push(format!(
@@ -520,10 +539,15 @@ where
                 {
                     state.apparmor_userns_denied = true;
                 }
-                if component == "systemd-run" && state.bwrap_error_line.is_none() {
+                if component == "systemd-run" {
                     let trimmed = strip_ansi_sequences(&line);
                     let trimmed = trimmed.trim();
-                    if trimmed.starts_with("bwrap:") {
+                    if trimmed.starts_with("Running scope as unit:")
+                        || trimmed.starts_with("Running as unit:")
+                    {
+                        state.scope_started = true;
+                    }
+                    if state.bwrap_error_line.is_none() && trimmed.starts_with("bwrap:") {
                         state.bwrap_error_line = Some(trimmed.to_string());
                     }
                 }
@@ -757,12 +781,14 @@ fn cleanup_runtime_artifacts(paths: &RuntimePaths) {
         &paths.desktop_heartbeat,
         &paths.imported_file,
         &paths.imported_file_tmp,
-        &paths.fuse_overlay_mounts_file,
     ] {
         let _ = fs::remove_file(artifact);
     }
     if stuck_fuse_mounts.is_empty() {
+        let _ = fs::remove_file(&paths.fuse_overlay_mounts_file);
         cleanup_overlay_dir(&paths.overlay_dir);
+    } else {
+        let _ = write_persisted_fuse_mounts(&paths.fuse_overlay_mounts_file, &stuck_fuse_mounts);
     }
     quarantine::cleanup_quarantine_staging_dir(&paths.quarantine_staging_dir);
     unmount_squashfuse_dir(&paths.runtime_dir.join("rootfs-mnt"));
@@ -1453,13 +1479,13 @@ fn launch_and_wait_xephyr(
         }
         if fs::symlink_metadata(&sock_path).is_ok() {
             if let Some(xlsclients) = &xlsclients {
-                let probe = Command::new(xlsclients)
-                    .env("XAUTHORITY", &guard.paths.xauthority)
+                let mut cmd = Command::new(xlsclients);
+                cmd.env("XAUTHORITY", &guard.paths.xauthority)
                     .env("DISPLAY", disp)
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-                if matches!(probe, Ok(s) if s.success()) {
+                    .stderr(Stdio::null());
+                let probe = run_command_status_bounded(&mut cmd, Duration::from_secs(3));
+                if matches!(probe, Some(s) if s.success()) {
                     ready = true;
                     guard.log_line(&format!("[BİLGİ] Xephyr hazır (Deneme: {i})"));
                     break;
@@ -1532,13 +1558,12 @@ fn unmount_squashfuse_dir(mount_dir: &Path) {
         let Some(bin) = find_in_path(tool) else {
             return false;
         };
-        Command::new(bin)
-            .args(args)
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
             .arg(mount_dir)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+            .stderr(Stdio::null());
+        run_command_status_bounded(&mut cmd, Duration::from_secs(3)).is_some_and(|s| s.success())
     };
     let mut unmounted = false;
     for (tool, args) in [("fusermount3", &["-u"][..]), ("fusermount", &["-u"][..])] {
@@ -1646,7 +1671,18 @@ fn make_overlay_dirs_removable(dir: &Path) {
     }
 }
 
-fn remove_overlay_dir_checked(overlay_dir: &Path) -> Result<(), String> {
+fn remove_overlay_dir_checked_with_mountinfo(
+    overlay_dir: &Path,
+    mountinfo: Option<&str>,
+) -> Result<(), String> {
+    if let Some(raw) = mountinfo {
+        if has_active_mount_under_in_mountinfo(raw, overlay_dir) {
+            return Err(format!(
+                "Aktif FUSE bağlaması bulunduğu için geçici OverlayFS dizini silinmedi: {}",
+                overlay_dir.display()
+            ));
+        }
+    }
     match fs::symlink_metadata(overlay_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink()
@@ -1672,6 +1708,11 @@ fn remove_overlay_dir_checked(overlay_dir: &Path) -> Result<(), String> {
             overlay_dir.display()
         )),
     }
+}
+
+fn remove_overlay_dir_checked(overlay_dir: &Path) -> Result<(), String> {
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").ok();
+    remove_overlay_dir_checked_with_mountinfo(overlay_dir, mountinfo.as_deref())
 }
 
 fn cleanup_overlay_dir(overlay_dir: &Path) {
@@ -1704,21 +1745,64 @@ fn collect_fuse_overlay_targets(rootfs: &Path) -> Vec<&'static str> {
         .collect()
 }
 
+fn escape_fuse_overlay_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | ',' | ':') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
 fn build_fuse_overlay_mount_option(lower: &Path, upper: &Path, work: &Path) -> String {
     format!(
         "lowerdir={},upperdir={},workdir={}",
-        lower.display(),
-        upper.display(),
-        work.display()
+        escape_fuse_overlay_path(lower),
+        escape_fuse_overlay_path(upper),
+        escape_fuse_overlay_path(work),
     )
 }
 
+/// Decodes Linux `/proc/self/mountinfo` octal escapes (`\040`, `\011`, `\012`, `\134`, etc.).
+fn unescape_mountinfo_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4]
+                .iter()
+                .all(|&b| (b'0'..=b'7').contains(&b))
+        {
+            let val =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn is_path_mounted_in_mountinfo(mountinfo: &str, target: &Path) -> bool {
-    let target_str = target.to_string_lossy();
     mountinfo.lines().any(|line| {
         line.split_whitespace()
             .nth(4)
-            .is_some_and(|mp| mp == target_str.as_ref())
+            .is_some_and(|mp| Path::new(&unescape_mountinfo_field(mp)) == target)
+    })
+}
+
+fn has_active_mount_under_in_mountinfo(mountinfo: &str, dir: &Path) -> bool {
+    mountinfo.lines().any(|line| {
+        line.split_whitespace()
+            .nth(4)
+            .is_some_and(|mp| Path::new(&unescape_mountinfo_field(mp)).starts_with(dir))
     })
 }
 
@@ -1742,13 +1826,12 @@ fn unmount_fuse_overlay_dir(mount_dir: &Path) -> bool {
         let Some(bin) = find_in_path(tool) else {
             return false;
         };
-        Command::new(bin)
-            .args(args)
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
             .arg(mount_dir)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+            .stderr(Stdio::null());
+        run_command_status_bounded(&mut cmd, Duration::from_secs(3)).is_some_and(|s| s.success())
     };
     for (tool, args) in [("fusermount3", &["-u"][..]), ("fusermount", &["-u"][..])] {
         if run_unmount(tool, args) && !is_path_currently_mounted(mount_dir) {
@@ -1806,6 +1889,7 @@ fn prepare_fuse_overlay_mounts(
     rootfs: &Path,
     overlay_dir: &Path,
     fuse_overlayfs_bin: &Path,
+    persisted_mounts_file: Option<&Path>,
 ) -> Result<Vec<(PathBuf, String)>, String> {
     let targets = collect_fuse_overlay_targets(rootfs);
     if targets.is_empty() {
@@ -1814,6 +1898,18 @@ fn prepare_fuse_overlay_mounts(
     validate_cache_dir_no_symlink(overlay_dir, "overlay-session")?;
     remove_overlay_dir_checked(overlay_dir)?;
     sys::ensure_secure_dir(overlay_dir)?;
+
+    let rollback_mounts = |mounted: &[(PathBuf, String)]| {
+        let mnt_paths: Vec<PathBuf> = mounted.iter().map(|(p, _)| p.clone()).collect();
+        let stuck = unmount_all_fuse_overlays(&mnt_paths);
+        if let Some(mf) = persisted_mounts_file {
+            if stuck.is_empty() {
+                let _ = fs::remove_file(mf);
+            } else {
+                let _ = write_persisted_fuse_mounts(mf, &stuck);
+            }
+        }
+    };
 
     let mut mounted: Vec<(PathBuf, String)> = Vec::new();
     for name in targets {
@@ -1827,40 +1923,78 @@ fn prepare_fuse_overlay_mounts(
             .and_then(|()| sys::ensure_secure_dir(&work))
             .and_then(|()| sys::ensure_secure_dir(&merged))
         {
-            let mnt_paths: Vec<PathBuf> = mounted.iter().map(|(p, _)| p.clone()).collect();
-            let _ = unmount_all_fuse_overlays(&mnt_paths);
+            rollback_mounts(&mounted);
             return Err(format!(
                 "fuse-overlayfs dizini hazırlanamadı ({name}): {err}"
             ));
         }
         let opt = build_fuse_overlay_mount_option(&lower, &upper, &work);
-        let output = Command::new(fuse_overlayfs_bin)
+        let mut child = match Command::new(fuse_overlayfs_bin)
             .args(["-o", &opt])
             .arg(&merged)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .output();
-        match output {
-            Ok(out) if out.status.success() => {
-                mounted.push((merged, format!("/{name}")));
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(err) => {
+                rollback_mounts(&mounted);
+                return Err(format!("fuse-overlayfs çalıştırılamadı (/{name}): {err}"));
             }
-            Ok(out) => {
-                let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                let mnt_paths: Vec<PathBuf> = mounted.iter().map(|(p, _)| p.clone()).collect();
-                let _ = unmount_all_fuse_overlays(&mnt_paths);
+        };
+        let stderr_reader = child.stderr.take().map(|mut pipe| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                String::from_utf8_lossy(&buf).trim().to_string()
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        match status {
+            Some(st) if st.success() => {
+                mounted.push((merged, format!("/{name}")));
+                if let Some(mf) = persisted_mounts_file {
+                    let mnt_paths: Vec<PathBuf> = mounted.iter().map(|(p, _)| p.clone()).collect();
+                    let _ = write_persisted_fuse_mounts(mf, &mnt_paths);
+                }
+            }
+            Some(st) => {
+                let detail = stderr_reader
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                rollback_mounts(&mounted);
                 return Err(format!(
                     "fuse-overlayfs bağlama başarısız (/{name}): {}",
                     if detail.is_empty() {
-                        out.status.to_string()
+                        st.to_string()
                     } else {
                         detail
                     }
                 ));
             }
-            Err(err) => {
-                let mnt_paths: Vec<PathBuf> = mounted.iter().map(|(p, _)| p.clone()).collect();
-                let _ = unmount_all_fuse_overlays(&mnt_paths);
-                return Err(format!("fuse-overlayfs çalıştırılamadı (/{name}): {err}"));
+            None => {
+                rollback_mounts(&mounted);
+                return Err(format!(
+                    "fuse-overlayfs bağlama zaman aşımına uğradı (/{name}, 10s)."
+                ));
             }
         }
     }
@@ -1953,13 +2087,13 @@ fn prepare_squashfs_rootfs(squashfs_path: &Path, guard: &mut RuntimeGuard) -> Re
             let mount_dir = guard.paths.runtime_dir.join("rootfs-mnt");
             unmount_squashfuse_dir(&mount_dir);
             if sys::ensure_secure_dir(&mount_dir).is_ok() {
-                let status = Command::new(&squashfuse_bin)
-                    .arg(squashfs_path)
+                let mut cmd = Command::new(&squashfuse_bin);
+                cmd.arg(squashfs_path)
                     .arg(&mount_dir)
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-                if matches!(status, Ok(s) if s.success()) && validate_rootfs_dir(&mount_dir) {
+                    .stderr(Stdio::null());
+                let status = run_command_status_bounded(&mut cmd, Duration::from_secs(10));
+                if matches!(status, Some(s) if s.success()) && validate_rootfs_dir(&mount_dir) {
                     guard.squashfuse_mount = Some(mount_dir.clone());
                     guard.log_line(&format!(
                         "[BİLGİ] Gömülü SquashFS RootFS bağlandı (squashfuse): {}",
@@ -2041,15 +2175,53 @@ fn prepare_squashfs_rootfs(squashfs_path: &Path, guard: &mut RuntimeGuard) -> Re
         squashfs_path.display()
     ));
     let _ = fs::remove_dir_all(&tmp_dir);
-    let status = Command::new(unsquashfs_bin)
+    let mut child = match Command::new(unsquashfs_bin)
         .args(["-f", "-no-xattrs", "-d"])
         .arg(&tmp_dir)
         .arg(squashfs_path)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .output();
-    match status {
-        Ok(out) if out.status.success() && validate_rootfs_dir(&tmp_dir) => {
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            guard.log_line(&format!("[HATA] unsquashfs çalıştırılamadı: {err}"));
+            return Err(sys::EXIT_MISSING_ROOTFS);
+        }
+    };
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+    let exit_status = loop {
+        if let Some(sig) = sys::take_received_signal() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&tmp_dir);
+            guard.log_line(&format!(
+                "[BİLGİ] unsquashfs işlemi sonlandırma sinyali ({sig}) nedeniyle iptal edildi."
+            ));
+            return Err(128 + sig);
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(err);
+            }
+        }
+    };
+    let detail = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    match exit_status {
+        Ok(st) if st.success() && validate_rootfs_dir(&tmp_dir) => {
             let _ = fs::write(tmp_dir.join(".safebox-squashfs-stamp"), stamp.as_bytes());
             let _ = fs::remove_dir_all(&extracted_dir);
             if let Err(err) = fs::rename(&tmp_dir, &extracted_dir) {
@@ -2062,19 +2234,16 @@ fn prepare_squashfs_rootfs(squashfs_path: &Path, guard: &mut RuntimeGuard) -> Re
             }
             Ok(extracted_dir)
         }
-        Ok(out) => {
+        Ok(st) => {
             let _ = fs::remove_dir_all(&tmp_dir);
-            let detail = String::from_utf8_lossy(&out.stderr);
             guard.log_line(&format!(
-                "[HATA] unsquashfs başarısız oldu ({}): {}",
-                out.status,
-                detail.trim()
+                "[HATA] unsquashfs başarısız oldu ({st}): {detail}"
             ));
             Err(sys::EXIT_MISSING_ROOTFS)
         }
         Err(err) => {
             let _ = fs::remove_dir_all(&tmp_dir);
-            guard.log_line(&format!("[HATA] unsquashfs çalıştırılamadı: {err}"));
+            guard.log_line(&format!("[HATA] unsquashfs izlenemedi: {err}"));
             Err(sys::EXIT_MISSING_ROOTFS)
         }
     }
@@ -2286,23 +2455,20 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
                 ));
                 return 1;
             }
-            match prepare_fuse_overlay_mounts(&cfg.rootfs, &paths.overlay_dir, &fuse_overlayfs_bin)
-            {
+            match prepare_fuse_overlay_mounts(
+                &cfg.rootfs,
+                &paths.overlay_dir,
+                &fuse_overlayfs_bin,
+                Some(&paths.fuse_overlay_mounts_file),
+            ) {
                 Ok(binds) => {
                     let mnt_paths: Vec<PathBuf> = binds.iter().map(|(p, _)| p.clone()).collect();
-                    let _ =
-                        write_persisted_fuse_mounts(&paths.fuse_overlay_mounts_file, &mnt_paths);
                     guard.fuse_overlay_mounts = mnt_paths;
                     guard.overlay_dir = Some(paths.overlay_dir.clone());
                     fuse_overlay_binds = binds;
                     guard.log_line(
                         "[BİLGİ] Yazılabilir sistem katmanı etkinleştirildi (motor: fuse-overlayfs).",
                     );
-                    if cfg.experimental_sudo {
-                        guard.log_line(
-                            "[UYARI] Eski bwrap + fuse-overlayfs motorunda deneysel sudo (Multi-UID chown) kısıtlı çalışabilir; tam Multi-UID yazılabilir katman için bwrap >= 0.9 (--overlay-src) önerilir.",
-                        );
-                    }
                 }
                 Err(err) => {
                     guard.log_line(&format!("[HATA] {err}"));
@@ -2884,13 +3050,23 @@ fn monitor_sandbox(
                     }
                     return sys::EXIT_MISSING_TOOL_OR_XEPHYR;
                 }
-                let (apparmor_denied, bwrap_error) = systemd_capture
+                let (apparmor_denied, bwrap_error, scope_started) = systemd_capture
                     .lock()
                     .ok()
-                    .map(|s| (s.apparmor_userns_denied, s.bwrap_error_line.clone()))
-                    .unwrap_or((false, None));
-                let (exit_code, report_lines) =
-                    format_sandbox_failure_report(rc, bwrap_error.as_deref(), apparmor_denied);
+                    .map(|s| {
+                        (
+                            s.apparmor_userns_denied,
+                            s.bwrap_error_line.clone(),
+                            s.scope_started,
+                        )
+                    })
+                    .unwrap_or((false, None, false));
+                let (exit_code, report_lines) = format_sandbox_failure_report(
+                    rc,
+                    bwrap_error.as_deref(),
+                    apparmor_denied,
+                    scope_started,
+                );
                 for line in report_lines {
                     guard.log_line(&line);
                 }
@@ -2921,6 +3097,29 @@ fn stop_sandbox_child(systemd_child: &mut Child) {
         if !wait_child_briefly(systemd_child, Duration::from_secs(1)) {
             sys::send_sigkill(pid);
             let _ = systemd_child.wait();
+        }
+    }
+}
+
+fn run_command_status_bounded(cmd: &mut Command, timeout: Duration) -> Option<ExitStatus> {
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
     }
 }
@@ -3799,7 +3998,8 @@ mod tests {
             .truncate(true)
             .open(&log_path)
             .unwrap();
-        let input = b"Sandbox: CanCreateUserNamespace() clone() failure: EPERM\n\
+        let input = b"Running scope as unit: safebox-app.scope\n\
+                      Sandbox: CanCreateUserNamespace() clone() failure: EPERM\n\
                       Sandbox: CanCreateUserNamespace() clone() failure: EPERM\n\
                       thunar: Failed to open Trash\n\
                       bwrap: execvp /usr/bin/xfce4-session: No such file or directory\n";
@@ -3819,8 +4019,10 @@ mod tests {
             1,
             "expected single explanation note, got:\n{written}"
         );
+        assert!(written.contains("[INFO] systemd-run: Running scope as unit: safebox-app.scope"));
         assert!(written.contains("[MİSAFİR] thunar: Failed to open Trash"));
         assert!(written.contains("[HATA] systemd-run: bwrap: execvp"));
+        assert!(capture.lock().unwrap().scope_started);
         assert_eq!(
             capture.lock().unwrap().bwrap_error_line.as_deref(),
             Some("bwrap: execvp /usr/bin/xfce4-session: No such file or directory")
@@ -3831,6 +4033,7 @@ mod tests {
             1,
             Some("bwrap: Can't create file at /etc/localtime: No such file or directory"),
             false,
+            false,
         );
         assert_eq!(code, 1);
         assert!(lines
@@ -3840,8 +4043,23 @@ mod tests {
             .iter()
             .any(|l| l.contains("Cgroup v2 / systemd-run kaynaklı değildir")));
 
-        // Actual systemd-run failure without bwrap stderr still reports EXIT_CGROUP_POLICY_FAILED (107).
-        let (cg_code, cg_lines) = format_sandbox_failure_report(1, None, false);
+        // AppArmor userns denial without bwrap: prefix must NOT be misreported as 107.
+        let (aa_code, aa_lines) = format_sandbox_failure_report(1, None, true, false);
+        assert_eq!(aa_code, 1);
+        assert!(aa_lines.iter().any(|l| l.contains("AppArmor")));
+        assert!(aa_lines
+            .iter()
+            .any(|l| l.contains("Cgroup v2 / systemd-run kaynaklı değildir")));
+
+        // Failure after systemd-run scope has already started must NOT be misreported as 107.
+        let (sc_code, sc_lines) = format_sandbox_failure_report(2, None, false, true);
+        assert_eq!(sc_code, 2);
+        assert!(sc_lines
+            .iter()
+            .any(|l| l.contains("Cgroup v2 / systemd-run kaynaklı değildir")));
+
+        // Actual systemd-run failure without bwrap stderr / scope start still reports EXIT_CGROUP_POLICY_FAILED (107).
+        let (cg_code, cg_lines) = format_sandbox_failure_report(1, None, false, false);
         assert_eq!(cg_code, sys::EXIT_CGROUP_POLICY_FAILED);
         assert!(cg_lines.iter().any(|l| l.contains("systemd-run")));
         let _ = fs::remove_dir_all(&tmp);
@@ -4178,17 +4396,62 @@ mod tests {
             opt,
             "lowerdir=/r/etc,upperdir=/o/etc/upper,workdir=/o/etc/work"
         );
+        let opt_special = build_fuse_overlay_mount_option(
+            Path::new("/home/mehmet akif/a,b:c/etc"),
+            Path::new("/home/mehmet akif/u,1:2/upper"),
+            Path::new("/home/mehmet akif/w\\x/work"),
+        );
+        assert_eq!(
+            opt_special,
+            "lowerdir=/home/mehmet akif/a\\,b\\:c/etc,upperdir=/home/mehmet akif/u\\,1\\:2/upper,workdir=/home/mehmet akif/w\\\\x/work"
+        );
 
-        let fake_mountinfo =
-            "101 25 0:55 / /tmp/safebox/overlay/etc/merged rw - fuse.fuse-overlayfs fuse-overlayfs rw\n";
+        let fake_mountinfo = concat!(
+            "101 25 0:55 / /tmp/safebox/overlay/etc/merged rw - fuse.fuse-overlayfs fuse-overlayfs rw\n",
+            "102 25 0:56 / /home/mehmet\\040akif/.local/share/safebox/overlay-session/etc/merged rw - fuse.fuse-overlayfs fuse-overlayfs rw\n",
+            "103 25 0:57 / /tmp/safebox/overlay2/etc/merged rw - fuse.fuse-overlayfs fuse-overlayfs rw\n",
+        );
         assert!(is_path_mounted_in_mountinfo(
             fake_mountinfo,
             Path::new("/tmp/safebox/overlay/etc/merged")
+        ));
+        assert!(is_path_mounted_in_mountinfo(
+            fake_mountinfo,
+            Path::new("/home/mehmet akif/.local/share/safebox/overlay-session/etc/merged")
         ));
         assert!(!is_path_mounted_in_mountinfo(
             fake_mountinfo,
             Path::new("/tmp/safebox/overlay/usr/merged")
         ));
+        // Component-aware prefix check: /tmp/safebox/overlay matches its child but NOT /tmp/safebox/overlay2.
+        assert!(has_active_mount_under_in_mountinfo(
+            fake_mountinfo,
+            Path::new("/tmp/safebox/overlay")
+        ));
+        assert!(has_active_mount_under_in_mountinfo(
+            fake_mountinfo,
+            Path::new("/home/mehmet akif/.local/share/safebox/overlay-session")
+        ));
+        assert!(!has_active_mount_under_in_mountinfo(
+            fake_mountinfo,
+            Path::new("/tmp/safebox/over")
+        ));
+
+        // remove_overlay_dir_checked_with_mountinfo must refuse deletion when a sub-mount is active.
+        let guarded_ovl = tmp.join("guarded-overlay");
+        fs::create_dir_all(guarded_ovl.join("etc/merged")).unwrap();
+        let guarded_mountinfo = format!(
+            "109 25 0:59 / {}/etc/merged rw - fuse.fuse-overlayfs fuse-overlayfs rw\n",
+            guarded_ovl.display()
+        );
+        let guard_err =
+            remove_overlay_dir_checked_with_mountinfo(&guarded_ovl, Some(&guarded_mountinfo))
+                .unwrap_err();
+        assert!(
+            guard_err.contains("Aktif FUSE bağlaması"),
+            "err={guard_err}"
+        );
+        assert!(guarded_ovl.exists());
 
         // Mock failing fuse-overlayfs binary must return clean error
         let fake_fuse = tmp.join("fake-fuse-overlayfs");
@@ -4199,19 +4462,35 @@ mod tests {
         .unwrap();
         fs::set_permissions(&fake_fuse, fs::Permissions::from_mode(0o755)).unwrap();
         let ovl_dir = tmp.join("overlay-session");
-        let err = prepare_fuse_overlay_mounts(&rootfs, &ovl_dir, &fake_fuse).unwrap_err();
+        let mounts_file = tmp.join("fuse-mounts.list");
+        let err = prepare_fuse_overlay_mounts(&rootfs, &ovl_dir, &fake_fuse, Some(&mounts_file))
+            .unwrap_err();
         assert!(err.contains("simulated fuse error"), "err={err}");
+        assert!(!mounts_file.exists());
 
-        // Mock succeeding fuse-overlayfs binary creates upper/work/merged and returns binds
+        // Mock succeeding fuse-overlayfs binary validates -o options and target dir,
+        // and incrementally persists each mounted path.
         let ok_fuse = tmp.join("ok-fuse-overlayfs");
-        fs::write(&ok_fuse, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(
+            &ok_fuse,
+            "#!/bin/sh\n\
+             [ \"$1\" = \"-o\" ] || exit 2\n\
+             case \"$2\" in lowerdir=*,upperdir=*,workdir=*) ;; *) exit 3 ;; esac\n\
+             [ -d \"$3\" ] || exit 4\n\
+             exit 0\n",
+        )
+        .unwrap();
         fs::set_permissions(&ok_fuse, fs::Permissions::from_mode(0o755)).unwrap();
-        let binds = prepare_fuse_overlay_mounts(&rootfs, &ovl_dir, &ok_fuse).unwrap();
+        let binds =
+            prepare_fuse_overlay_mounts(&rootfs, &ovl_dir, &ok_fuse, Some(&mounts_file)).unwrap();
         assert_eq!(binds.len(), 3);
         assert_eq!(binds[0].1, "/etc");
         assert_eq!(binds[1].1, "/usr");
         assert_eq!(binds[2].1, "/var");
         assert!(ovl_dir.join("etc/merged").is_dir());
+        let persisted = read_persisted_fuse_mounts(&mounts_file);
+        assert_eq!(persisted.len(), 3);
+        assert_eq!(persisted[0], ovl_dir.join("etc/merged"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

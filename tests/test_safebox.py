@@ -405,7 +405,20 @@ class TestSafeBoxUserSettings(unittest.TestCase):
         self.assertEqual(safebox_gui_state.clamp_stepper_value("5", 1, 4, 2), (4, "above_max"))
         self.assertEqual(safebox_gui_state.clamp_stepper_value("0", 1, 4, 2), (1, "below_min"))
         self.assertEqual(safebox_gui_state.clamp_stepper_value("abc", 1, 4, 2), (2, "invalid"))
+        self.assertEqual(safebox_gui_state.clamp_stepper_value("²", 1, 4, 2), (2, "invalid"))
+        self.assertEqual(safebox_gui_state.clamp_stepper_value("2²", 1, 4, 2), (2, "invalid"))
         self.assertEqual(safebox_gui_state.clamp_stepper_value("3", 1, 4, 2), (3, None))
+        self.assertEqual(
+            safebox_gui_state.detect_active_security_profile(
+                sandbox_mode="rootfs",
+                seccomp=True,
+                network=False,
+                audio=False,
+                shared_folder=False,
+                strict_seccomp=True,
+            ),
+            "custom",
+        )
 
         # RAM MB bounds & ~80% headroom warning
         eight_gib = 8 * 1024 * 1024 * 1024

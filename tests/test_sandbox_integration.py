@@ -181,7 +181,13 @@ def setup_mock_systemd_wrappers(mock_bin, xlsclients_script="#!/usr/bin/env bash
     write_executable(
         os.path.join(mock_bin, "systemd-run"),
         "#!/usr/bin/env bash\n"
-        "while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--exec-bwrap\" ] && [[ \"$1\" != *\"safebox-core\" ]]; do shift; done\n"
+        "while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--exec-bwrap\" ] && [[ \"$1\" != *\"safebox-core\" ]]; do\n"
+        "  if [ \"$1\" = \"-p\" ]; then\n"
+        "    shift\n"
+        "    case \"${1:-}\" in [A-Za-z0-9]*=*) ;; *) echo \"systemd-run: invalid property: ${1:-}\" >&2; exit 1 ;; esac\n"
+        "  fi\n"
+        "  shift\n"
+        "done\n"
         "exec \"$@\"\n",
     )
 

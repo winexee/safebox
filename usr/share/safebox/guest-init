@@ -865,6 +865,7 @@ fi
 # updates the guest framebuffer, panel, and clickable desktop area without black dead strips.
 XRANDR_WATCHER_PID=""
 start_xrandr_resize_watcher() {
+    [ "${SAFEBOX_FULLSCREEN:-0}" != "1" ] || return 0
     command -v xrandr >/dev/null 2>&1 || return 0
     local parent_pid="$$"
     (

@@ -948,8 +948,14 @@ fn is_valid_resolution(s: &str) -> bool {
         && !h.is_empty()
         && w.bytes().all(|b| b.is_ascii_digit())
         && h.bytes().all(|b| b.is_ascii_digit())
-        && w.parse::<u32>().ok().filter(|&v| v > 0).is_some()
-        && h.parse::<u32>().ok().filter(|&v| v > 0).is_some()
+        && w.parse::<u32>()
+            .ok()
+            .filter(|&v| (320..=16384).contains(&v))
+            .is_some()
+        && h.parse::<u32>()
+            .ok()
+            .filter(|&v| (240..=16384).contains(&v))
+            .is_some()
 }
 
 fn parse_bool_flag(s: &str) -> Result<bool, String> {

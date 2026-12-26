@@ -43,7 +43,7 @@ ACTIVE_POLL_INTERVAL_SECONDS = 2
 IDLE_POLL_INTERVAL_SECONDS = 10
 MIN_CPU_SAMPLE_WINDOW_SECONDS = 0.75
 MAX_IMPORT_FILE_BYTES = 256 * 1024 * 1024
-FALLBACK_APP_VERSION = "2.6.3"
+FALLBACK_APP_VERSION = "2.6.4"
 
 
 @dataclass(frozen=True)
@@ -265,7 +265,7 @@ TRANSLATIONS = {
         "developer_mode_required": "Developer Mode ('developer') must be active to run this command.",
         "diagnostics_starting": "[STARTING SYSTEM DIAGNOSTICS]",
         "console_status_running": "SafeBox Status: Running (PID: {pid})\nDesktop: {desktop}",
-        "console_status_running_details": "\nDisplay: {display} | RAM: {ram}GB | CPU: {cpu} | Network: {net} | Seccomp: {seccomp}",
+        "console_status_running_details": "\nDisplay: {display} | RAM: {ram} | CPU: {cpu} | Network: {net} | Seccomp: {seccomp}",
         "console_status_idle": "SafeBox Status: Ready (No active session)\nDesktop: {desktop}",
         "console_net_shared": "Shared",
         "console_net_isolated": "Isolated",
@@ -286,7 +286,7 @@ TRANSLATIONS = {
         "console_exit_warning": "[WARN] Exit code: {code}",
         "console_invalid_command": "Invalid command. Type 'help' to see available commands.",
         "start_select_resources": "[ERROR] Please select RAM, CPU, and resolution.",
-        "start_launching_log": "[STARTING] Mode={mode}, Desktop={desktop}, RAM={ram}GB, CPU={cpu}, Display={res}, Seccomp={seccomp}...",
+        "start_launching_log": "[STARTING] Mode={mode}, Desktop={desktop}, RAM={ram}, CPU={cpu}, Display={res}, Seccomp={seccomp}...",
         "resolution_adjusted": "Screen workarea limited the sandbox display from {requested} to {actual}.",
         "engine_launch_failed": "[ERROR] Could not start safebox-core: {error}",
         "sandbox_closed_log": "[CLOSED] Sandbox session terminated.",
@@ -534,7 +534,7 @@ TRANSLATIONS = {
         "log_cleared": "Günlük temizlendi.",
         "diagnostics_refreshed": "Tanılama yenilendi.",
         "rootfs_dialog_title": "SafeBox RootFS eksik",
-        "rootfs_dialog_body": "Sanal alan için temel dosya sistemi gerekiyor. Kurulumu şimdi başlatılsın mı? Yönetici yetkisi gerekebilir.",
+        "rootfs_dialog_body": "Sanal alan için temel dosya sistemi gerekiyor. Kurulum şimdi başlatılsın mı? Yönetici yetkisi gerekebilir.",
         "install": "Kur",
         "cancel": "İptal",
         "sandbox_ready_log": "SafeBox hazır (sürüm: {version}).",
@@ -545,7 +545,7 @@ TRANSLATIONS = {
         "developer_mode_required": "Bu komutu kullanabilmek için Geliştirici Modu (developer) aktif olmalıdır.",
         "diagnostics_starting": "[SİSTEM TESTİ BAŞLANIYOR]",
         "console_status_running": "SafeBox Durumu: Çalışıyor (PID: {pid})\nMasaüstü: {desktop}",
-        "console_status_running_details": "\nEkran: {display} | RAM: {ram}GB | CPU: {cpu} | Ağ: {net} | Seccomp: {seccomp}",
+        "console_status_running_details": "\nEkran: {display} | RAM: {ram} | CPU: {cpu} | Ağ: {net} | Seccomp: {seccomp}",
         "console_status_idle": "SafeBox Durumu: Hazır (Çalışan oturum yok)\nMasaüstü: {desktop}",
         "console_net_shared": "Paylaşımlı",
         "console_net_isolated": "İzole",
@@ -566,7 +566,7 @@ TRANSLATIONS = {
         "console_exit_warning": "[UYARI] Çıkış kodu: {code}",
         "console_invalid_command": "Geçersiz komut. Komutları görmek için 'help' yazın.",
         "start_select_resources": "[HATA] Lütfen RAM, CPU ve çözünürlük seçin.",
-        "start_launching_log": "[BAŞLATILIYOR] Mod={mode}, Masaüstü={desktop}, RAM={ram}GB, CPU={cpu}, Ekran={res}, Seccomp={seccomp}...",
+        "start_launching_log": "[BAŞLATILIYOR] Mod={mode}, Masaüstü={desktop}, RAM={ram}, CPU={cpu}, Ekran={res}, Seccomp={seccomp}...",
         "resolution_adjusted": "Ekran çalışma alanı, sanal masaüstünü {requested} boyutundan {actual} boyutuna sınırladı.",
         "engine_launch_failed": "[HATA] Engine başlatılamadı: {error}",
         "sandbox_closed_log": "[KAPANDI] Sanal alan sonlandırıldı.",
@@ -835,7 +835,7 @@ def ram_mb_exceeds_safe_headroom(selected_mb, memory_bytes=None):
 def clamp_stepper_value(raw_text, min_val, max_val, current_val):
     """Validate and clamp typed integer stepper input; returns (value, status)."""
     text = (raw_text or "").strip()
-    if not text or not text.isdigit():
+    if not text or not (text.isascii() and text.isdigit()):
         return (max(min_val, min(max_val, int(current_val))), "invalid")
     parsed = int(text)
     if parsed < min_val:
@@ -958,8 +958,27 @@ def detect_active_security_profile(
     overlayfs=False,
     experimental_sudo=False,
     clipboard_mode="off",
+    strict_seccomp=DEFAULT_PERMISSIONS.strict_seccomp,
+    identity_mask=DEFAULT_PERMISSIONS.identity_mask,
+    quarantine_export=DEFAULT_PERMISSIONS.quarantine_export,
+    landlock=DEFAULT_PERMISSIONS.landlock,
+    non_dumpable=DEFAULT_PERMISSIONS.non_dumpable,
+    pids_max=DEFAULT_PIDS_MAX,
+    disable_swap=DEFAULT_PERMISSIONS.disable_swap,
+    clipboard_max_bytes=DEFAULT_PERMISSIONS.clipboard_max_bytes,
 ):
     """Identify whether current runtime toggles match Strict, Balanced, Dev, or Custom."""
+    if (
+        bool(strict_seccomp) != DEFAULT_PERMISSIONS.strict_seccomp
+        or bool(identity_mask) != DEFAULT_PERMISSIONS.identity_mask
+        or bool(quarantine_export) != DEFAULT_PERMISSIONS.quarantine_export
+        or bool(landlock) != DEFAULT_PERMISSIONS.landlock
+        or bool(non_dumpable) != DEFAULT_PERMISSIONS.non_dumpable
+        or int(pids_max) != DEFAULT_PIDS_MAX
+        or bool(disable_swap) != DEFAULT_PERMISSIONS.disable_swap
+        or int(clipboard_max_bytes) != DEFAULT_PERMISSIONS.clipboard_max_bytes
+    ):
+        return "custom"
     current = {
         "sandbox_mode": sandbox_mode,
         "seccomp": bool(seccomp),

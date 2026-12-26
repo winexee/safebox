@@ -1,3 +1,19 @@
+# SafeBox v2.6.4
+
+## Türkçe
+
+- **Güvenli `fuse-overlayfs` Takibi ve Temizliği:** `/proc/self/mountinfo` satırlarındaki sekizli kaçışlar (`\040` vb.) çözülerek boşluklu yollarda mount tespiti düzeltildi; `fuse-overlayfs` seçeneklerinde `,`, `:` ve `\` kaçışlandı; bağlanan hedefler artımlı olarak kaydedilir, başarısız ayırma sonrası kayıt korunur ve altında aktif FUSE bağlaması varken `remove_dir_all` reddedilir.
+- **Doğru Hata Raporlaması (Yanıltıcı `107` Kapatıldı):** `systemd-run` kapsamı başladıktan sonraki (`Running scope as unit:`) veya `bwrap:` öneki olmayan AppArmor kullanıcı ad alanı hataları artık yanıltıcı Cgroup / `systemd-run` (`107`) yerine gerçek çıkış koduyla raporlanır.
+- **Dış Komut Zaman Aşımları & Multi-UID `utc.tzif`:** `fuse-overlayfs`, `xlsclients`, `fusermount3`/`umount` ve `squashfuse` çağrıları kısa zaman aşımlarıyla sınırlandı; `unsquashfs` kısa zaman aşımı olmadan `SIGINT`/`SIGTERM` ile temiz kesilebilir hâle getirildi; `/run/safebox/utc.tzif` (`0700` `mock_etc` içinde `0644`) Multi-UID `UID 1000` için okunabilir yapıldı.
+- **Arayüz ve Kararlılık İyileştirmeleri:** CPU/RAM adım kutusunda ASCII dışı rakam (`²`) çökmesi giderildi, `F11`/`Esc` tam ekran kısayolları düzenleme alanları ve değiştirici tuşlar için korundu, profil geçişlerinde tüm oturum anahtarları ve `Seccomp`/`Tam ekran` tutarlılığı sağlandı, günlüklerde RAM MB hassasiyetiyle gösterildi ve CI mock betikleri sıkılaştırıldı.
+
+## English
+
+- **Hardened `fuse-overlayfs` Tracking & Cleanup:** Decodes `/proc/self/mountinfo` octal escapes (`\040`, etc.) so paths with spaces are detected accurately, escapes `,`, `:`, and `\` in `fuse-overlayfs` options, persists mountpoints incrementally, preserves stuck mount entries on partial unmount failure, and refuses `remove_dir_all` while any active sub-mount exists under `overlay-session`.
+- **Accurate Non-Cgroup Error Reporting:** Failures after `systemd-run` scope startup (`Running scope as unit:`) or AppArmor userns denials without a `bwrap:` prefix now report their real exit code instead of a misleading Cgroup / `systemd-run` (`107`) error.
+- **Bounded Helper Commands & Multi-UID `utc.tzif`:** Added bounded timeouts to `fuse-overlayfs`, `xlsclients`, `fusermount3`/`umount`, and `squashfuse`; made `unsquashfs` cleanly interruptible on `SIGINT`/`SIGTERM` without a short timeout; set `mock_etc/localtime` to `0644` (inside `0700` `mock_etc`) so non-root UIDs in Multi-UID mode can read `/run/safebox/utc.tzif`.
+- **GUI & Reliability Polish:** Fixed `ValueError` on non-ASCII Unicode digits (`²`) in CPU/RAM steppers, guarded `F11`/`Esc` fullscreen shortcuts against modifiers and focused `Gtk.Editable` widgets, kept profile/Seccomp/fullscreen controls consistent, logged RAM in MB precision, and tightened CI mock scripts.
+
 # SafeBox v2.6.3
 
 ## Türkçe

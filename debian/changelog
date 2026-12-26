@@ -1,3 +1,23 @@
+safebox (2.6.4-1) stable; urgency=medium
+
+  * Harden fuse-overlayfs mount tracking and cleanup: decode /proc/self/mountinfo
+    octal escapes (\040, etc.), escape commas/colons/backslashes in overlayfs
+    mount options, persist mounts incrementally, retain stuck mount records on
+    partial unmount failure, and refuse remove_dir_all when an active sub-mount
+    exists under overlay-session.
+  * Prevent misleading exit code 107 (Cgroup/systemd-run) reports when a
+    systemd-run scope has already started or AppArmor userns denial occurred
+    without a "bwrap:" prefix.
+  * Bound external startup/unmount helpers (fuse-overlayfs, xlsclients,
+    fusermount3/umount, squashfuse) with timeouts and make unsquashfs
+    interruptible by SIGINT/SIGTERM without adding a short timeout.
+  * Allow non-root UIDs in Multi-UID mode to read /run/safebox/utc.tzif (0644
+    inside 0700 mock_etc), harden GUI stepper Unicode digit parsing, guard F11/Esc
+    fullscreen shortcuts, keep profile/seccomp/fullscreen toggles consistent,
+    and improve CI mock fidelity.
+
+ -- Mehmet Akif Şahin <mehmetakifsahin500@gmail.com>  Sat, 26 Dec 2026 15:23:00 +0300
+
 safebox (2.6.3-1) stable; urgency=medium
 
   * Eliminate bwrap --ro-bind failures on /etc/localtime and /etc/timezone
