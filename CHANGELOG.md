@@ -1,3 +1,15 @@
+# SafeBox v2.6.3
+
+## Türkçe
+
+- **Kesin `/etc/localtime` ve `/etc/timezone` Düzeltmesi (`bwrap 0.8.0` / `fuse-overlayfs`):** `--identity-mask` açıkken `bwrap` seviyesinde `/etc/localtime` ve `/etc/timezone` üzerine artık hiç `--ro-bind` eklenmez; UTC TZif2 dosyası her zaman garanti `tmpfs` yolu `/run/safebox/utc.tzif` üzerine bağlanır, `TZ=UTC` (veya `/usr/share/zoneinfo/UTC` yoksa `TZ=:/run/safebox/utc.tzif`) D-Bus aktivasyon ortamı dahil aktarılır ve yalnızca `/etc` yazılabilir katmandaysa `guest-init` içinde `ln -sf /run/safebox/utc.tzif /etc/localtime` uygulanır. `is_safe_rootfs_bind_target` yalnızca `symlink_metadata()` ile gerçek dosya (symlink olmayan) hedefleri kabul edecek şekilde sıkılaştırıldı.
+- **`systemd-run` Günlük Etiketi:** `Running scope as unit:` başlangıç satırı artık `[MİSAFİR]` yerine `[BİLGİ]` olarak sınıflandırılır.
+
+## English
+
+- **Root-Cause `/etc/localtime` & `/etc/timezone` Fix (`bwrap 0.8.0` / `fuse-overlayfs`):** Under `--identity-mask`, `bwrap` no longer adds any direct `--ro-bind` onto `/etc/localtime` or `/etc/timezone`; the UTC TZif2 file is always bound onto tmpfs `/run/safebox/utc.tzif`, `TZ=UTC` (or `TZ=:/run/safebox/utc.tzif` when `/usr/share/zoneinfo/UTC` is absent) is propagated including D-Bus activation, and `guest-init` runs `ln -sf /run/safebox/utc.tzif /etc/localtime` only when `/etc` is writable. Tightened `is_safe_rootfs_bind_target()` to accept only real regular files via `symlink_metadata()` without following symlinks.
+- **`systemd-run` Log Classification:** `Running scope as unit:` startup messages are now classified as `[BİLGİ]` instead of `[MİSAFİR]`.
+
 # SafeBox v2.6.2
 
 ## Türkçe

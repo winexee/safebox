@@ -352,6 +352,7 @@ fn classify_stderr_line(
         }
         if [
             "Running as unit:",
+            "Running scope as unit:",
             "Finished with result:",
             "Main processes terminated with:",
             "Service runtime:",
@@ -2410,13 +2411,6 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
                 guard.log_line(&format!(
                     "[BİLGİ] Kimlik/iz maskeleme etkin (hostname={host}, TZ=UTC, LANG=C.UTF-8)."
                 ));
-                if cfg.mode == SandboxMode::Rootfs
-                    && !crate::mounts::is_safe_rootfs_bind_target(&cfg.rootfs, "etc/localtime")
-                {
-                    guard.log_line(
-                        "[BİLGİ] RootFS /etc/localtime hedefi kırık veya eksik olduğu için doğrudan bağlama atlandı; UTC saat dilimi /run/safebox/utc.tzif ve TZ=UTC ile uygulanıyor.",
-                    );
-                }
                 host
             }
             Err(e) => {
@@ -3564,6 +3558,14 @@ mod tests {
             classify_stderr_line(
                 "systemd-run",
                 "Running as unit: safebox-app.scope; invocation ID: 1234",
+                &mut in_xkb
+            ),
+            StderrLevel::Info
+        );
+        assert_eq!(
+            classify_stderr_line(
+                "systemd-run",
+                "Running scope as unit: safebox-app.scope",
                 &mut in_xkb
             ),
             StderrLevel::Info

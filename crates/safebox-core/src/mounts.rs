@@ -79,52 +79,42 @@ const ALLOWED_RESOLV_CONF_SYMLINKS: &[&str] = &[
     "/run/systemd/resolve/resolv.conf",
 ];
 
-/// Returns `true` only when `rootfs.join(rel_path)` already resolves inside `rootfs`
-/// to an existing regular file (either directly or via a non-escaping symlink chain),
-/// so `bwrap --ro-bind <host> /<rel_path>` will never fail trying to create a file
-/// through a dangling symlink or on a read-only `/etc`.
+/// Returns `true` only when `rootfs.join(rel_path)` is an existing regular file
+/// directly inside `rootfs` with no symlinks along the path or at the leaf,
+/// so a bind target can never escape `rootfs` or resolve symlinks against the host.
+#[allow(dead_code)]
 pub(crate) fn is_safe_rootfs_bind_target(rootfs: &Path, rel_path: &str) -> bool {
-    let mut current = PathBuf::from(rel_path.trim_start_matches('/'));
-    for _ in 0..8 {
-        let host_path = rootfs.join(&current);
-        let Ok(meta) = fs::symlink_metadata(&host_path) else {
+    let trimmed = rel_path.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut components = Vec::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            std::path::Component::Normal(seg) => components.push(seg),
+            std::path::Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    if components.is_empty() {
+        return false;
+    }
+    let mut current = rootfs.to_path_buf();
+    for (idx, seg) in components.iter().enumerate() {
+        current.push(seg);
+        let Ok(meta) = fs::symlink_metadata(&current) else {
             return false;
         };
-        if meta.file_type().is_file() {
-            return true;
-        }
-        if !meta.file_type().is_symlink() {
+        if meta.file_type().is_symlink() {
             return false;
         }
-        let Ok(target) = fs::read_link(&host_path) else {
-            return false;
-        };
-        let mut normalized: Vec<std::ffi::OsString> = Vec::new();
-        if target.is_absolute() {
-            // Absolute symlink inside guest resolves from `rootfs`.
-        } else if let Some(parent) = current.parent() {
-            for comp in parent.components() {
-                if let std::path::Component::Normal(seg) = comp {
-                    normalized.push(seg.to_os_string());
-                }
-            }
+        let is_last = idx + 1 == components.len();
+        if is_last {
+            return meta.file_type().is_file();
         }
-        for comp in target.components() {
-            match comp {
-                std::path::Component::RootDir | std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    if normalized.pop().is_none() {
-                        return false;
-                    }
-                }
-                std::path::Component::Normal(seg) => normalized.push(seg.to_os_string()),
-                std::path::Component::Prefix(_) => return false,
-            }
-        }
-        if normalized.is_empty() {
+        if !meta.file_type().is_dir() {
             return false;
         }
-        current = normalized.into_iter().collect();
     }
     false
 }
@@ -229,9 +219,18 @@ fn resolve_host_resolv_conf(host_root: &Path) -> Option<PathBuf> {
     allowed.then_some(resolved)
 }
 
+#[allow(dead_code)]
 pub(crate) fn build_host_mount_args(
     host_root: &Path,
     network: bool,
+) -> Result<Vec<String>, String> {
+    build_host_mount_args_with_options(host_root, network, false)
+}
+
+pub(crate) fn build_host_mount_args_with_options(
+    host_root: &Path,
+    network: bool,
+    identity_mask: bool,
 ) -> Result<Vec<String>, String> {
     let mut args = Vec::new();
     let usr = host_root.join("usr");
@@ -308,6 +307,9 @@ pub(crate) fn build_host_mount_args(
 
     for (entry, is_dir, network_only) in safe_etc_entries {
         if network_only && !network {
+            continue;
+        }
+        if identity_mask && matches!(entry, "localtime" | "timezone") {
             continue;
         }
         let source = host_root.join("etc").join(entry);
@@ -562,7 +564,11 @@ pub(crate) fn build_bwrap_args_with_options(
             }
         }
         SandboxMode::Host => {
-            args.extend(build_host_mount_args(Path::new("/"), cfg.net)?);
+            args.extend(build_host_mount_args_with_options(
+                Path::new("/"),
+                cfg.net,
+                cfg.identity_mask,
+            )?);
             let use_mock_host_files = cfg.identity_mask || guest_hostname != DEFAULT_HOSTNAME;
             for f in ["passwd", "group", "nsswitch.conf", "hostname", "hosts"] {
                 let src = if use_mock_host_files && matches!(f, "hostname" | "hosts") {
@@ -587,28 +593,6 @@ pub(crate) fn build_bwrap_args_with_options(
         &paths.etc_mock_dir.join("os-release"),
         "/etc/os-release",
     );
-    if cfg.identity_mask {
-        let can_bind_localtime = cfg.mode == SandboxMode::Host
-            || is_safe_rootfs_bind_target(&cfg.rootfs, "etc/localtime");
-        let can_bind_timezone = cfg.mode == SandboxMode::Host
-            || is_safe_rootfs_bind_target(&cfg.rootfs, "etc/timezone");
-        if can_bind_localtime {
-            push_bind(
-                &mut args,
-                "--ro-bind",
-                &paths.etc_mock_dir.join("localtime"),
-                "/etc/localtime",
-            );
-        }
-        if can_bind_timezone {
-            push_bind(
-                &mut args,
-                "--ro-bind",
-                &paths.etc_mock_dir.join("timezone"),
-                "/etc/timezone",
-            );
-        }
-    }
 
     args.extend(["--dev".into(), "/dev".into()]);
     for dev in [
@@ -2392,12 +2376,15 @@ mod tests {
         assert!(args.windows(3).any(|w| w[0] == "--ro-bind"
             && w[2] == "/run/safebox/utc.tzif"
             && w[1].ends_with("/localtime")));
-        // When rootfs has no /etc/localtime, bwrap must NOT try to create it on read-only /etc.
+        // Never bind /etc/localtime or /etc/timezone directly at bwrap level when
+        // identity_mask is active: UTC is applied via /run/safebox/utc.tzif + TZ
+        // (and symlinked into /etc/localtime by guest-init only when /etc is writable).
         assert!(!args
             .windows(3)
-            .any(|w| w[0] == "--ro-bind" && w[2] == "/etc/localtime"));
+            .any(|w| matches!(w[2].as_str(), "/etc/localtime" | "/etc/timezone")));
 
-        // Broken symlink /etc/localtime -> missing zoneinfo must also be skipped safely.
+        // Symlinks (broken or valid) must NOT be treated as safe direct bind targets;
+        // only an actual regular file inside rootfs is safe.
         use std::os::unix::fs::symlink;
         let rootfs = &cfg.rootfs;
         symlink(
@@ -2407,7 +2394,6 @@ mod tests {
         .unwrap();
         assert!(!is_safe_rootfs_bind_target(rootfs, "etc/localtime"));
 
-        // Valid symlink /etc/localtime -> ../usr/share/zoneinfo/Etc/UTC inside rootfs IS safe.
         fs::remove_file(rootfs.join("etc/localtime")).unwrap();
         fs::create_dir_all(rootfs.join("usr/share/zoneinfo/Etc")).unwrap();
         fs::write(rootfs.join("usr/share/zoneinfo/Etc/UTC"), b"TZif2").unwrap();
@@ -2417,10 +2403,10 @@ mod tests {
         )
         .unwrap();
         fs::write(rootfs.join("etc/timezone"), b"Etc/UTC\n").unwrap();
-        assert!(is_safe_rootfs_bind_target(rootfs, "etc/localtime"));
+        assert!(!is_safe_rootfs_bind_target(rootfs, "etc/localtime"));
         assert!(is_safe_rootfs_bind_target(rootfs, "etc/timezone"));
 
-        // With fuse-overlayfs /etc bind, /etc/localtime must appear AFTER the /etc --bind.
+        // Even with fuse-overlayfs /etc bind, bwrap must not directly bind /etc/localtime or /etc/timezone.
         let fuse_etc = tmp.join("overlay/etc/merged");
         fs::create_dir_all(&fuse_etc).unwrap();
         let mut writable_cfg = cfg.clone();
@@ -2436,21 +2422,102 @@ mod tests {
             &mut log,
         )
         .unwrap();
-        let etc_bind_pos = args_valid
+        assert!(args_valid
             .windows(3)
-            .position(|w| w[0] == "--bind" && w[2] == "/etc")
-            .expect("fuse-overlayfs /etc bind present");
-        let localtime_pos = args_valid
+            .any(|w| w[0] == "--bind" && w[2] == "/etc"));
+        assert!(!args_valid
             .windows(3)
-            .position(|w| w[0] == "--ro-bind" && w[2] == "/etc/localtime")
-            .expect("valid /etc/localtime bind present");
-        assert!(localtime_pos > etc_bind_pos);
+            .any(|w| matches!(w[2].as_str(), "/etc/localtime" | "/etc/timezone")));
         assert!(args_valid.windows(3).any(|w| w[0] == "--ro-bind"
-            && w[2] == "/etc/timezone"
-            && w[1].ends_with("/timezone")));
+            && w[2] == "/run/safebox/utc.tzif"
+            && w[1].ends_with("/localtime")));
         assert!(args
             .windows(3)
             .any(|w| w == ["--setenv", "SAFEBOX_LANG", "C.UTF-8"]));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rootfs_absolute_localtime_symlink_is_never_bound_by_bwrap() {
+        use std::os::unix::fs::symlink;
+
+        let tmp =
+            std::env::temp_dir().join(format!("safebox_abs_localtime_symlink_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(rootfs.join("etc")).unwrap();
+        // Absolute symlink pointing to a path that exists on the host (/usr/share/zoneinfo/Etc/UTC)
+        // while `rootfs/usr/share/zoneinfo` does NOT exist inside the guest rootfs.
+        symlink("/usr/share/zoneinfo/Etc/UTC", rootfs.join("etc/localtime")).unwrap();
+        assert!(!is_safe_rootfs_bind_target(&rootfs, "etc/localtime"));
+
+        let share_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../usr/share/safebox")
+            .canonicalize()
+            .unwrap();
+        let paths = RuntimePaths::for_test_base(&tmp);
+        let fuse_etc = tmp.join("overlay/etc/merged");
+        fs::create_dir_all(&fuse_etc).unwrap();
+        let fuse_binds = vec![(fuse_etc, "/etc".to_string())];
+
+        for (identity_mask, experimental_writable) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
+            let cfg = SandboxConfig {
+                mode: SandboxMode::Rootfs,
+                desktop: DesktopEnvironment::Xfce,
+                ram_gb: 2,
+                ram_mb: 2048,
+                cpu_cores: 2,
+                resolution: "1280x720".into(),
+                fullscreen: false,
+                share_folder: false,
+                audio: false,
+                net: false,
+                seccomp: true,
+                rootfs: rootfs.clone(),
+                share_dir: share_dir.clone(),
+                import_file: None,
+                experimental_writable,
+                experimental_sudo: false,
+                pids_max: crate::config::DEFAULT_PIDS_MAX,
+                disable_swap: true,
+                strict_seccomp: false,
+                identity_mask,
+                quarantine_export: false,
+                landlock: false,
+                non_dumpable: false,
+            };
+            let binds: &[(PathBuf, String)] = if experimental_writable {
+                &fuse_binds
+            } else {
+                &[]
+            };
+            let mut log = None;
+            let args = build_bwrap_args_with_options(
+                &cfg,
+                &paths,
+                ":14",
+                "safebox-deadbeef",
+                BwrapFeatures::default(),
+                binds,
+                &mut log,
+            )
+            .unwrap();
+            assert!(
+                !args
+                    .windows(3)
+                    .any(|w| matches!(w[2].as_str(), "/etc/localtime" | "/etc/timezone")),
+                "bwrap must never bind /etc/localtime or /etc/timezone (identity_mask={identity_mask}, writable={experimental_writable}): {args:?}"
+            );
+            if identity_mask {
+                assert!(args.windows(3).any(|w| w[0] == "--ro-bind"
+                    && w[2] == "/run/safebox/utc.tzif"
+                    && w[1].ends_with("/localtime")));
+                assert!(args.windows(3).any(|w| w == ["--setenv", "TZ", "UTC"]));
+            }
+        }
+
         let _ = fs::remove_dir_all(&tmp);
     }
 

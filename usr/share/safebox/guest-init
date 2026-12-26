@@ -659,12 +659,13 @@ printf '[Desktop Entry]\nType=Application\nName=Network\nExec=nm-applet\nHidden=
 
 # Timezone: keep a TZ passed by safebox-core; otherwise derive a safe IANA name from the guest's /etc/timezone or /etc/localtime.
 if [ "${SAFEBOX_IDENTITY_MASK:-0}" = "1" ]; then
-    export TZ=UTC
+    if [ ! -e /usr/share/zoneinfo/UTC ] && [ -r /run/safebox/utc.tzif ]; then
+        export TZ=:/run/safebox/utc.tzif
+    else
+        export TZ=UTC
+    fi
     if [ -w /etc ] && [ -r /run/safebox/utc.tzif ]; then
-        if [ ! -e /etc/localtime ]; then
-            rm -f /etc/localtime 2>/dev/null || true
-            cp /run/safebox/utc.tzif /etc/localtime 2>/dev/null || true
-        fi
+        ln -sf /run/safebox/utc.tzif /etc/localtime 2>/dev/null || true
         printf 'UTC\n' > /etc/timezone 2>/dev/null || true
     fi
 fi

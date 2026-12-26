@@ -1,3 +1,18 @@
+safebox (2.6.3-1) stable; urgency=medium
+
+  * Eliminate bwrap --ro-bind failures on /etc/localtime and /etc/timezone
+    across all RootFS variants and bwrap 0.8.0 + fuse-overlayfs: never bind
+    /etc/localtime or /etc/timezone at the bwrap level under --identity-mask
+    (always bind UTC TZif2 onto tmpfs /run/safebox/utc.tzif, export TZ=UTC
+    or TZ=:/run/safebox/utc.tzif including D-Bus activation, and symlink
+    /etc/localtime safely inside guest-init only when /etc is writable).
+  * Harden is_safe_rootfs_bind_target() to require a direct regular file via
+    symlink_metadata() without following symlinks.
+  * Classify systemd-run "Running scope as unit:" startup lines as [BİLGİ]
+    instead of [MİSAFİR].
+
+ -- Mehmet Akif Şahin <mehmetakifsahin500@gmail.com>  Sat, 26 Dec 2026 14:43:39 +0300
+
 safebox (2.6.2-1) stable; urgency=medium
 
   * Fix /etc/localtime and /etc/timezone bind-mounting under --identity-mask
