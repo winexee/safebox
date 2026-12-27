@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
-[![Release](https://img.shields.io/badge/Release-v2.7.0-brightgreen.svg)](https://github.com/winexee/safebox/releases)
+[![Release](https://img.shields.io/badge/Release-v2.7.1-brightgreen.svg)](https://github.com/winexee/safebox/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.82+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
@@ -12,7 +12,7 @@
 
 SafeBox is a **Rust** and **Bubblewrap**-based Linux desktop sandbox that provides **layered application and filesystem isolation** (defense-in-depth). It helps protect your personal files and host system directories inside a disposable session, but it is not a hypervisor or virtual machine (VM) and shares the host's Linux kernel.
 
-**v2.7.0:** Introduces a redesigned 6-page modern light theme and matching dark mode (`Overview`, `Resources & Display`, `Permissions & Sharing`, `Console & Diagnostics`, `Settings`, `About`), strictly read-only `Overview` summary rows, dynamic `/etc/os-release` host OS detection in `Target System`, an expanded background `Diagnostics` health scan (`[INFO]`, `[OK]`, `[WARN]`, `[ERROR]`), periodic sidebar update status checks (`Up to date` / `Update available` / `Offline`), and the `Flexible` profile display label (compatible with GTK 4.8.3 / Libadwaita 1.2.2). Published packages bundle the XFCE `rootfs.squashfs` image; `Host Read-Only` runs only when explicitly selected.
+**v2.7.1:** Reliability, security, and Pardus 23 / Debian 12 compatibility release resolving the `v2.7.0` audit findings: core `EPIPE` protection and CLI flag validation, FIFO/symlink-safe engine log reading, Start/Stop race and `_closing` fixes, per-session error logs and `107` classification, Libadwaita 1.2.2 dark theme `@sb_*` scoping, `Flexible`/profile flow fixes, hardened `Diagnostics`/`ram_mb` checks, and update check improvements (GTK 4.8.3 / Libadwaita 1.2.2 compatible). Published packages bundle the XFCE `rootfs.squashfs` image; `Host Read-Only` runs only when explicitly selected.
 
 > **Isolation boundary:** SafeBox provides layered application and filesystem isolation, not hardware virtualization. Guest applications share the host Linux kernel. For real malware analysis or kernel-level separation, use a hardware-virtualized VM such as QEMU/KVM.
 
@@ -144,16 +144,16 @@ Every control on the `Permissions & Sharing` page is documented below in plain t
 
 ### Prebuilt Distribution Packages (Recommended)
 
-Download the `v2.7.0` package for your distribution from [GitHub Releases (Latest)](https://github.com/winexee/safebox/releases/latest) and verify with `SHA256SUMS.txt`:
+Download the `v2.7.1` package for your distribution from [GitHub Releases (Latest)](https://github.com/winexee/safebox/releases/latest) and verify with `SHA256SUMS.txt`:
 
 | Distribution | Package | Install Command |
 |---|---|---|
-| **Debian 12 (Bookworm) / LMDE 6** | `safebox_2.7.0-1_debian12_amd64.deb` | `sudo apt install ./safebox_2.7.0-1_debian12_amd64.deb` |
-| **Pardus 23** | `safebox_2.7.0-1_pardus23_amd64.deb` | `sudo apt install ./safebox_2.7.0-1_pardus23_amd64.deb` |
-| **Debian 13 (Trixie) / Pardus 25** | `safebox_2.7.0-1_debian13_amd64.deb` | `sudo apt install ./safebox_2.7.0-1_debian13_amd64.deb` |
-| **Ubuntu 24.04+ / Mint 22+ / Pop!_OS** | `safebox_2.7.0-1_ubuntu24.04_amd64.deb` | `sudo apt install ./safebox_2.7.0-1_ubuntu24.04_amd64.deb` |
+| **Debian 12 (Bookworm) / LMDE 6** | `safebox_2.7.1-1_debian12_amd64.deb` | `sudo apt install ./safebox_2.7.1-1_debian12_amd64.deb` |
+| **Pardus 23** | `safebox_2.7.1-1_pardus23_amd64.deb` | `sudo apt install ./safebox_2.7.1-1_pardus23_amd64.deb` |
+| **Debian 13 (Trixie) / Pardus 25** | `safebox_2.7.1-1_debian13_amd64.deb` | `sudo apt install ./safebox_2.7.1-1_debian13_amd64.deb` |
+| **Ubuntu 24.04+ / Mint 22+ / Pop!_OS** | `safebox_2.7.1-1_ubuntu24.04_amd64.deb` | `sudo apt install ./safebox_2.7.1-1_ubuntu24.04_amd64.deb` |
 | **Generic Debian/Ubuntu (`glibc 2.36+`)** | `safebox_latest_amd64.deb` | `sudo apt install ./safebox_latest_amd64.deb` |
-| **Arch Linux / EndeavourOS / Manjaro / CachyOS** | `safebox-2.7.0-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./safebox-2.7.0-1-x86_64.pkg.tar.zst` |
+| **Arch Linux / EndeavourOS / Manjaro / CachyOS** | `safebox-2.7.1-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./safebox-2.7.1-1-x86_64.pkg.tar.zst` |
 
 ```bash
 curl -fLO https://github.com/winexee/safebox/releases/latest/download/safebox_latest_amd64.deb
@@ -223,7 +223,7 @@ SafeBox provides **layered application and filesystem isolation** to reduce risk
 
 ## Verification and Tests
 
-`v2.7.0` is verified with **110 Rust tests** (`81` `safebox-core` + `29` `safebox-setup`), **65 Python unit tests**, a headless GTK4/Libadwaita GUI smoke test, and version consistency validation:
+`v2.7.1` is verified with **126 Rust tests** (`82` `safebox-core` + `15` `cli_integration` + `29` `safebox-setup`), **70 Python unit tests**, a headless GTK4/Libadwaita GUI smoke test, and version consistency validation:
 
 ```bash
 python3 tests/check_version_consistency.py

@@ -1,3 +1,20 @@
+safebox (2.7.1-1) stable; urgency=medium
+
+  * Prevent EPIPE panics in safebox-core stdout/stderr logging and cleanup
+    paths, and reject flag-swallowing missing values for --rootfs, --share-dir,
+    and --import-file (exit code 108).
+  * Harden safebox-engine.log reading against FIFOs and symlinks (O_NOFOLLOW,
+    O_NONBLOCK, fstat owner/regular-file checks), fix Start/Stop launch_id
+    races, add _closing guards, and classify per-session error logs and exit
+    code 107 accurately.
+  * Scope dark/light CSS variables under @sb_* for Libadwaita 1.2.2 (Pardus 23
+    / Debian 12) compatibility, fix Flexible/custom profile flow and Pango
+    markup / _combo_value edge cases, harden Diagnostics and ram_mb checks,
+    update guest-init sudo/browser fallbacks and safebox-setup package list,
+    and improve update checks and CI/release workflows.
+
+ -- Mehmet Akif Şahin <mehmetakifsahin500@gmail.com>  Sun, 27 Dec 2026 23:15:00 +0300
+
 safebox (2.7.0-1) stable; urgency=medium
 
   * Redesign the GTK4/Libadwaita control center with a flat modern light theme
