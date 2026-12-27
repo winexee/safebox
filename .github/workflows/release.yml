@@ -160,7 +160,7 @@ jobs:
             test -x "$bin"
             max_glibc="$(objdump -T "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
             echo "$bin (${MATRIX_ID}) max GLIBC symbol: ${max_glibc:-none}"
-            if [ "$MATRIX_ID" = "debian12" ]; then
+            if [ -n "${MAX_GLIBC:-}" ]; then
               python3 - "$bin" "${max_glibc:-GLIBC_2.0}" "$MAX_GLIBC" <<'PY'
           import sys
           bin_name, sym, limit = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -195,6 +195,10 @@ jobs:
               ./usr/share/icons/hicolor/512x512/apps/safebox.png \
               ./usr/share/safebox/guest-init \
               ./usr/share/safebox/guest_landlock.py \
+              ./usr/share/safebox/safebox_gui.py \
+              ./usr/share/safebox/safebox_gui_state.py \
+              ./usr/share/safebox/safebox_diagnostics.py \
+              ./usr/share/safebox/style.css \
               ./usr/share/safebox/rootfs.squashfs; do
               printf '%s\n' "$contents" | grep -qF "$req"
             done
@@ -320,6 +324,10 @@ jobs:
           mkdir -p arch-out
           cp "$pkg_file" arch-out/
           cp packaging/arch/PKGBUILD arch-out/PKGBUILD
+          ./packaging/arch/update-checksum.sh \
+            --pkgbuild arch-out/PKGBUILD \
+            --tarball "$BUILD_DIR/safebox-${VER}.tar.gz"
+          grep -Eq "^sha256sums=\('[0-9a-f]{64}'\)$" arch-out/PKGBUILD
 
       - name: Clean install test on Arch Linux
         env:
@@ -373,9 +381,10 @@ jobs:
           name: arch-pkg
           path: dist
 
-      - name: Verify all 7 release assets and generate SHA256SUMS.txt
+      - name: Update dist/PKGBUILD with real tag archive SHA-256 and generate SHA256SUMS.txt
         env:
           VER: ${{ needs.verify-version.outputs.version }}
+          TAG: ${{ github.ref_name }}
         run: |
           required=(
             "dist/safebox_${VER}-1_debian12_amd64.deb"
@@ -392,6 +401,19 @@ jobs:
               exit 1
             fi
           done
+          tag_tarball="/tmp/safebox-${VER}-tag.tar.gz"
+          tag_url="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${TAG}.tar.gz"
+          if ! curl -fsSL --retry 3 "$tag_url" -o "$tag_tarball"; then
+            git archive --format=tar.gz --prefix="safebox-${VER}/" "${TAG}" -o "$tag_tarball"
+          fi
+          expected_tar_sha="$(sha256sum "$tag_tarball" | awk '{print $1}')"
+          ./packaging/arch/update-checksum.sh \
+            --pkgbuild dist/PKGBUILD \
+            --tarball "$tag_tarball"
+          rm -f "$tag_tarball"
+          grep -qxF "sha256sums=('${expected_tar_sha}')" dist/PKGBUILD
+          ! grep -q "SKIP" dist/PKGBUILD
+          echo "Verified dist/PKGBUILD sha256sums for ${TAG}: ${expected_tar_sha}"
           cargo metadata --no-deps --offline --locked --format-version 1 > dist/cargo-metadata.json
           ls -lh dist/
           (

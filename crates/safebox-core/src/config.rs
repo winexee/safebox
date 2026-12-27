@@ -583,7 +583,7 @@ where
             }
             "--rootfs" => {
                 i += 1;
-                if i >= raw.len() || raw[i].is_empty() {
+                if i >= raw.len() || raw[i].is_empty() || raw[i].starts_with('-') {
                     return Err(
                         "[HATA] --rootfs parametresi için bir dizin yolu gereklidir.".into(),
                     );
@@ -651,7 +651,7 @@ where
             }
             "--share-dir" => {
                 i += 1;
-                if i >= raw.len() || raw[i].is_empty() {
+                if i >= raw.len() || raw[i].is_empty() || raw[i].starts_with('-') {
                     return Err(
                         "[HATA] --share-dir parametresi için bir dizin yolu gereklidir.".into(),
                     );
@@ -660,7 +660,7 @@ where
             }
             "--import-file" => {
                 i += 1;
-                if i >= raw.len() || raw[i].is_empty() {
+                if i >= raw.len() || raw[i].is_empty() || raw[i].starts_with('-') {
                     return Err("[HATA] --import-file için bir dosya yolu gereklidir.".into());
                 }
                 import_file = Some(PathBuf::from(&raw[i]));
@@ -837,7 +837,7 @@ fn parse_status(args: &[String]) -> Result<CliAction, String> {
             "-h" | "--help" => return Ok(CliAction::Help),
             "--rootfs" => {
                 i += 1;
-                if i >= args.len() || args[i].is_empty() {
+                if i >= args.len() || args[i].is_empty() || args[i].starts_with('-') {
                     return Err(
                         "[HATA] --rootfs parametresi için bir dizin yolu gereklidir.".into(),
                     );
@@ -1136,6 +1136,10 @@ mod tests {
 
         assert!(parse_args(["--import-file"]).is_err());
         assert!(parse_args(["--import-file="]).is_err());
+        assert!(parse_args(["--import-file", "--fullscreen"]).is_err());
+        assert!(parse_args(["--rootfs", "--mode", "host"]).is_err());
+        assert!(parse_args(["--share-dir", "--landlock"]).is_err());
+        assert!(parse_args(["status", "--rootfs", "--json"]).is_err());
     }
 
     #[test]

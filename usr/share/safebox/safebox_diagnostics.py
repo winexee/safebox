@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 """Non-UI runtime diagnostics and sandbox verification runner for SafeBox."""
 
-import getpass
 import glob
 import os
+import pwd
 import shutil
 import subprocess
 
@@ -173,6 +173,18 @@ def _has_subid_entry(path, username, uid):
     return False
 
 
+def _safe_current_username(uid=None):
+    for env_key in ("LOGNAME", "USER", "LNAME", "USERNAME"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    uid_val = os.getuid() if uid is None else uid
+    try:
+        return pwd.getpwuid(uid_val).pw_name
+    except (KeyError, OSError):
+        return str(uid_val)
+
+
 def collect_host_portability_hints(
     *,
     language="tr",
@@ -187,8 +199,8 @@ def collect_host_portability_hints(
     """Return distro-specific portability/kernel hints (Ubuntu/Debian/Arch/non-systemd)."""
     lang = "en" if language == "en" else "tr"
     t = lambda key, **kw: _MESSAGES[lang][key].format(**kw)
-    user = username if username is not None else getpass.getuser()
     uid_val = os.getuid() if uid is None else uid
+    user = username if username is not None else _safe_current_username(uid_val)
     hints = []
 
     if _read_sysctl_file(os.path.join(proc_sys_kernel, "apparmor_restrict_unprivileged_userns")) == "1":
@@ -257,6 +269,9 @@ def run_diagnostics(
     on_complete_fn,
     cpu_count_fn=allowed_cpu_count,
     parse_cpu_list_fn=cpu_list_count,
+    expected_ram_mb=None,
+    cgroup_root="/sys/fs/cgroup",
+    proc_root="/proc",
 ):
     """Run console diagnostics (`test` / `test ultra`) without importing GTK."""
     lang = "en" if language == "en" else "tr"
@@ -327,14 +342,25 @@ def run_diagnostics(
         # Test 2: SafeBox-Core running check
         tests_total += 1
         try:
-            current_user = getpass.getuser()
+            current_user = _safe_current_username()
             status_data = {}
             sandbox_pid = find_pid_fn(retries=10, status_out=status_data)
 
             if sandbox_pid:
+                effective_ram_mb = (
+                    expected_ram_mb
+                    if isinstance(expected_ram_mb, int) and expected_ram_mb > 0
+                    else expected_ram_gb * 1024
+                )
                 if status_data.get("running"):
                     if isinstance(status_data.get("ram_gb"), int):
                         expected_ram_gb = status_data["ram_gb"]
+                    if isinstance(status_data.get("ram_mb"), int) and status_data["ram_mb"] > 0:
+                        effective_ram_mb = status_data["ram_mb"]
+                    elif isinstance(status_data.get("ram_gb"), int) and not (
+                        isinstance(expected_ram_mb, int) and expected_ram_mb > 0
+                    ):
+                        effective_ram_mb = status_data["ram_gb"] * 1024
                     if isinstance(status_data.get("cpu_cores"), int):
                         expected_cpu_cores = status_data["cpu_cores"]
                     if isinstance(status_data.get("net"), bool):
@@ -360,7 +386,11 @@ def run_diagnostics(
                 # Test 3: Cgroup limits
                 tests_total += 1
                 try:
-                    with open(f"/proc/{sandbox_pid}/cgroup", "r", encoding="utf-8") as cgf:
+                    with open(
+                        os.path.join(proc_root, str(sandbox_pid), "cgroup"),
+                        "r",
+                        encoding="utf-8",
+                    ) as cgf:
                         cgroup_path = cgf.read()
 
                     if "safebox-app.scope" in cgroup_path:
@@ -379,10 +409,11 @@ def run_diagnostics(
                                     line for line in cgroup_lines if line.startswith("0::")
                                 ]
                                 if v2_lines:
-                                    real_cgroup = "/sys/fs/cgroup" + v2_lines[0][3:]
+                                    real_cgroup = cgroup_root.rstrip("/") + v2_lines[0][3:]
                                 else:
                                     real_cgroup = (
-                                        "/sys/fs/cgroup/unified"
+                                        cgroup_root.rstrip("/")
+                                        + "/unified"
                                         + cgroup_lines[0].split(":", 2)[-1]
                                     )
 
@@ -392,7 +423,7 @@ def run_diagnostics(
                                 with open(f"{real_cgroup}/cpu.max", "r", encoding="utf-8") as cf:
                                     actual_cpu = cf.read().strip().split()[0]
 
-                                expected_ram = str(expected_ram_gb * 1024**3)
+                                expected_ram = str(effective_ram_mb * 1024 * 1024)
                                 host_cores = cpu_count_fn()
                                 capped_cores = min(expected_cpu_cores, host_cores)
                                 expected_cpu = str(capped_cores * 100000)

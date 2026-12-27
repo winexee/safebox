@@ -69,7 +69,7 @@ if [ "${SAFEBOX_MULTI_UID:-0}" = "1" ] && [ "${EUID:-1000}" -eq 0 ]; then
     fi
 fi
 
-if [ "${SAFEBOX_EXPERIMENTAL_SUDO:-0}" = "1" ] && [ "${EUID:-1000}" -eq 0 ] && ! command -v sudo >/dev/null 2>&1; then
+if [ "${SAFEBOX_EXPERIMENTAL_SUDO:-0}" = "1" ] && [ "${EUID:-1000}" -eq 0 ]; then
     cat > "$HOME/.local/bin/sudo" << 'SUDOEOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -759,6 +759,18 @@ for app in "${GUEST_APPS[@]}"; do
                     elif command -v epiphany >/dev/null 2>&1; then
                         replacement_exec="epiphany %u"
                         replacement_icon="web-browser"
+                    elif command -v epiphany-browser >/dev/null 2>&1; then
+                        replacement_exec="epiphany-browser %u"
+                        replacement_icon="web-browser"
+                    elif command -v chromium >/dev/null 2>&1; then
+                        replacement_exec="chromium %u"
+                        replacement_icon="chromium"
+                    elif command -v chromium-browser >/dev/null 2>&1; then
+                        replacement_exec="chromium-browser %u"
+                        replacement_icon="chromium"
+                    elif command -v google-chrome >/dev/null 2>&1; then
+                        replacement_exec="google-chrome %u"
+                        replacement_icon="google-chrome"
                     fi
                     ;;
                 editor)
@@ -1119,6 +1131,18 @@ if [ "$selected_desktop" = "xfce" ]; then
         elif command -v epiphany >/dev/null 2>&1; then
             xfce_browser_exec="epiphany %u"
             xfce_browser_icon="web-browser"
+        elif command -v epiphany-browser >/dev/null 2>&1; then
+            xfce_browser_exec="epiphany-browser %u"
+            xfce_browser_icon="web-browser"
+        elif command -v chromium >/dev/null 2>&1; then
+            xfce_browser_exec="chromium %u"
+            xfce_browser_icon="chromium"
+        elif command -v chromium-browser >/dev/null 2>&1; then
+            xfce_browser_exec="chromium-browser %u"
+            xfce_browser_icon="chromium"
+        elif command -v google-chrome >/dev/null 2>&1; then
+            xfce_browser_exec="google-chrome %u"
+            xfce_browser_icon="google-chrome"
         fi
     fi
 

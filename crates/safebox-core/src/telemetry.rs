@@ -816,18 +816,22 @@ pub(crate) fn run_status(json: bool, rootfs: &Path) -> i32 {
     ) {
         Ok(payload) => payload,
         Err(error) => {
-            eprintln!("[ERROR] SafeBox çalışma zamanı durumu güvenli biçimde okunamadı: {error}");
+            crate::safe_eprintln!(
+                "[ERROR] SafeBox çalışma zamanı durumu güvenli biçimde okunamadı: {error}"
+            );
             return 1;
         }
     };
     let desktop_name =
         extract_json_string(&payload, "desktop").unwrap_or_else(|| "XFCE".to_string());
     if json {
-        println!("{payload}");
+        crate::safe_println!("{payload}");
     } else if let Some(pid) = extract_json_u32(&payload, "child_pid") {
-        println!("SafeBox Durumu: Çalışıyor (PID: {pid})\nMasaüstü: {desktop_name}");
+        crate::safe_println!("SafeBox Durumu: Çalışıyor (PID: {pid})\nMasaüstü: {desktop_name}");
     } else {
-        println!("SafeBox Durumu: Hazır (Çalışan oturum yok)\nMasaüstü: {desktop_name}");
+        crate::safe_println!(
+            "SafeBox Durumu: Hazır (Çalışan oturum yok)\nMasaüstü: {desktop_name}"
+        );
     }
     sys::EXIT_OK
 }

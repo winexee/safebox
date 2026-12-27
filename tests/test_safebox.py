@@ -1932,7 +1932,11 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         self.assertIn("background-color: transparent", css)
         self.assertIn("box-shadow: none", css)
         self.assertIn("popover > contents", css)
-        for theme_var in ("@window_bg_color", "@card_bg_color", "@popover_bg_color"):
+        self.assertIn("window.safebox-main:not(.light) entry", css)
+        self.assertNotIn("@define-color window_bg_color", css)
+        self.assertNotIn("@define-color card_bg_color", css)
+        self.assertNotIn("@define-color popover_bg_color", css)
+        for theme_var in ("@sb_window_bg", "@sb_card_bg", "@sb_popover_bg"):
             self.assertIn(theme_var, css)
         self.assertFalse(safebox_gui_state.DEFAULT_PERMISSIONS.network)
         self.assertFalse(safebox_gui_state.DEFAULT_PERMISSIONS.audio)
@@ -2705,6 +2709,350 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
         self.assertEqual(safebox_gui.compare_versions("2.6.4", "2.5.9"), "up_to_date")
         self.assertEqual(safebox_gui.compare_versions("v2.6.4", "v2.6.10"), "outdated")
         self.assertEqual(safebox_gui.compare_versions("2.6.4", "bad"), "unknown")
+
+    def test_engine_log_rejects_fifo_without_blocking_and_rejects_symlink(self):
+        with tempfile.TemporaryDirectory() as td:
+            fifo_path = os.path.join(td, "engine.fifo")
+            os.mkfifo(fifo_path)
+            lines, err = safebox_gui.read_recent_engine_log(fifo_path)
+            self.assertEqual(lines, [])
+            self.assertIsNotNone(err)
+
+            secret_path = os.path.join(td, "secret.txt")
+            with open(secret_path, "w", encoding="utf-8") as fh:
+                fh.write("=== [session] ===\n[ERROR] SECRET_DATA_MUST_NOT_LEAK\n")
+            sym_path = os.path.join(td, "engine_symlink.log")
+            os.symlink(secret_path, sym_path)
+            sym_lines, sym_err = safebox_gui.read_recent_engine_log(sym_path)
+            self.assertEqual(sym_lines, [])
+            self.assertIsNotNone(sym_err)
+            self.assertNotIn("SECRET_DATA_MUST_NOT_LEAK", "\n".join(sym_lines))
+
+    def test_start_stop_launch_id_race_closing_guards_and_107_classification(self):
+        # 1. Exit 107 classification keeps systemd-run user bus failure as cgroup error.
+        self.assertFalse(
+            safebox_gui.is_non_cgroup_exit_107(
+                [
+                    "[HATA] systemd-run: Failed to connect to bus: No medium found",
+                    "[HATA] Güvenlik politikası (Cgroup/systemd-run) uygulanamadığı için başlatma iptal edildi.",
+                ]
+            )
+        )
+        self.assertTrue(
+            safebox_gui.is_non_cgroup_exit_107(
+                ["[HATA] bwrap: setting up uid map: Permission denied"]
+            )
+        )
+        self.assertTrue(
+            safebox_gui.is_non_cgroup_exit_107(
+                ["[ERROR] System D-Bus could not start."]
+            )
+        )
+
+        # 2. Stale launch_id and _closing guards must not clobber active session or touch widgets.
+        gui = safebox_gui.SafeBoxGUI.__new__(safebox_gui.SafeBoxGUI)
+        gui.language = "tr"
+        gui._closing = False
+        gui._launch_id = 2
+        gui._busy_starting = True
+        gui._busy_stopping = False
+        gui._sandbox_proc = "active-proc-2"
+        gui.btn_start = mock.Mock()
+        gui.append_log = mock.Mock()
+        gui.refresh_status = mock.Mock()
+
+        # Stale finish from launch #1 is ignored while launch #2 is active.
+        self.assertFalse(gui.on_sandbox_finished(1, launch_id=1))
+        self.assertTrue(gui._busy_starting)
+        self.assertEqual(gui._sandbox_proc, "active-proc-2")
+        gui.btn_start.set_sensitive.assert_not_called()
+
+        # Stale _finish_stop_sandbox from launch #1 does not clear launch #2 state.
+        gui._busy_stopping = True
+        gui._finish_stop_sandbox(0, "", "", stop_launch_id=1)
+        self.assertFalse(gui._busy_stopping)
+        self.assertTrue(gui._busy_starting)
+        self.assertEqual(gui._sandbox_proc, "active-proc-2")
+
+        # Per-session captured output isolates error dialog from stale safebox-engine.log.
+        dialogs = []
+        gui._show_sandbox_error_dialog = lambda rc, lines: dialogs.append((rc, list(lines)))
+        gui._active_finish_capture = {
+            "lines": ["[HATA] Bilinmeyen seçenek: --bad-flag"],
+            "error": None,
+        }
+        with tempfile.TemporaryDirectory() as fake_home:
+            stale_log = os.path.join(
+                fake_home, ".local", "share", "safebox", "safebox-engine.log"
+            )
+            os.makedirs(os.path.dirname(stale_log))
+            with open(stale_log, "w", encoding="utf-8") as fh:
+                fh.write("=== [old] ===\n[HATA] STALE_OLD_SESSION_ERROR\n")
+            with mock.patch.dict(os.environ, {"HOME": fake_home}):
+                gui.on_sandbox_finished(108, launch_id=2)
+        self.assertEqual(len(dialogs), 1)
+        self.assertEqual(dialogs[0][0], 108)
+        self.assertIn("Bilinmeyen seçenek", "\n".join(dialogs[0][1]))
+        self.assertNotIn("STALE_OLD_SESSION_ERROR", "\n".join(dialogs[0][1]))
+        gui._active_finish_capture = None
+
+        # _closing=True suppresses all post-close idle callbacks cleanly.
+        gui._closing = True
+        dialogs.clear()
+        self.assertFalse(gui.on_sandbox_finished(1, launch_id=2))
+        self.assertFalse(gui._finish_stop_sandbox(1, "", "err"))
+        self.assertFalse(gui._finish_rootfs_install(1))
+        self.assertEqual(dialogs, [])
+
+    def test_combo_value_invalid_list_position_and_profile_ux(self):
+        from types import SimpleNamespace
+
+        gui = safebox_gui.SafeBoxGUI.__new__(safebox_gui.SafeBoxGUI)
+        gui.Gtk = SimpleNamespace(INVALID_LIST_POSITION=4294967295)
+
+        class _Model:
+            def __init__(self, items):
+                self._items = items
+
+            def get_n_items(self):
+                return len(self._items)
+
+            def get_string(self, idx):
+                return self._items[idx]
+
+        class _Row:
+            def __init__(self, model, selected):
+                self._model = model
+                self._selected = selected
+
+            def get_model(self):
+                return self._model
+
+            def get_selected(self):
+                return self._selected
+
+        self.assertIsNone(gui._combo_value(None))
+        self.assertIsNone(gui._combo_value(_Row(None, 4294967295)))
+        self.assertIsNone(gui._combo_value(_Row(_Model([]), 4294967295)))
+        self.assertIsNone(gui._combo_value(_Row(_Model(["800x600"]), 5)))
+        self.assertEqual(gui._combo_value(_Row(_Model(["800x600", "1024x768"]), 1)), "1024x768")
+
+        # Verify updated profile navigation text and Flexible/Esnek pids label.
+        self.assertIn(
+            "İzinler ve Paylaşım",
+            safebox_gui_state.translate("tr", "profile_required_body"),
+        )
+        self.assertIn(
+            "Permissions & Sharing",
+            safebox_gui_state.translate("en", "profile_required_body"),
+        )
+        self.assertIn("Esnek", safebox_gui_state.translate("tr", "pids_limit_2048"))
+        self.assertIn("Flexible", safebox_gui_state.translate("en", "pids_limit_2048"))
+
+        # Verify clicking an active segmented profile button (reached via toggle match) stays checked.
+        class _ToggleBtn:
+            def __init__(self, active):
+                self._active = active
+
+            def get_active(self):
+                return self._active
+
+            def set_active(self, val):
+                self._active = bool(val)
+
+        gui._updating_settings = False
+        gui.selected_profile = "balanced"
+        gui.active_profile_name = "dev"
+        dev_btn = _ToggleBtn(False)  # Gtk.ToggleButton flipped True -> False on click
+        gui._on_profile_button_toggled(dev_btn, "dev")
+        self.assertTrue(dev_btn.get_active())
+
+    def test_update_check_large_json_http_errors_and_noninteractive_git(self):
+        import http.client
+        import io
+        import urllib.error
+
+        # 1. Large (>64 KiB) valid GitHub Release JSON is parsed without truncation.
+        padding = "A" * (120 * 1024)
+        large_payload = json.dumps({"tag_name": "v2.8.0", "body": padding}).encode("utf-8")
+
+        class _FakeResp:
+            status = 200
+
+            def __init__(self, raw):
+                self._buf = io.BytesIO(raw)
+
+            def read(self, n=-1):
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch.object(
+            safebox_gui.urllib.request, "urlopen", return_value=_FakeResp(large_payload)
+        ):
+            ver, err_kind = safebox_gui.fetch_latest_release_info(repo_dir="/nonexistent")
+        self.assertEqual((ver, err_kind), ("2.8.0", None))
+
+        # 2. HTTP 403 rate-limit and HTTPException yield 'check_failed', while URLError yields 'offline'.
+        http_403 = urllib.error.HTTPError(
+            safebox_gui._GITHUB_RELEASES_API_URL, 403, "rate limit", {}, None
+        )
+        with mock.patch.object(
+            safebox_gui.urllib.request, "urlopen", side_effect=http_403
+        ):
+            self.assertEqual(
+                safebox_gui.fetch_latest_release_info(repo_dir="/nonexistent"),
+                (None, "check_failed"),
+            )
+
+        with mock.patch.object(
+            safebox_gui.urllib.request,
+            "urlopen",
+            side_effect=http.client.BadStatusLine("bad"),
+        ):
+            self.assertEqual(
+                safebox_gui.fetch_latest_release_info(repo_dir="/nonexistent"),
+                (None, "check_failed"),
+            )
+
+        with mock.patch.object(
+            safebox_gui.urllib.request,
+            "urlopen",
+            side_effect=urllib.error.URLError("network unreachable"),
+        ):
+            self.assertEqual(
+                safebox_gui.fetch_latest_release_info(repo_dir="/nonexistent"),
+                (None, "offline"),
+            )
+
+        # 3. git ls-remote fallback enforces non-interactive env and stdin=DEVNULL.
+        with tempfile.TemporaryDirectory() as fake_repo:
+            os.makedirs(os.path.join(fake_repo, ".git"))
+            git_out = subprocess.CompletedProcess(
+                args=["git"],
+                returncode=0,
+                stdout="deadbeef\trefs/tags/v2.7.5\n",
+                stderr="",
+            )
+            with mock.patch.object(
+                safebox_gui.urllib.request, "urlopen", side_effect=http_403
+            ):
+                with mock.patch.object(
+                    safebox_gui.subprocess, "run", return_value=git_out
+                ) as run_mock:
+                    ver_git, err_git = safebox_gui.fetch_latest_release_info(
+                        repo_dir=fake_repo
+                    )
+            self.assertEqual((ver_git, err_git), ("2.7.5", None))
+            call_kwargs = run_mock.call_args.kwargs
+            self.assertIs(call_kwargs["stdin"], subprocess.DEVNULL)
+            self.assertEqual(call_kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+            self.assertIn("BatchMode=yes", call_kwargs["env"]["GIT_SSH_COMMAND"])
+
+        # 4. Sidebar footer distinguishes 'check_failed' vs 'offline'.
+        class _Footer:
+            text = ""
+            tooltip = None
+
+            def set_text(self, val):
+                self.text = val
+
+            def set_tooltip_text(self, val):
+                self.tooltip = val
+
+        gui = safebox_gui.SafeBoxGUI.__new__(safebox_gui.SafeBoxGUI)
+        gui.version = "2.7.0"
+        gui.language = "tr"
+        gui._closing = False
+        gui.sidebar_footer = _Footer()
+        gui._apply_update_check_result(None, "check_failed")
+        self.assertEqual(gui._update_status, "check_failed")
+        self.assertIn("Kontrol edilemedi", gui.sidebar_footer.text)
+        gui._apply_update_check_result(None, "offline")
+        self.assertEqual(gui._update_status, "offline")
+        self.assertIn("Çevrimdışı", gui.sidebar_footer.text)
+
+    def test_diagnostics_ram_mb_1536_and_corrupt_rootfs_detection(self):
+        import safebox_diagnostics
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Corrupt RootFS directory with usr/ but status_data["rootfs_ok"] == False must warn, not OK.
+            corrupt_rf = os.path.join(td, "corrupt_rootfs")
+            os.makedirs(os.path.join(corrupt_rf, "usr"))
+            lines, _ok, warn_cnt, _err, _fix = safebox_gui.collect_health_diagnostics(
+                gui_version=safebox_gui_state.get_app_version(),
+                language="tr",
+                status_data={"rootfs_ok": False, "rootfs_path": corrupt_rf},
+                settings_path=os.path.join(td, "no_settings.json"),
+                engine_log_path=os.path.join(td, "no_engine.log"),
+            )
+            joined_health = "\n".join(msg for msg, _ in lines)
+            self.assertGreaterEqual(warn_cnt, 1)
+            self.assertNotIn(f"[OK] RootFS dizini mevcut: {corrupt_rf}", joined_health)
+            self.assertIn("eksik veya bozuk", joined_health)
+
+            # 2. test ultra with 1536 MB RAM matches memory.max == 1536 * 1024 * 1024 (1610612736).
+            fake_proc = os.path.join(td, "proc")
+            fake_cg = os.path.join(td, "cgroup")
+            pid = "99999"
+            os.makedirs(os.path.join(fake_proc, pid))
+            scope_rel = "user.slice/safebox-app.scope"
+            os.makedirs(os.path.join(fake_cg, scope_rel))
+            with open(os.path.join(fake_proc, pid, "cgroup"), "w", encoding="utf-8") as fh:
+                fh.write(f"0::/{scope_rel}\n")
+            with open(
+                os.path.join(fake_cg, scope_rel, "memory.max"), "w", encoding="utf-8"
+            ) as fh:
+                fh.write(str(1536 * 1024 * 1024) + "\n")
+            with open(
+                os.path.join(fake_cg, scope_rel, "cpu.max"), "w", encoding="utf-8"
+            ) as fh:
+                fh.write("200000 100000\n")
+
+            diag_logs = []
+            safebox_diagnostics.run_diagnostics(
+                is_ultra=True,
+                expected_ram_gb=2,
+                expected_ram_mb=1536,
+                expected_cpu_cores=2,
+                net_shared=False,
+                seccomp_enabled=True,
+                sandbox_mode="host",
+                language="tr",
+                query_status_fn=lambda: {
+                    "running": True,
+                    "mode": "host",
+                    "ram_gb": 2,
+                    "ram_mb": 1536,
+                    "cpu_cores": 2,
+                    "host_mode_ok": True,
+                    "host_mode_missing": [],
+                },
+                find_pid_fn=lambda retries=1, status_out=None: (
+                    status_out.update(
+                        {
+                            "running": True,
+                            "mode": "host",
+                            "ram_gb": 2,
+                            "ram_mb": 1536,
+                            "cpu_cores": 2,
+                        }
+                    )
+                    or pid
+                ),
+                log_fn=diag_logs.append,
+                on_complete_fn=lambda: None,
+                cpu_count_fn=lambda: 4,
+                cgroup_root=fake_cg,
+                proc_root=fake_proc,
+            )
+            joined_ultra = "\n".join(diag_logs)
+            self.assertIn("Cgroup RAM: Seçilen değer uygulandı (memory.max=1610612736)", joined_ultra)
+            self.assertNotIn("Cgroup RAM: HATALI!", joined_ultra)
 
 
 if __name__ == "__main__":

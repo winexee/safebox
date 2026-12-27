@@ -48,7 +48,7 @@ optdepends=(
 )
 makedepends=('rust' 'cargo')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/winexee/safebox/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('017c7c22b87d8d54cb44f4be99f5f1341e614ed1f4ff29bfc8d20db7928f4fda')
+sha256sums=('a3eeca1a54f0bfbe584ec3aab38e982e9bb3df6ba0b8c616cfc6d05875f1b07c')
 
 build() {
   cd "$srcdir/$pkgname-$pkgver"

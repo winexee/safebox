@@ -20,7 +20,7 @@ use lifecycle::{
 use telemetry::run_status;
 
 fn print_help() {
-    println!(
+    safe_println!(
         "SafeBox Engine v{VERSION}\n\
          Kullanım:\n\
          \x20 safebox-core [SEÇENEKLER] [RAM_GB] [CPU_CORES] [RESOLUTION] [SHARE] [AUDIO] [NET] [SECCOMP]\n\
@@ -57,7 +57,7 @@ fn main() {
             sys::EXIT_OK
         }
         Ok(CliAction::Version) => {
-            println!("safebox-core {VERSION}");
+            safe_println!("safebox-core {VERSION}");
             sys::EXIT_OK
         }
         Ok(CliAction::Status { json, rootfs }) => run_status(json, &rootfs),
@@ -79,8 +79,8 @@ fn main() {
         Err(err_msg) => {
             let paths = RuntimePaths::from_env();
             if let Err(dir_err) = ensure_runtime_dirs(&paths) {
-                eprintln!("{err_msg}");
-                eprintln!("[HATA] Çalışma dizinleri hazırlanamadı: {dir_err}");
+                safe_eprintln!("{err_msg}");
+                safe_eprintln!("[HATA] Çalışma dizinleri hazırlanamadı: {dir_err}");
             } else {
                 log_early_error(&paths.engine_log, &err_msg);
             }

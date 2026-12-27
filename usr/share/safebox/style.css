@@ -1,34 +1,17 @@
-/* SafeBox Modern Arayüz Light Design System (GTK 4.8.3 / Libadwaita 1.2.2 compatible) */
-
-@define-color window_bg_color #F3F5F8;
-@define-color window_fg_color #1B2430;
-@define-color view_bg_color #F6F8FA;
-@define-color view_fg_color #1B2430;
-@define-color headerbar_bg_color #F3F5F8;
-@define-color headerbar_fg_color #1B2430;
-@define-color headerbar_border_color #DFE4EC;
-@define-color card_bg_color #FFFFFF;
-@define-color card_fg_color #1B2430;
-@define-color popover_bg_color #FFFFFF;
-@define-color popover_fg_color #1B2430;
-@define-color borders #DFE4EC;
-@define-color accent_bg_color #0067C0;
-@define-color accent_fg_color #FFFFFF;
-@define-color accent_color #0067C0;
-@define-color success_color #1E8E3E;
-@define-color warning_color #B25E09;
-@define-color error_color #C5221F;
+/* SafeBox Modern Arayüz Light/Dark Design System (GTK 4.8.3 / Libadwaita 1.2.2 compatible) */
 
 @define-color sb_window_bg #F3F5F8;
 @define-color sb_sidebar_bg #EBEEF3;
 @define-color sb_nav_active_bg #E3ECF7;
 @define-color sb_card_bg #FFFFFF;
+@define-color sb_popover_bg #FFFFFF;
 @define-color sb_border #DFE4EC;
 @define-color sb_outline_border #CFD6E0;
 @define-color sb_text #1B2430;
 @define-color sb_heading #111827;
 @define-color sb_muted #5A6577;
 @define-color sb_accent #0067C0;
+@define-color sb_accent_fg #FFFFFF;
 @define-color sb_accent_hover #005A9E;
 @define-color sb_accent_soft #E3ECF7;
 @define-color sb_console_bg #F6F8FA;
@@ -41,8 +24,8 @@
 /* Base window and typography */
 window.safebox-main,
 window.safebox-main.background {
-    background-color: @window_bg_color;
-    color: @window_fg_color;
+    background-color: @sb_window_bg;
+    color: @sb_text;
     font-family: "Inter", "Cantarell", "Noto Sans", sans-serif;
 }
 
@@ -53,11 +36,9 @@ window.safebox-main headerbar {
     box-shadow: none;
 }
 
-/* Popover transparency fix for GTK4/Adw 1.2 */
+/* Popover transparency fix scoped to SafeBox main window for GTK4/Adw 1.2 */
 window.safebox-main popover,
-window.safebox-main popover.background,
-popover,
-popover.background {
+window.safebox-main popover.background {
     background: transparent;
     background-color: transparent;
     box-shadow: none;
@@ -65,8 +46,8 @@ popover.background {
 
 window.safebox-main popover > contents,
 window.safebox-main popover.background > contents {
-    background-color: @popover_bg_color;
-    color: @popover_fg_color;
+    background-color: @sb_popover_bg;
+    color: @sb_text;
     border: 1px solid @sb_border;
     border-radius: 8px;
     box-shadow: none;
@@ -74,7 +55,7 @@ window.safebox-main popover.background > contents {
 
 window.safebox-main popover > arrow,
 window.safebox-main popover.background > arrow {
-    background-color: @popover_bg_color;
+    background-color: @sb_popover_bg;
 }
 
 /* Sidebar */
@@ -159,16 +140,16 @@ window.safebox-main popover.background > arrow {
 
 /* Flat cards & PreferencesGroups */
 .sb-card {
-    background-color: @card_bg_color;
-    color: @card_fg_color;
+    background-color: @sb_card_bg;
+    color: @sb_text;
     border: 1px solid @sb_border;
     border-radius: 8px;
     padding: 14px 16px;
 }
 
 .sb-card-list {
-    background-color: @card_bg_color;
-    color: @card_fg_color;
+    background-color: @sb_card_bg;
+    color: @sb_text;
     border: 1px solid @sb_border;
     border-radius: 8px;
 }
@@ -203,8 +184,8 @@ window.safebox-main list.boxed-list {
 }
 
 window.safebox-main list.boxed-list > row {
-    background-color: @card_bg_color;
-    color: @card_fg_color;
+    background-color: @sb_card_bg;
+    color: @sb_text;
     border: 1px solid @sb_border;
     border-radius: 8px;
     margin-bottom: 8px;
@@ -268,7 +249,7 @@ window.safebox-main list.boxed-list > row:last-child {
 /* Buttons */
 window.safebox-main button.suggested-action {
     background-color: @sb_accent;
-    color: @accent_fg_color;
+    color: @sb_accent_fg;
     border: 1px solid @sb_accent;
     border-radius: 6px;
     padding: 7px 16px;
@@ -298,7 +279,7 @@ window.safebox-main button.destructive-action:hover {
 
 window.safebox-main button.sb-outline,
 window.safebox-main linkbutton.sb-outline {
-    background-color: @card_bg_color;
+    background-color: @sb_card_bg;
     color: @sb_text;
     border: 1px solid @sb_outline_border;
     border-radius: 6px;
@@ -314,7 +295,7 @@ window.safebox-main linkbutton.sb-outline:hover {
 
 /* Segmented profile toggle group */
 .sb-profile-segment > button {
-    background-color: @card_bg_color;
+    background-color: @sb_card_bg;
     color: @sb_text;
     border: 1px solid @sb_outline_border;
     padding: 6px 14px;
@@ -328,7 +309,7 @@ window.safebox-main linkbutton.sb-outline:hover {
 
 .sb-profile-segment > button:checked {
     background-color: @sb_accent;
-    color: @accent_fg_color;
+    color: @sb_accent_fg;
     border-color: @sb_accent;
     font-weight: 600;
 }
@@ -338,12 +319,19 @@ window.safebox-main switch:checked {
     background-color: @sb_accent;
 }
 
-/* Steppers */
+/* Entries & Steppers */
+window.safebox-main entry {
+    background-color: @sb_card_bg;
+    color: @sb_text;
+    border: 1px solid @sb_outline_border;
+    box-shadow: none;
+}
+
 .stepper-box button {
     min-width: 32px;
     padding-left: 8px;
     padding-right: 8px;
-    background-color: @card_bg_color;
+    background-color: @sb_card_bg;
     border: 1px solid @sb_outline_border;
     box-shadow: none;
 }
@@ -354,7 +342,7 @@ window.safebox-main switch:checked {
 
 .stepper-box entry {
     min-width: 48px;
-    background-color: @card_bg_color;
+    background-color: @sb_card_bg;
     border: 1px solid @sb_outline_border;
     box-shadow: none;
 }
@@ -448,6 +436,12 @@ window.safebox-main:not(.light) list.boxed-list > row {
 
 window.safebox-main:not(.light) .sb-card-list > row {
     border-bottom-color: #373E47;
+}
+
+window.safebox-main:not(.light) entry {
+    background-color: #161B22;
+    color: #E6EDF3;
+    border-color: #444C56;
 }
 
 window.safebox-main:not(.light) button.sb-outline,

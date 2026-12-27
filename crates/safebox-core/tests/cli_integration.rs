@@ -171,6 +171,10 @@ fn cli_help_version_and_invalid_inputs() {
         vec!["4", "2", "1366x768", "2", "1", "1", "1"],
         vec!["4", "2", "1366x768", "1", "1", "1", "9"],
         vec!["--unknown-flag"],
+        vec!["status", "--rootfs", "--json"],
+        vec!["--rootfs", "--fullscreen"],
+        vec!["--share-dir", "--landlock"],
+        vec!["--import-file", "--fullscreen"],
     ] {
         let out = Command::new(&bin)
             .args(&bad_args)
@@ -226,6 +230,31 @@ fn cli_help_version_and_invalid_inputs() {
     let status_json = String::from_utf8_lossy(&status_out.stdout);
     assert!(status_json.contains("\"running\": false"));
     assert!(status_json.contains("\"rootfs_ok\": false"));
+
+    // Closed stdout/stderr pipe (EPIPE) must never panic --help, --version, status --json, or stop.
+    for epipe_args in [
+        &["--help"][..],
+        &["--version"][..],
+        &["status", "--json"][..],
+        &["stop"][..],
+    ] {
+        let mut child = Command::new(&bin)
+            .args(epipe_args)
+            .env("HOME", &home)
+            .env("XDG_RUNTIME_DIR", &xdg)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        drop(child.stderr.take());
+        let st = child.wait().unwrap();
+        assert_eq!(
+            st.code(),
+            Some(0),
+            "closed pipe must exit 0 without panic for {epipe_args:?}, got {st:?}"
+        );
+    }
 
     let _ = fs::remove_dir_all(&tmp);
 }

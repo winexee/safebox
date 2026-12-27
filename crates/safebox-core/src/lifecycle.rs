@@ -75,11 +75,11 @@ impl EngineLog {
 
     pub(crate) fn line(&mut self, msg: &str) {
         if is_error_message(msg) {
-            eprintln!("{msg}");
+            crate::safe_eprintln!("{msg}");
         }
         if let Err(err) = writeln!(self.file, "{msg}").and_then(|()| self.file.flush()) {
             if !self.write_error_reported {
-                eprintln!("[HATA] Günlük dosyasına yazılamadı: {err}");
+                crate::safe_eprintln!("[HATA] Günlük dosyasına yazılamadı: {err}");
                 self.write_error_reported = true;
             }
         }
@@ -99,12 +99,12 @@ pub(crate) fn log_early_error(path: &Path, msg: &str) {
         Ok(mut log) => {
             log.line(msg);
             if !is_error_message(msg) {
-                eprintln!("{msg}");
+                crate::safe_eprintln!("{msg}");
             }
         }
         Err(err) => {
-            eprintln!("{msg}");
-            eprintln!(
+            crate::safe_eprintln!("{msg}");
+            crate::safe_eprintln!(
                 "[HATA] Günlük dosyası güvenli biçimde açılamadı ({}): {err}",
                 path.display()
             );
@@ -517,7 +517,7 @@ where
                 Ok(line) => line,
                 Err(error) => {
                     let msg = format!("[HATA] {component} stderr could not be read: {error}");
-                    eprintln!("{msg}");
+                    crate::safe_eprintln!("{msg}");
                     if let Some(file) = log_file.as_mut() {
                         let _ = writeln!(file, "{msg}");
                         let _ = file.flush();
@@ -559,9 +559,9 @@ where
                 format!("{} {component}: {body}", level.tag())
             };
             if level == StderrLevel::Error {
-                eprintln!("{diagnostic}");
+                crate::safe_eprintln!("{diagnostic}");
             } else {
-                println!("{diagnostic}");
+                crate::safe_println!("{diagnostic}");
             }
             if let Some(file) = log_file.as_mut() {
                 let _ = writeln!(file, "{diagnostic}");
@@ -574,7 +574,7 @@ where
                 nested_userns_explained = true;
                 let note =
                     "[BİLGİ] Güvenlik gereği içerideki uygulamanın iç içe ad alanı açması engellendi.";
-                println!("{note}");
+                crate::safe_println!("{note}");
                 if let Some(file) = log_file.as_mut() {
                     let _ = writeln!(file, "{note}");
                     let _ = file.flush();
@@ -627,9 +627,9 @@ impl RuntimeGuard {
                 Ok(mut fallback) => fallback.line(msg),
                 Err(err) => {
                     if is_error_message(msg) {
-                        eprintln!("{msg}");
+                        crate::safe_eprintln!("{msg}");
                     }
-                    eprintln!(
+                    crate::safe_eprintln!(
                         "[HATA] Günlük dosyası güvenli biçimde açılamadı ({}): {err}",
                         self.paths.engine_log.display()
                     );
@@ -719,7 +719,7 @@ impl RuntimeGuard {
                             "[BİLGİ] Karantina aktarımı tamamlandı: {} dosya ({} B, 0600/non-exec) -> {dest_display}",
                             summary.exported_files, summary.exported_bytes
                         );
-                        println!("{msg}");
+                        crate::safe_println!("{msg}");
                         self.log_line(&msg);
                     }
                     if summary.rejections.total() > 0 {
@@ -728,7 +728,7 @@ impl RuntimeGuard {
                             summary.rejections.total(),
                             summary.rejections.summary_str()
                         );
-                        eprintln!("{msg}");
+                        crate::safe_eprintln!("{msg}");
                         self.log_line(&msg);
                     }
                     if summary.cleanup_warnings > 0 {
@@ -835,7 +835,7 @@ pub(crate) fn ensure_runtime_dirs(paths: &RuntimePaths) -> Result<(), String> {
 fn exec_bwrap_direct(bwrap_json: &Path, seccomp_bpf: Option<&Path>, cmd: &[String]) -> i32 {
     if let Some(parent) = bwrap_json.parent().filter(|p| !p.as_os_str().is_empty()) {
         if let Err(e) = sys::ensure_secure_dir(parent) {
-            eprintln!(
+            crate::safe_eprintln!(
                 "[HATA] bwrap çalışma zamanı dizini güvenli değil ({}): {e}",
                 parent.display()
             );
@@ -845,7 +845,7 @@ fn exec_bwrap_direct(bwrap_json: &Path, seccomp_bpf: Option<&Path>, cmd: &[Strin
     let json_file = match sys::open_secure_write_truncate(bwrap_json) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!(
+            crate::safe_eprintln!(
                 "[HATA] bwrap json dosyası açılamadı ({}): {e}",
                 bwrap_json.display()
             );
@@ -856,7 +856,7 @@ fn exec_bwrap_direct(bwrap_json: &Path, seccomp_bpf: Option<&Path>, cmd: &[Strin
     let high_json = match sys::dup_high_fd(json_file.as_raw_fd()) {
         Ok(fd) => fd,
         Err(e) => {
-            eprintln!("[HATA] FD 8 çoğaltılamadı: {e}");
+            crate::safe_eprintln!("[HATA] FD 8 çoğaltılamadı: {e}");
             return 1;
         }
     };
@@ -866,7 +866,7 @@ fn exec_bwrap_direct(bwrap_json: &Path, seccomp_bpf: Option<&Path>, cmd: &[Strin
         if let Some(parent) = bpf_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             if let Err(e) = sys::validate_existing_dir_for_read_for_uid(parent, sys::current_euid())
             {
-                eprintln!(
+                crate::safe_eprintln!(
                     "[HATA] Seccomp dizini güvenli değil ({}): {e}",
                     parent.display()
                 );
@@ -877,14 +877,14 @@ fn exec_bwrap_direct(bwrap_json: &Path, seccomp_bpf: Option<&Path>, cmd: &[Strin
             match sys::open_secure_read_for_uid(bpf_path, sys::current_euid(), Some(0o600)) {
                 Ok(Some(f)) => f,
                 Ok(None) => {
-                    eprintln!(
+                    crate::safe_eprintln!(
                         "[HATA] Seccomp BPF dosyası bulunamadı ({})",
                         bpf_path.display()
                     );
                     return 1;
                 }
                 Err(e) => {
-                    eprintln!(
+                    crate::safe_eprintln!(
                         "[HATA] Seccomp BPF dosyası güvenli biçimde açılamadı ({}): {e}",
                         bpf_path.display()
                     );
@@ -894,7 +894,7 @@ fn exec_bwrap_direct(bwrap_json: &Path, seccomp_bpf: Option<&Path>, cmd: &[Strin
         let fd = match sys::dup_high_fd(bpf_file.as_raw_fd()) {
             Ok(fd) => fd,
             Err(e) => {
-                eprintln!("[HATA] FD 7 çoğaltılamadı: {e}");
+                crate::safe_eprintln!("[HATA] FD 7 çoğaltılamadı: {e}");
                 return 1;
             }
         };
@@ -905,23 +905,23 @@ fn exec_bwrap_direct(bwrap_json: &Path, seccomp_bpf: Option<&Path>, cmd: &[Strin
     };
 
     if let Err(e) = sys::place_inheritable_fd(high_json, 8) {
-        eprintln!("[HATA] FD 8 yerleştirilemedi: {e}");
+        crate::safe_eprintln!("[HATA] FD 8 yerleştirilemedi: {e}");
         return 1;
     }
     if let Some(fd) = high_seccomp {
         if let Err(e) = sys::place_inheritable_fd(fd, 7) {
-            eprintln!("[HATA] FD 7 yerleştirilemedi: {e}");
+            crate::safe_eprintln!("[HATA] FD 7 yerleştirilemedi: {e}");
             return 1;
         }
     }
 
     if let Err(e) = sys::disable_core_dumps() {
-        eprintln!("[UYARI] RLIMIT_CORE=0 ayarlanamadı: {e}");
+        crate::safe_eprintln!("[UYARI] RLIMIT_CORE=0 ayarlanamadı: {e}");
     }
 
     let executable = find_in_path(&cmd[0]).unwrap_or_else(|| PathBuf::from(&cmd[0]));
     let err = Command::new(&executable).args(&cmd[1..]).exec();
-    eprintln!("[HATA] '{}' çalıştırılamadı: {err}", executable.display());
+    crate::safe_eprintln!("[HATA] '{}' çalıştırılamadı: {err}", executable.display());
     1
 }
 
@@ -1168,7 +1168,7 @@ fn try_exec_multi_uid_bwrap(
         ));
     }
 
-    eprintln!(
+    crate::safe_eprintln!(
         "[BİLGİ] Multi-UID kullanıcı ad alanı etkinleştirildi (uid/gid 0 -> host, 1..{count} -> subuid/subgid)."
     );
 
@@ -1191,16 +1191,16 @@ pub(crate) fn exec_bwrap_bridge(
             Ok(code) => return code,
             Err(MultiUidExecError::SetupFallback(reason)) => {
                 if let Some(fb) = fallback_cmd {
-                    eprintln!(
+                    crate::safe_eprintln!(
                         "[UYARI] Multi-UID kurulumu başarısız ({reason}); güvenli tek-UID sarmalayıcısına düşülüyor."
                     );
                     return exec_bwrap_direct(bwrap_json, seccomp_bpf, fb);
                 }
-                eprintln!("[HATA] Multi-UID kurulumu başarısız ({reason}).");
+                crate::safe_eprintln!("[HATA] Multi-UID kurulumu başarısız ({reason}).");
                 return 1;
             }
             Err(MultiUidExecError::FatalNoFallback(reason)) => {
-                eprintln!("[HATA] {reason}");
+                crate::safe_eprintln!("[HATA] {reason}");
                 return 1;
             }
         }
@@ -2252,7 +2252,7 @@ fn prepare_squashfs_rootfs(squashfs_path: &Path, guard: &mut RuntimeGuard) -> Re
 pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
     let paths = RuntimePaths::from_env();
     if let Err(e) = ensure_runtime_dirs(&paths) {
-        eprintln!("[HATA] Çalışma dizinleri oluşturulamadı: {e}");
+        crate::safe_eprintln!("[HATA] Çalışma dizinleri oluşturulamadı: {e}");
         return 1;
     }
 
@@ -2317,7 +2317,7 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
     guard.log = match EngineLog::open_truncate(&paths.engine_log) {
         Ok(log) => Some(log),
         Err(e) => {
-            eprintln!("[HATA] Günlük dosyası açılamadı: {e}");
+            crate::safe_eprintln!("[HATA] Günlük dosyası açılamadı: {e}");
             return 1;
         }
     };
@@ -3201,7 +3201,7 @@ fn wait_targets_exit(proc_root: &Path, targets: &[StopTarget], timeout: Duration
 
 fn kill_sandbox_scope(kill: bool) -> bool {
     let Some(systemctl) = find_in_path("systemctl") else {
-        eprintln!(
+        crate::safe_eprintln!(
             "[ERROR] systemctl not found; cannot terminate the SafeBox process scope. / systemctl bulunamadı; SafeBox süreç kapsamı sonlandırılamıyor."
         );
         return false;
@@ -3221,7 +3221,7 @@ fn kill_sandbox_scope(kill: bool) -> bool {
     {
         Ok(child) => child,
         Err(error) => {
-            eprintln!(
+            crate::safe_eprintln!(
                 "[ERROR] Could not signal safebox-app.scope with {signal}: {error} / safebox-app.scope {signal} sinyaliyle işaretlenemedi: {error}"
             );
             return false;
@@ -3230,7 +3230,7 @@ fn kill_sandbox_scope(kill: bool) -> bool {
     if !wait_child_briefly(&mut child, Duration::from_secs(2)) {
         let _ = child.kill();
         let _ = child.wait();
-        eprintln!(
+        crate::safe_eprintln!(
             "[ERROR] Timed out signaling safebox-app.scope with {signal}. / safebox-app.scope {signal} sinyali için zaman aşımı."
         );
         return false;
@@ -3247,7 +3247,7 @@ fn stop_active_sandbox_with_proc(paths: &RuntimePaths, proc_root: &Path) -> i32 
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != sys::current_euid()
             {
-                eprintln!(
+                crate::safe_eprintln!(
                     "[ERROR] Unsafe SafeBox runtime directory: {} / Güvensiz SafeBox çalışma zamanı dizini: {}",
                     paths.runtime_dir.display(),
                     paths.runtime_dir.display()
@@ -3256,11 +3256,11 @@ fn stop_active_sandbox_with_proc(paths: &RuntimePaths, proc_root: &Path) -> i32 
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            println!("No active SafeBox session. / Aktif SafeBox oturumu yok.");
+            crate::safe_println!("No active SafeBox session. / Aktif SafeBox oturumu yok.");
             return sys::EXIT_OK;
         }
         Err(e) => {
-            eprintln!(
+            crate::safe_eprintln!(
                 "[ERROR] Could not inspect SafeBox runtime directory ({}): {e}",
                 paths.runtime_dir.display()
             );
@@ -3270,7 +3270,7 @@ fn stop_active_sandbox_with_proc(paths: &RuntimePaths, proc_root: &Path) -> i32 
     let _stop_lock = match acquire_stop_lock(paths) {
         Ok(lock) => lock,
         Err(err) => {
-            eprintln!(
+            crate::safe_eprintln!(
                 "[ERROR] Could not acquire SafeBox emergency stop lock: {err} / SafeBox acil durdurma kilidi alınamadı: {err}"
             );
             return 1;
@@ -3280,7 +3280,7 @@ fn stop_active_sandbox_with_proc(paths: &RuntimePaths, proc_root: &Path) -> i32 
     let state = match sys::read_secure_to_string_if_exists(&paths.state_json) {
         Ok(opt) => opt.unwrap_or_default(),
         Err(err) => {
-            eprintln!(
+            crate::safe_eprintln!(
                 "[ERROR] Unsafe SafeBox state file ({}): {err}",
                 paths.state_json.display()
             );
@@ -3290,7 +3290,7 @@ fn stop_active_sandbox_with_proc(paths: &RuntimePaths, proc_root: &Path) -> i32 
     let bwrap = match sys::read_secure_to_string_if_exists(&paths.bwrap_json) {
         Ok(opt) => opt.unwrap_or_default(),
         Err(err) => {
-            eprintln!(
+            crate::safe_eprintln!(
                 "[ERROR] Unsafe SafeBox bwrap info file ({}): {err}",
                 paths.bwrap_json.display()
             );
@@ -3300,7 +3300,7 @@ fn stop_active_sandbox_with_proc(paths: &RuntimePaths, proc_root: &Path) -> i32 
     let pid_file_pid = match sys::read_secure_to_string_if_exists(&paths.pid_file) {
         Ok(opt) => opt.and_then(|s| s.trim().parse::<u32>().ok()),
         Err(err) => {
-            eprintln!(
+            crate::safe_eprintln!(
                 "[ERROR] Unsafe SafeBox PID file ({}): {err}",
                 paths.pid_file.display()
             );
@@ -3391,10 +3391,12 @@ fn stop_active_sandbox_with_proc(paths: &RuntimePaths, proc_root: &Path) -> i32 
             .iter()
             .any(|p| fs::symlink_metadata(p).is_ok());
         if had_stale_files {
-            eprintln!("[BİLGİ] Eski veya kimliği doğrulanamayan oturum kalıntıları temizleniyor.");
+            crate::safe_eprintln!(
+                "[BİLGİ] Eski veya kimliği doğrulanamayan oturum kalıntıları temizleniyor."
+            );
             cleanup_runtime_artifacts(paths);
         }
-        println!("No active SafeBox session. / Aktif SafeBox oturumu yok.");
+        crate::safe_println!("No active SafeBox session. / Aktif SafeBox oturumu yok.");
         return sys::EXIT_OK;
     }
 
@@ -3417,24 +3419,27 @@ fn stop_active_sandbox_with_proc(paths: &RuntimePaths, proc_root: &Path) -> i32 
 
     if !all_stopped || !live_targets.is_empty() {
         for survivor in &live_targets {
-            eprintln!(
+            crate::safe_eprintln!(
                 "[ERROR] Could not terminate {} process {}. / {} süreci {} sonlandırılamadı.",
-                survivor.executable, survivor.pid, survivor.executable, survivor.pid
+                survivor.executable,
+                survivor.pid,
+                survivor.executable,
+                survivor.pid
             );
         }
-        eprintln!(
+        crate::safe_eprintln!(
             "[ERROR] SafeBox emergency stop did not terminate every process. / SafeBox acil durdurması tüm süreçleri sonlandıramadı."
         );
         return 1;
     }
     if !terminated {
-        eprintln!(
+        crate::safe_eprintln!(
             "[ERROR] Active SafeBox processes were found, but termination could not be confirmed. / Etkin SafeBox süreçleri bulundu ancak sonlandırma doğrulanamadı."
         );
         return 1;
     }
     cleanup_runtime_artifacts(paths);
-    println!("SafeBox session stopped. / SafeBox oturumu durduruldu.");
+    crate::safe_println!("SafeBox session stopped. / SafeBox oturumu durduruldu.");
     sys::EXIT_OK
 }
 

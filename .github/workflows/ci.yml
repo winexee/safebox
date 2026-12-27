@@ -47,10 +47,9 @@ jobs:
             require_gui_smoke: "true"
             require_bwrap_unittest: "true"
           - os: ubuntu-22.04
-            # Ubuntu 22.04 ships gir1.2-adw-1 1.1.x, whereas SafeBoxGUI uses
-            # Libadwaita >= 1.4 widgets (NavigationSplitView, ToolbarView,
-            # SpinRow, SwitchRow, Breakpoint). Rust/bwrap/unit/import checks
-            # run in full; gui_smoke.py is gated honestly on Adw >= 1.4.
+            # Ubuntu 22.04 ships gir1.2-adw-1 1.1.x, whereas SafeBoxGUI targets
+            # GTK 4.8+ / Libadwaita >= 1.2 (Pardus 23 / Debian 12+). Rust/bwrap/unit
+            # checks run in full; gui_smoke.py is gated on Adw >= 1.2.
             require_gui_smoke: "false"
             require_bwrap_unittest: "false"
     steps:
@@ -206,17 +205,17 @@ jobs:
           import gi
           gi.require_version("Adw", "1")
           from gi.repository import Adw
-          print("1" if (Adw.get_major_version(), Adw.get_minor_version()) >= (1, 4) else "0")
+          print("1" if (Adw.get_major_version(), Adw.get_minor_version()) >= (1, 2) else "0")
           PY
           )"
           if [ "$adw_ok" = "1" ]; then
-            NO_AT_BRIDGE=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1280x800x24" \
+            NO_AT_BRIDGE=1 GTK_A11Y=none GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1280x800x24" \
               dbus-run-session -- python3 tests/gui_smoke.py
           elif [ "$REQUIRE_GUI_SMOKE" = "true" ]; then
-            echo "ERROR: Libadwaita >= 1.4 is required for tests/gui_smoke.py on this runner" >&2
+            echo "ERROR: Libadwaita >= 1.2 is required for tests/gui_smoke.py on this runner" >&2
             exit 1
           else
-            echo "SKIPPED: tests/gui_smoke.py requires Libadwaita >= 1.4; Ubuntu 22.04 ships 1.1.x."
+            echo "SKIPPED: tests/gui_smoke.py requires Libadwaita >= 1.2; Ubuntu 22.04 ships 1.1.x."
           fi
 
       - name: Write honest CI test summary
@@ -235,16 +234,64 @@ jobs:
               echo "- Live Bubblewrap unittest requirement: **OPTIONAL** on ${MATRIX_OS} (check step logs for any SKIPPED cases)"
             fi
             if [ "$REQ_GUI" = "true" ]; then
-              echo "- Headless GTK4/Libadwaita GUI smoke test: **REQUIRED** (Libadwaita >= 1.4)"
+              echo "- Headless GTK4/Libadwaita GUI smoke test: **REQUIRED** (Libadwaita >= 1.2)"
             else
-              echo "- Headless GTK4/Libadwaita GUI smoke test: **SKIPPED** (Ubuntu 22.04 ships Libadwaita 1.1.x < 1.4; NOT reported as PASS)"
+              echo "- Headless GTK4/Libadwaita GUI smoke test: **SKIPPED** (Ubuntu 22.04 ships Libadwaita 1.1.x < 1.2; NOT reported as PASS)"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
+  debian-bookworm-gui-smoke:
+    # Verifies GTK 4.8.3 / Libadwaita 1.2.2 compatibility (Debian 12 / Pardus 23) on every PR and push.
+    name: Debian 12 / Pardus 23 GUI Smoke (debian:bookworm, Adw 1.2)
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:bookworm
+    steps:
+      - name: Install Debian 12 GTK 4.8 and Libadwaita 1.2 packages
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            python3 \
+            python3-gi \
+            python3-gi-cairo \
+            gir1.2-gtk-4.0 \
+            gir1.2-adw-1 \
+            librsvg2-common \
+            adwaita-icon-theme \
+            gsettings-desktop-schemas \
+            dbus-x11 \
+            xvfb \
+            xauth
+
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Verify GTK 4.8+ and Libadwaita 1.2+ versions and byte-compile Python
+        run: |
+          python3 - <<'PY'
+          import gi
+          gi.require_version("Gtk", "4.0")
+          gi.require_version("Adw", "1")
+          from gi.repository import Adw, Gtk
+          adw_ver = (Adw.get_major_version(), Adw.get_minor_version())
+          assert adw_ver >= (1, 2), f"Expected Adw >= 1.2, got {adw_ver}"
+          print(f"Debian 12 container: GTK {Gtk.get_major_version()}.{Gtk.get_minor_version()}, Adw {adw_ver[0]}.{adw_ver[1]}")
+          PY
+          python3 -m py_compile \
+            usr/share/safebox/safebox_gui.py \
+            usr/share/safebox/safebox_gui_state.py \
+            usr/share/safebox/safebox_diagnostics.py \
+            tests/gui_smoke.py
+
+      - name: Run headless GTK 4.8 / Libadwaita 1.2 GUI smoke test
+        run: |
+          NO_AT_BRIDGE=1 GTK_A11Y=none GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1280x800x24" \
+            dbus-run-session -- python3 tests/gui_smoke.py
+
   debian-container:
-    # Uses Debian 13 (Trixie), which provides rustc 1.85+ (>= 1.82 MSRV) and
-    # gir1.2-adw-1 1.7+ (>= 1.4 required by SafeBoxGUI). Debian 12 (Bookworm)
-    # only ships rustc 1.63 and gir1.2-adw-1 1.2.2, which fail MSRV and GUI.
+    # Uses Debian 13 (Trixie), which provides distro rustc 1.85+ (>= 1.82 MSRV) natively.
     name: Debian (debian:trixie container)
     runs-on: ubuntu-24.04
     container:
@@ -343,7 +390,7 @@ jobs:
           gi.require_version("Adw", "1")
           from gi.repository import Adw, Gtk
           ver = (Adw.get_major_version(), Adw.get_minor_version())
-          assert ver >= (1, 4), f"Expected Adw >= 1.4, got {ver}"
+          assert ver >= (1, 2), f"Expected Adw >= 1.2, got {ver}"
           print(f"GTK {Gtk.get_major_version()}.{Gtk.get_minor_version()}, Adw {ver[0]}.{ver[1]}")
           PY
 
@@ -502,7 +549,7 @@ jobs:
           gi.require_version("Adw", "1")
           from gi.repository import Adw, Gtk
           ver = (Adw.get_major_version(), Adw.get_minor_version())
-          assert ver >= (1, 4), f"Expected Adw >= 1.4, got {ver}"
+          assert ver >= (1, 2), f"Expected Adw >= 1.2, got {ver}"
           print(f"GTK {Gtk.get_major_version()}.{Gtk.get_minor_version()}, Adw {ver[0]}.{ver[1]}")
           PY
 

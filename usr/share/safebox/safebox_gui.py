@@ -2,7 +2,9 @@
 # -*- coding: utf-8 -*-
 """SafeBox GTK4 and Libadwaita desktop application."""
 
+import collections
 import glob
+import http.client
 import json
 import os
 import platform
@@ -77,35 +79,27 @@ _STYLE_CSS_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "style.css"
 )
 _FALLBACK_APP_CSS = """
-@define-color window_bg_color #F3F5F8;
-@define-color window_fg_color #1B2430;
-@define-color card_bg_color #FFFFFF;
-@define-color card_fg_color #1B2430;
-@define-color popover_bg_color #FFFFFF;
-@define-color popover_fg_color #1B2430;
-@define-color view_bg_color #F6F8FA;
-@define-color view_fg_color #1B2430;
-@define-color borders #DFE4EC;
-@define-color accent_bg_color #0067C0;
-@define-color accent_fg_color #FFFFFF;
-window.safebox-main, window.safebox-main.background { background-color: @window_bg_color; color: @window_fg_color; }
+@define-color sb_window_bg #F3F5F8;
+@define-color sb_card_bg #FFFFFF;
+@define-color sb_popover_bg #FFFFFF;
+@define-color sb_border #DFE4EC;
+@define-color sb_text #1B2430;
+window.safebox-main, window.safebox-main.background { background-color: @sb_window_bg; color: @sb_text; }
 window.safebox-main popover,
-window.safebox-main popover.background,
-popover,
-popover.background {
+window.safebox-main popover.background {
     background: transparent;
     background-color: transparent;
     box-shadow: none;
 }
 window.safebox-main popover > contents,
 window.safebox-main popover.background > contents {
-    background-color: @popover_bg_color;
-    color: @popover_fg_color;
+    background-color: @sb_popover_bg;
+    color: @sb_text;
     border-radius: 8px;
 }
 window.safebox-main popover > arrow,
 window.safebox-main popover.background > arrow {
-    background-color: @popover_bg_color;
+    background-color: @sb_popover_bg;
 }
 """
 
@@ -126,6 +120,7 @@ _UI_LABELS = {
         "sidebar_footer_up_to_date": "v{version} · Güncel",
         "sidebar_footer_outdated": "v{version} · Güncel değil",
         "sidebar_footer_offline": "v{version} · Çevrimdışı",
+        "sidebar_footer_check_failed": "v{version} · Kontrol edilemedi",
         "sidebar_footer_update_tooltip": "Yeni sürüm mevcut: v{latest}",
         "overview_ready_title": "Oturum başlatılmaya hazır",
         "overview_running_title": "Yalıtılmış oturum çalışıyor",
@@ -171,6 +166,7 @@ _UI_LABELS = {
         "sidebar_footer_up_to_date": "v{version} · Up to date",
         "sidebar_footer_outdated": "v{version} · Update available",
         "sidebar_footer_offline": "v{version} · Offline",
+        "sidebar_footer_check_failed": "v{version} · Check failed",
         "sidebar_footer_update_tooltip": "New version available: v{latest}",
         "overview_ready_title": "Session ready to start",
         "overview_running_title": "Isolated session is running",
@@ -192,7 +188,7 @@ _UI_LABELS = {
         "permissions_subtitle": "Security profile, network access, isolation, and file sharing",
         "permissions_group_profile": "Security Profile",
         "permissions_active_profile": "Active Profile",
-        "permissions_group_isolation": "Permissions &amp; Isolation",
+        "permissions_group_isolation": "Permissions & Isolation",
         "console_subtitle": "Session log, system diagnostics, and command line",
         "settings_subtitle": "Application preferences, theme, and default behaviors",
         "about_subtitle": "Application information, version, and components",
@@ -257,6 +253,7 @@ _GITHUB_RELEASES_API_URL = (
 _UPDATE_CHECK_INITIAL_DELAY_SECONDS = 3
 _UPDATE_CHECK_INTERVAL_SECONDS = 3600
 _UPDATE_CHECK_TIMEOUT_SECONDS = 5
+_MAX_UPDATE_RESPONSE_BYTES = 512 * 1024
 _SEMVER_RE = re.compile(r"^[vV]?(\d+(?:\.\d+)*)")
 
 
@@ -287,10 +284,15 @@ def compare_versions(current_version, latest_version):
     return "outdated" if lat_padded > cur_padded else "up_to_date"
 
 
-def fetch_latest_release_version(
+def fetch_latest_release_info(
     timeout=_UPDATE_CHECK_TIMEOUT_SECONDS, repo_dir=None
 ):
-    """Fetch the latest SafeBox release tag via GitHub API, with read-only git fallback."""
+    """Return (latest_version, failure_kind) via GitHub API with non-interactive git fallback.
+
+    `failure_kind` is None on success, 'check_failed' on HTTP/API/JSON errors, or
+    'offline' when neither GitHub nor the git remote could be reached.
+    """
+    api_failure = "offline"
     try:
         req = urllib.request.Request(
             _GITHUB_RELEASES_API_URL,
@@ -300,26 +302,40 @@ def fetch_latest_release_version(
             },
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if getattr(resp, "status", 200) == 200:
-                payload = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
+            status_code = getattr(resp, "status", 200)
+            if status_code == 200:
+                raw_bytes = resp.read(_MAX_UPDATE_RESPONSE_BYTES)
+                payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
                 tag = payload.get("tag_name") if isinstance(payload, dict) else None
                 if isinstance(tag, str) and parse_version_tuple(tag) is not None:
-                    return tag.strip().lstrip("vV")
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-        pass
+                    return tag.strip().lstrip("vV"), None
+                api_failure = "check_failed"
+            else:
+                api_failure = "check_failed"
+    except urllib.error.HTTPError:
+        api_failure = "check_failed"
+    except (http.client.HTTPException, ValueError):
+        api_failure = "check_failed"
+    except (urllib.error.URLError, TimeoutError, OSError):
+        api_failure = "offline"
 
-    # Read-only fallback: git ls-remote --tags origin (never modifies working tree)
+    # Read-only, strictly non-interactive fallback: git ls-remote --tags origin
     candidate_dir = repo_dir or os.path.abspath(
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..")
     )
     if os.path.isdir(os.path.join(candidate_dir, ".git")) and shutil.which("git"):
+        git_env = os.environ.copy()
+        git_env["GIT_TERMINAL_PROMPT"] = "0"
+        git_env["GIT_SSH_COMMAND"] = "ssh -oBatchMode=yes"
         try:
             res = subprocess.run(
                 ["git", "-C", candidate_dir, "ls-remote", "--tags", "origin"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
                 check=False,
+                env=git_env,
             )
             if res.returncode == 0:
                 best_tuple = None
@@ -337,10 +353,18 @@ def fetch_latest_release_version(
                         best_tuple = parsed
                         best_ver = tag_name.lstrip("vV")
                 if best_ver:
-                    return best_ver
+                    return best_ver, None
         except (OSError, subprocess.TimeoutExpired):
             pass
-    return None
+    return None, api_failure
+
+
+def fetch_latest_release_version(
+    timeout=_UPDATE_CHECK_TIMEOUT_SECONDS, repo_dir=None
+):
+    """Fetch the latest SafeBox release tag via GitHub API, with read-only git fallback."""
+    version, _failure = fetch_latest_release_info(timeout=timeout, repo_dir=repo_dir)
+    return version
 
 
 def collect_health_diagnostics(
@@ -467,13 +491,32 @@ def collect_health_diagnostics(
         ("bwrap", True, "sudo apt install bubblewrap"),
         ("Xephyr", True, "sudo apt install xserver-xephyr"),
         ("systemd-run", True, "systemd"),
+        ("taskset", True, "sudo apt install util-linux"),
         ("dbus-daemon", True, "sudo apt install dbus"),
+        ("dbus-run-session", True, "sudo apt install dbus-user-session"),
         ("fuse-overlayfs", False, "sudo apt install fuse-overlayfs"),
     )
     found_tools = []
     for tool_name, is_critical, pkg_hint in required_tools:
         tool_path = which_fn(tool_name)
         if tool_path and os.access(tool_path, os.X_OK):
+            if tool_name == "bwrap":
+                try:
+                    if (os.lstat(tool_path).st_mode & 0o4000) != 0 or (
+                        os.stat(tool_path).st_mode & 0o4000
+                    ) != 0:
+                        fix = "sudo chmod u-s " + tool_path
+                        add_err(
+                            (
+                                f"setuid-root bwrap ikilisi güvenlik nedeniyle reddedilir: {tool_path}"
+                                if tr
+                                else f"setuid-root bwrap binary is rejected for security: {tool_path}"
+                            ),
+                            fix=fix,
+                        )
+                        continue
+                except OSError:
+                    pass
             found_tools.append(tool_name)
         elif is_critical:
             add_err(
@@ -490,6 +533,12 @@ def collect_health_diagnostics(
                 if tr
                 else f"Optional tool missing: {tool_name} — recommended for OverlayFS ({pkg_hint})"
             )
+    if not (which_fn("squashfuse") or which_fn("unsquashfs")):
+        add_warn(
+            "Ne squashfuse ne de unsquashfs bulundu — gömülü SquashFS RootFS için önerilir (sudo apt install squashfuse squashfs-tools)"
+            if tr
+            else "Neither squashfuse nor unsquashfs found — recommended for bundled SquashFS RootFS (sudo apt install squashfuse squashfs-tools)"
+        )
     if found_tools:
         add_ok(
             f"Sistem araçları hazır: {', '.join(found_tools)}"
@@ -547,13 +596,32 @@ def collect_health_diagnostics(
             if tr
             else f"RootFS ready: {rootfs_path}"
         )
-    elif os.path.isdir(rootfs_path) and os.path.isdir(
-        os.path.join(rootfs_path, "usr")
+    elif rootfs_ok_flag is False:
+        fix = "sudo safebox-setup --yes"
+        if os.path.lexists(rootfs_path):
+            add_warn(
+                f"RootFS eksik veya bozuk ({rootfs_path}); yeniden kurulum gerekir ({fix})"
+                if tr
+                else f"RootFS is incomplete or corrupted ({rootfs_path}); run {fix} to repair"
+            )
+        else:
+            add_warn(
+                f"RootFS dizini bulunamadı ({rootfs_path}); Tam İzole RootFS için kurulum gerekir ({fix})"
+                if tr
+                else f"RootFS directory not found ({rootfs_path}); run {fix} for Isolated RootFS"
+            )
+    elif (
+        os.path.isdir(rootfs_path)
+        and os.path.isfile(os.path.join(rootfs_path, ".safebox-rootfs-complete"))
+        and (
+            os.path.isfile(os.path.join(rootfs_path, "usr/bin/xfce4-session"))
+            or os.path.isfile(os.path.join(rootfs_path, "usr/bin/startxfce4"))
+        )
     ):
         add_ok(
-            f"RootFS dizini mevcut: {rootfs_path}"
+            f"RootFS hazır: {rootfs_path}"
             if tr
-            else f"RootFS directory present: {rootfs_path}"
+            else f"RootFS ready: {rootfs_path}"
         )
     elif has_bundled_rootfs_squashfs():
         add_ok(
@@ -619,11 +687,11 @@ def collect_health_diagnostics(
                 fix=fix,
             )
 
-    # 5. Previous engine log error summary (strictly read-only)
+    # 5. Previous engine log error summary (strictly read-only, O_NOFOLLOW | O_NONBLOCK)
     log_path = engine_log_path or os.path.expanduser(
         "~/.local/share/safebox/safebox-engine.log"
     )
-    if os.path.isfile(log_path):
+    if os.path.lexists(log_path):
         recent_lines, read_err = read_recent_engine_log(log_path)
         if read_err:
             add_warn(
@@ -731,15 +799,75 @@ def safe_display_text(value, max_chars=_MAX_ERROR_LINE_CHARS):
     return text
 
 
+def is_non_cgroup_exit_107(recent_lines):
+    """Return True when exit 107 output reflects an in-sandbox error rather than cgroup/systemd-run."""
+    if not recent_lines:
+        return False
+    recent_lower = "\n".join(recent_lines).lower()
+    if (
+        "cgroup/systemd-run" in recent_lower
+        or "systemd-run: failed to connect to bus" in recent_lower
+        or "systemd-run: failed to start transient scope" in recent_lower
+        or "gerekli sistem aracı bulunamadı: systemd-run" in recent_lower
+    ):
+        if "bu hata cgroup v2 / systemd-run kaynaklı değildir" not in recent_lower:
+            return False
+    filtered = [
+        ln.lower()
+        for ln in recent_lines
+        if "systemd-run: failed to connect to bus" not in ln.lower()
+        and "systemd-run: failed to start transient scope" not in ln.lower()
+    ]
+    joined = "\n".join(filtered)
+    return any(
+        marker in joined
+        for marker in (
+            "apparmor",
+            "bwrap:",
+            "required d-bus tool is missing",
+            "gerekli d-bus aracı bulunamadı",
+            "sistem d-bus başlatılamadı",
+            "system d-bus could not start",
+            "desktop session",
+            "masaüstü oturumu",
+            'panel "',
+            "paneli başlatma",
+        )
+    )
+
+
 def read_recent_engine_log(path, max_bytes=_MAX_ENGINE_LOG_BYTES):
-    """Read only the tail of the current engine log, returning lines and any read error."""
+    """Read only the tail of the current engine log without following symlinks or blocking on FIFOs."""
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd = None
     try:
-        with open(path, "rb") as engine_log:
-            engine_log.seek(0, os.SEEK_END)
-            end = engine_log.tell()
-            start = max(0, end - max_bytes)
-            engine_log.seek(start)
-            content = engine_log.read(max_bytes)
+        st_pre = os.lstat(path)
+        if not stat.S_ISREG(st_pre.st_mode):
+            return [], f"Unsafe engine log file type: {safe_display_text(path)}"
+        if st_pre.st_uid != os.getuid():
+            return [], f"Engine log owner mismatch: {safe_display_text(path)}"
+        fd = os.open(path, open_flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return [], f"Unsafe engine log file type: {safe_display_text(path)}"
+        if st.st_uid != os.getuid():
+            return [], f"Engine log owner mismatch: {safe_display_text(path)}"
+        end = os.lseek(fd, 0, os.SEEK_END)
+        start = max(0, end - max_bytes)
+        os.lseek(fd, start, os.SEEK_SET)
+        chunks = []
+        remaining = max_bytes
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        content = b"".join(chunks)
         if start:
             content = content.split(b"\n", 1)[-1]
         lines = content.decode("utf-8", errors="replace").splitlines()
@@ -750,6 +878,12 @@ def read_recent_engine_log(path, max_bytes=_MAX_ENGINE_LOG_BYTES):
         return lines[last_session_idx:], None
     except OSError as error:
         return [], safe_display_text(error)
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 class _CompatSwitchRow:
@@ -946,6 +1080,10 @@ class SafeBoxGUI:
         self._ram_clamp_status = None
         self._busy_stopping = False
         self._stop_requested = False
+        self._launch_id = 0
+        self._proc_lock = threading.Lock()
+        self._session_captures = {}
+        self._active_finish_capture = None
         self.selected_profile = None
         self._sandbox_proc = None
         self._clipboard_bridge = None
@@ -1036,16 +1174,33 @@ class SafeBoxGUI:
             self.Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
         )
 
+    def _apply_bound_text(self, widget, method, text):
+        if (
+            method in ("set_title", "set_description")
+            and hasattr(self, "Adw")
+            and hasattr(self.Adw, "PreferencesGroup")
+            and isinstance(widget, self.Adw.PreferencesGroup)
+        ):
+            if hasattr(self, "GLib") and hasattr(self.GLib, "markup_escape_text"):
+                text = self.GLib.markup_escape_text(text)
+            else:
+                text = (
+                    text.replace("&", "&amp;")
+                    .replace("<", "&lt;")
+                    .replace(">", "&gt;")
+                )
+        getattr(widget, method)(text)
+
     def _bind(self, widget, method, key):
         self.translatable.append((widget, method, key))
-        getattr(widget, method)(translate(self.language, key))
+        self._apply_bound_text(widget, method, translate(self.language, key))
         return widget
 
     def _bind_ui(self, widget, method, key, **kwargs):
         if not hasattr(self, "_ui_translatable"):
             self._ui_translatable = []
         self._ui_translatable.append((widget, method, key, kwargs))
-        getattr(widget, method)(_ui_label(self.language, key, **kwargs))
+        self._apply_bound_text(widget, method, _ui_label(self.language, key, **kwargs))
         return widget
 
     def _page_box(self):
@@ -1095,6 +1250,8 @@ class SafeBoxGUI:
 
     def _action_row(self, group, title_key, subtitle_key):
         row = self.Adw.ActionRow()
+        if hasattr(row, "set_use_markup"):
+            row.set_use_markup(False)
         self._bind(row, "set_title", title_key)
         self._bind(row, "set_subtitle", subtitle_key)
         group.add(row)
@@ -1358,6 +1515,8 @@ class SafeBoxGUI:
 
     def _combo_row(self, group, title_key, values, active):
         row = self.Adw.ComboRow()
+        if hasattr(row, "set_use_markup"):
+            row.set_use_markup(False)
         self._bind(row, "set_title", title_key)
         if hasattr(row, "set_subtitle_lines"):
             row.set_subtitle_lines(2)
@@ -1377,6 +1536,8 @@ class SafeBoxGUI:
         )
         self.max_cpu_count = max(1, allowed_cpu_count())
         self.cpu_row = Adw.ActionRow()
+        if hasattr(self.cpu_row, "set_use_markup"):
+            self.cpu_row.set_use_markup(False)
         self._bind(self.cpu_row, "set_title", "cpu")
         self.cpu_combo = _CenteredStepper(
             Gtk,
@@ -1405,6 +1566,8 @@ class SafeBoxGUI:
             ),
         )
         self.ram_row = Adw.ActionRow()
+        if hasattr(self.ram_row, "set_use_markup"):
+            self.ram_row.set_use_markup(False)
         self._bind(self.ram_row, "set_title", "memory")
         self.ram_stepper = _CenteredStepper(
             Gtk,
@@ -1494,6 +1657,8 @@ class SafeBoxGUI:
             ("pids_usage", "pids_usage_value"),
         ):
             row = Adw.ActionRow()
+            if hasattr(row, "set_use_markup"):
+                row.set_use_markup(False)
             self._bind(row, "set_title", title_key)
             value = Gtk.Label(label=translate(self.language, "resource_sampling"))
             value.add_css_class("sb-summary-value")
@@ -1518,6 +1683,8 @@ class SafeBoxGUI:
     def _compat_switch_row(self, group, attribute, title_key, subtitle_key, enabled):
         """Libadwaita 1.2-compatible switch row using Adw.ActionRow + Gtk.Switch."""
         row = self.Adw.ActionRow()
+        if hasattr(row, "set_use_markup"):
+            row.set_use_markup(False)
         self._bind(row, "set_title", title_key)
         self._bind(row, "set_subtitle", subtitle_key)
         switch = self.Gtk.Switch()
@@ -1540,6 +1707,8 @@ class SafeBoxGUI:
             page, "permissions_group_profile", ui_title=True
         )
         self.profile_segment_row = Adw.ActionRow()
+        if hasattr(self.profile_segment_row, "set_use_markup"):
+            self.profile_segment_row.set_use_markup(False)
         self._bind_ui(
             self.profile_segment_row, "set_title", "permissions_active_profile"
         )
@@ -1562,6 +1731,8 @@ class SafeBoxGUI:
 
         # Backing ComboRow synchronized with profile_buttons for API/smoke-test compatibility
         self.profile_combo = Adw.ComboRow()
+        if hasattr(self.profile_combo, "set_use_markup"):
+            self.profile_combo.set_use_markup(False)
         self._bind(self.profile_combo, "set_title", "security_profile")
         self._bind(self.profile_combo, "set_subtitle", "security_profile_description")
         self.profile_combo.set_model(
@@ -1712,6 +1883,8 @@ class SafeBoxGUI:
 
         transfer_group = self._preferences_group(page, "file_transfer_group")
         import_row = self.Adw.ActionRow()
+        if hasattr(import_row, "set_use_markup"):
+            import_row.set_use_markup(False)
         self._bind(import_row, "set_title", "import_file")
         self._bind(import_row, "set_subtitle", "import_file_description")
         self.btn_import_file = self.Gtk.Button()
@@ -1727,7 +1900,7 @@ class SafeBoxGUI:
         if self._updating_settings:
             return
         if not button.get_active():
-            if self.selected_profile == profile:
+            if getattr(self, "active_profile_name", None) == profile:
                 self._updating_settings = True
                 try:
                     button.set_active(True)
@@ -2153,6 +2326,8 @@ class SafeBoxGUI:
     def _on_launcher_mode_changed(self, *_args):
         if self._updating_settings:
             return
+        if getattr(self, "selected_profile", None) is None:
+            self.selected_profile = "custom"
         self._save_user_settings()
         self._update_permission_availability()
         self.refresh_status()
@@ -2243,6 +2418,8 @@ class SafeBoxGUI:
     def _on_permission_toggled(self, *_args):
         if self._updating_settings:
             return
+        if getattr(self, "selected_profile", None) is None:
+            self.selected_profile = "custom"
         self._update_permission_availability()
 
     def _current_clipboard_mode(self):
@@ -2299,6 +2476,8 @@ class SafeBoxGUI:
     def _on_clipboard_mode_changed(self, *_args):
         if self._updating_settings:
             return
+        if getattr(self, "selected_profile", None) is None:
+            self.selected_profile = "custom"
         self._clipboard_missing_warned = False
         self._update_permission_availability()
         if bool(getattr(self, "_status_data", {}).get("running")):
@@ -2307,6 +2486,9 @@ class SafeBoxGUI:
     def _update_active_profile_display(self):
         if not hasattr(self, "profile_badge"):
             return
+        mode = SANDBOX_MODES[self.sandbox_mode_combo.get_selected()]
+        if getattr(self, "selected_profile", None) is None and mode == "host":
+            self.selected_profile = "custom"
         if getattr(self, "selected_profile", None) is None:
             self.active_profile_name = None
             profile_name = translate(self.language, "active_profile_none")
@@ -2333,7 +2515,6 @@ class SafeBoxGUI:
             self._sync_profile_buttons()
             self._update_overview_summary()
             return
-        mode = SANDBOX_MODES[self.sandbox_mode_combo.get_selected()]
         seccomp = self.chk_seccomp.get_active()
         network = self.chk_net.get_active()
         audio = self.chk_audio.get_active()
@@ -2365,6 +2546,7 @@ class SafeBoxGUI:
             disable_swap=self._current_disable_swap(),
             clipboard_max_bytes=self._current_clipboard_max_bytes(),
         )
+        self.selected_profile = profile
         profile_name = translate(self.language, f"active_profile_{profile}")
         self.profile_badge.set_text(
             translate(self.language, "active_profile_badge", profile=profile_name)
@@ -2372,17 +2554,9 @@ class SafeBoxGUI:
         self.active_profile_name = profile
         if hasattr(self, "profile_combo"):
             target_idx = (
-                profile_index_for_state(
-                    sandbox_mode=mode,
-                    seccomp=seccomp,
-                    network=network,
-                    audio=audio,
-                    shared_folder=shared_folder,
-                    overlayfs=overlayfs,
-                    experimental_sudo=experimental_sudo,
-                    clipboard_mode=clipboard_mode,
-                )
-                + 1
+                SECURITY_PROFILES.index(profile) + 1
+                if profile in SECURITY_PROFILES
+                else 0
             )
             prev_updating = self._updating_settings
             self._updating_settings = True
@@ -2829,9 +3003,11 @@ class SafeBoxGUI:
 
     def _update_language(self):
         for widget, method, key in self.translatable:
-            getattr(widget, method)(translate(self.language, key))
+            self._apply_bound_text(widget, method, translate(self.language, key))
         for widget, method, key, kwargs in getattr(self, "_ui_translatable", ()):
-            getattr(widget, method)(_ui_label(self.language, key, **kwargs))
+            self._apply_bound_text(
+                widget, method, _ui_label(self.language, key, **kwargs)
+            )
         self.window_title.set_title(translate(self.language, "app_title"))
         self.window_title.set_subtitle(translate(self.language, "subtitle"))
         self.navigation_button.set_label(translate(self.language, "navigation"))
@@ -2899,8 +3075,22 @@ class SafeBoxGUI:
             )
 
     def _combo_value(self, row):
+        if row is None:
+            return None
         model = row.get_model()
-        return model.get_string(row.get_selected()) if row.get_selected() >= 0 else None
+        pos = row.get_selected()
+        invalid_pos = getattr(
+            getattr(self, "Gtk", None), "INVALID_LIST_POSITION", 4294967295
+        )
+        if (
+            model is None
+            or not isinstance(pos, int)
+            or pos < 0
+            or pos == invalid_pos
+            or (hasattr(model, "get_n_items") and pos >= model.get_n_items())
+        ):
+            return None
+        return model.get_string(pos)
 
     def _update_status_labels(self):
         status = self._status_data
@@ -3200,7 +3390,7 @@ class SafeBoxGUI:
         self._update_status_labels()
         self._schedule_status_poll(ACTIVE_POLL_INTERVAL_SECONDS)
         self.append_log(translate(self.language, "stopping_sandbox"))
-        pending_proc = getattr(self, "_sandbox_proc", None)
+        stop_launch_id = getattr(self, "_launch_id", 0)
 
         def stop_thread():
             rc, out, err = 1, "", ""
@@ -3213,6 +3403,12 @@ class SafeBoxGUI:
                     check=False,
                 )
                 rc, out, err = result.returncode, result.stdout, result.stderr
+                lock = getattr(self, "_proc_lock", None)
+                if lock is not None:
+                    with lock:
+                        pending_proc = getattr(self, "_sandbox_proc", None)
+                else:
+                    pending_proc = getattr(self, "_sandbox_proc", None)
                 if pending_proc is not None and pending_proc.poll() is None:
                     try:
                         pending_proc.terminate()
@@ -3221,16 +3417,24 @@ class SafeBoxGUI:
             except Exception as error:
                 err = str(error)
             finally:
-                self.GLib.idle_add(self._finish_stop_sandbox, rc, out, err)
+                self.GLib.idle_add(
+                    self._finish_stop_sandbox, rc, out, err, stop_launch_id
+                )
 
         threading.Thread(target=stop_thread, daemon=True).start()
 
-    def _finish_stop_sandbox(self, exit_code, stdout, stderr):
+    def _finish_stop_sandbox(self, exit_code, stdout, stderr, stop_launch_id=None):
+        if getattr(self, "_closing", False):
+            return False
         self._busy_stopping = False
         if exit_code == 0:
-            self._busy_starting = False
-            self._busy_importing = False
-            self._sandbox_proc = None
+            if (
+                stop_launch_id is None
+                or getattr(self, "_launch_id", 0) == stop_launch_id
+            ):
+                self._busy_starting = False
+                self._busy_importing = False
+                self._sandbox_proc = None
             message = (
                 "sandbox_already_stopped"
                 if "No active SafeBox session." in stdout
@@ -3376,6 +3580,7 @@ class SafeBoxGUI:
             "up_to_date": "sidebar_footer_up_to_date",
             "outdated": "sidebar_footer_outdated",
             "offline": "sidebar_footer_offline",
+            "check_failed": "sidebar_footer_check_failed",
         }
         key = key_map.get(status, "sidebar_footer_offline")
         self.sidebar_footer.set_text(
@@ -3436,23 +3641,29 @@ class SafeBoxGUI:
 
         def worker():
             latest = None
+            failure_kind = "offline"
             try:
-                latest = fetch_latest_release_version(
+                latest, failure_kind = fetch_latest_release_info(
                     timeout=_UPDATE_CHECK_TIMEOUT_SECONDS
                 )
             except Exception:
                 latest = None
+                failure_kind = "check_failed"
             if hasattr(self, "GLib") and hasattr(self.GLib, "idle_add"):
-                self.GLib.idle_add(self._apply_update_check_result, latest)
+                self.GLib.idle_add(
+                    self._apply_update_check_result, latest, failure_kind
+                )
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _apply_update_check_result(self, latest_version):
+    def _apply_update_check_result(self, latest_version, failure_kind=None):
         self._update_check_in_progress = False
         if getattr(self, "_closing", False):
             return False
         if not latest_version:
-            self._update_status = "offline"
+            self._update_status = (
+                "check_failed" if failure_kind == "check_failed" else "offline"
+            )
             self._latest_version = None
         else:
             cmp_result = compare_versions(self.version, latest_version)
@@ -3463,7 +3674,7 @@ class SafeBoxGUI:
                 self._update_status = "up_to_date"
                 self._latest_version = latest_version
             else:
-                self._update_status = "offline"
+                self._update_status = "check_failed"
                 self._latest_version = None
         self._update_sidebar_footer()
         return False
@@ -3579,11 +3790,20 @@ class SafeBoxGUI:
         status_snapshot = dict(getattr(self, "_status_data", {}) or {})
 
         def scan_thread():
+            fresh_status = None
+            fresh_diag = None
+            try:
+                fresh_status, fresh_diag = self._query_core_status_with_diagnostic()
+            except Exception:
+                fresh_status = None
+            effective_status = (
+                fresh_status if isinstance(fresh_status, dict) else status_snapshot
+            )
             try:
                 lines, _ok, _warn, _err, _fix = collect_health_diagnostics(
                     gui_version=gui_version,
                     language=lang,
-                    status_data=status_snapshot,
+                    status_data=effective_status,
                 )
             except Exception as exc:
                 prefix = "[HATA]" if lang == "tr" else "[ERROR]"
@@ -3593,6 +3813,8 @@ class SafeBoxGUI:
                 self._busy_diagnostics = False
                 if getattr(self, "_closing", False):
                     return False
+                if isinstance(fresh_status, dict):
+                    self._finish_status_refresh(fresh_status, fresh_diag)
                 if hasattr(self, "refresh_button"):
                     self.refresh_button.set_sensitive(True)
                 for line_text, is_err in lines:
@@ -3607,6 +3829,8 @@ class SafeBoxGUI:
         threading.Thread(target=scan_thread, daemon=True).start()
 
     def append_log(self, text, is_error=False):
+        if getattr(self, "_closing", False) or not hasattr(self, "console_view"):
+            return False
         buf = self.console_view.get_buffer()
         line = _ANSI_RE.sub("", str(text))
         start_offset = buf.get_char_count()
@@ -3947,6 +4171,7 @@ class SafeBoxGUI:
                     seccomp_enabled,
                     sandbox_mode,
                     self.language,
+                    ram_mb_val,
                 ),
                 daemon=True,
             ).start()
@@ -4008,13 +4233,18 @@ class SafeBoxGUI:
         seccomp_enabled=True,
         sandbox_mode="host",
         language=None,
+        expected_ram_mb=None,
     ):
         def log(msg):
-            self.GLib.idle_add(self.append_log, msg)
+            if not getattr(self, "_closing", False):
+                self.GLib.idle_add(self.append_log, msg)
 
         def reenable_console():
+            if getattr(self, "_closing", False):
+                return False
             self.cmd_entry.set_sensitive(True)
             self.btn_run.set_sensitive(True)
+            return False
 
         run_diagnostics(
             is_ultra=is_ultra,
@@ -4030,6 +4260,7 @@ class SafeBoxGUI:
             on_complete_fn=lambda: self.GLib.idle_add(reenable_console),
             cpu_count_fn=_allowed_cpu_count,
             parse_cpu_list_fn=_cpu_list_count,
+            expected_ram_mb=expected_ram_mb,
         )
 
     def _show_profile_required_dialog(self):
@@ -4114,6 +4345,10 @@ class SafeBoxGUI:
         non_dumpable = self._current_non_dumpable()
 
         self.btn_import_file.set_sensitive(False)
+        self._launch_id = getattr(self, "_launch_id", 0) + 1
+        launch_id = self._launch_id
+        if not hasattr(self, "_session_captures"):
+            self._session_captures = {}
         self._stop_requested = False
         self._busy_starting = True
         self._busy_importing = bool(import_file)
@@ -4189,72 +4424,156 @@ class SafeBoxGUI:
             if import_file:
                 cmd.extend(["--import-file", import_file])
 
+            session_lines = collections.deque(maxlen=200)
+            lines_lock = threading.Lock()
+            launch_err = None
+
             def forward_output(stream, is_error):
                 if stream is None:
                     return
                 for line in stream:
-                    self.GLib.idle_add(
-                        self.append_log, line.rstrip("\r\n"), is_error
-                    )
+                    cleaned = line.rstrip("\r\n")
+                    with lines_lock:
+                        session_lines.append(cleaned)
+                    if not getattr(self, "_closing", False):
+                        self.GLib.idle_add(self.append_log, cleaned, is_error)
 
             rc = 1
             try:
-                launch_env = os.environ.copy()
-                host_tz = host_timezone_name()
-                if host_tz:
-                    launch_env["TZ"] = host_tz
-                if not launch_env.get("SAFEBOX_LANG"):
-                    if lang == "tr":
-                        launch_env["SAFEBOX_LANG"] = "tr_TR.UTF-8"
-                    elif lang == "en":
-                        launch_env["SAFEBOX_LANG"] = "en_US.UTF-8"
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                    env=launch_env,
-                )
-                self._sandbox_proc = proc
-                readers = [
-                    threading.Thread(
-                        target=forward_output,
-                        args=(proc.stdout, False),
-                        daemon=True,
-                    ),
-                    threading.Thread(
-                        target=forward_output,
-                        args=(proc.stderr, True),
-                        daemon=True,
-                    ),
-                ]
-                for reader in readers:
-                    reader.start()
-                rc = proc.wait()
-                for reader in readers:
-                    reader.join()
+                if (
+                    getattr(self, "_closing", False)
+                    or getattr(self, "_stop_requested", False)
+                    or getattr(self, "_launch_id", launch_id) != launch_id
+                ):
+                    rc = 143
+                else:
+                    launch_env = os.environ.copy()
+                    host_tz = host_timezone_name()
+                    if host_tz:
+                        launch_env["TZ"] = host_tz
+                    if not launch_env.get("SAFEBOX_LANG"):
+                        if lang == "tr":
+                            launch_env["SAFEBOX_LANG"] = "tr_TR.UTF-8"
+                        elif lang == "en":
+                            launch_env["SAFEBOX_LANG"] = "en_US.UTF-8"
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        bufsize=1,
+                        env=launch_env,
+                    )
+                    lock = getattr(self, "_proc_lock", None)
+                    cancelled = False
+                    if lock is not None:
+                        with lock:
+                            if (
+                                getattr(self, "_closing", False)
+                                or getattr(self, "_stop_requested", False)
+                                or getattr(self, "_launch_id", launch_id) != launch_id
+                            ):
+                                cancelled = True
+                            else:
+                                self._sandbox_proc = proc
+                    else:
+                        if (
+                            getattr(self, "_closing", False)
+                            or getattr(self, "_stop_requested", False)
+                            or getattr(self, "_launch_id", launch_id) != launch_id
+                        ):
+                            cancelled = True
+                        else:
+                            self._sandbox_proc = proc
+                    if cancelled:
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
+                    readers = [
+                        threading.Thread(
+                            target=forward_output,
+                            args=(proc.stdout, False),
+                            daemon=True,
+                        ),
+                        threading.Thread(
+                            target=forward_output,
+                            args=(proc.stderr, True),
+                            daemon=True,
+                        ),
+                    ]
+                    for reader in readers:
+                        reader.start()
+                    rc = proc.wait()
+                    for reader in readers:
+                        reader.join()
             except Exception as error:
-                self.GLib.idle_add(
-                    self.append_log,
-                    translate(lang, "engine_launch_failed", error=error),
-                    True,
-                )
+                launch_err = str(error)
+                if not getattr(self, "_closing", False):
+                    self.GLib.idle_add(
+                        self.append_log,
+                        translate(lang, "engine_launch_failed", error=error),
+                        True,
+                    )
                 rc = 1
             finally:
-                self.GLib.idle_add(self.on_sandbox_finished, rc)
+                with lines_lock:
+                    captured_snapshot = list(session_lines)
+                self._session_captures[launch_id] = {
+                    "lines": captured_snapshot,
+                    "error": launch_err,
+                }
+
+                def _deliver_finish():
+                    if getattr(self, "_closing", False):
+                        self._session_captures.pop(launch_id, None)
+                        return False
+                    if getattr(self, "_launch_id", launch_id) != launch_id:
+                        self._session_captures.pop(launch_id, None)
+                        return False
+                    self._active_finish_capture = self._session_captures.pop(
+                        launch_id, None
+                    )
+                    try:
+                        self.on_sandbox_finished(rc)
+                    finally:
+                        self._active_finish_capture = None
+                    return False
+
+                self.GLib.idle_add(_deliver_finish)
 
         threading.Thread(target=run_thread, daemon=True).start()
 
-    def on_sandbox_finished(self, returncode):
+    def on_sandbox_finished(self, returncode, launch_id=None):
+        if getattr(self, "_closing", False):
+            return False
+        current_launch_id = getattr(self, "_launch_id", None)
+        if (
+            launch_id is not None
+            and current_launch_id is not None
+            and launch_id != current_launch_id
+        ):
+            return False
         self._sandbox_proc = None
         self._stop_clipboard_bridge(
             log_stop=getattr(self, "_clipboard_bridge", None) is not None
         )
         stop_requested = bool(getattr(self, "_stop_requested", False))
         self._stop_requested = False
+        capture = getattr(self, "_active_finish_capture", None)
+
+        def _session_log_lines():
+            if isinstance(capture, dict):
+                lines = list(capture.get("lines") or [])
+                err_msg = capture.get("error")
+                if err_msg and not lines:
+                    lines = [f"[ERROR] {safe_display_text(err_msg)}"]
+                return lines, None
+            log_path = os.path.expanduser("~/.local/share/safebox/safebox-engine.log")
+            return read_recent_engine_log(log_path)
+
         if stop_requested and returncode in (0, 143, -15, 130):
             self._busy_starting = False
             self._busy_importing = False
@@ -4264,7 +4583,7 @@ class SafeBoxGUI:
             self._update_status_labels()
             self.append_log(translate(self.language, "sandbox_stopped_by_user_log"))
             self.refresh_status()
-            return
+            return False
         if returncode == 0:
             self._busy_starting = False
             self._busy_importing = False
@@ -4273,7 +4592,7 @@ class SafeBoxGUI:
             self.btn_start.set_label(translate(self.language, "start"))
             self.append_log(translate(self.language, "sandbox_closed_log"))
             self.refresh_status()
-            return
+            return False
 
         if returncode == 106:
             self._busy_starting = False
@@ -4283,7 +4602,7 @@ class SafeBoxGUI:
             self.btn_start.set_label(translate(self.language, "start"))
             self.append_log(translate(self.language, "sandbox_already_running_log"))
             self.refresh_status()
-            return
+            return False
 
         if returncode == 105:
             self._busy_starting = False
@@ -4296,12 +4615,11 @@ class SafeBoxGUI:
                     is_error=True,
                 )
                 self._show_rootfs_dialog()
-                return
+                return False
             self.btn_start.set_sensitive(True)
             self.btn_start.set_label(translate(self.language, "start"))
             self.refresh_status()
-            log_path = os.path.expanduser("~/.local/share/safebox/safebox-engine.log")
-            recent_lines, log_read_error = read_recent_engine_log(log_path)
+            recent_lines, log_read_error = _session_log_lines()
             if log_read_error:
                 self.append_log(
                     translate(
@@ -4338,16 +4656,15 @@ class SafeBoxGUI:
             elif log_read_error:
                 error_lines = [log_read_error]
             self._show_sandbox_error_dialog(returncode, error_lines)
-            return
+            return False
 
         self.btn_start.set_sensitive(True)
         self._busy_starting = False
         self._busy_importing = False
         self.btn_start.set_label(translate(self.language, "start"))
         self.refresh_status()
-        # Son oturum logunu önce oku; 107 çıkış kodu cgroup dışı bwrap/AppArmor/D-Bus/oturum hatalarını da kapsar.
-        log_path = os.path.expanduser("~/.local/share/safebox/safebox-engine.log")
-        recent_lines, log_read_error = read_recent_engine_log(log_path)
+        # Öncelikle ilgili alt sürecin yakalanan çıktılarını kullan; eski oturum satırlarını karıştırma.
+        recent_lines, log_read_error = _session_log_lines()
         if log_read_error:
             self.append_log(
                 translate(
@@ -4359,21 +4676,7 @@ class SafeBoxGUI:
             )
 
         if returncode == 107:
-            recent_lower = "\n".join(recent_lines).lower()
-            non_cgroup_error = any(
-                marker in recent_lower
-                for marker in (
-                    "apparmor",
-                    "bwrap:",
-                    "dbus",
-                    "failed to connect to bus",
-                    "desktop session",
-                    "masaüstü oturumu",
-                    "panel \"",
-                    "paneli başlatma",
-                )
-            )
-            if non_cgroup_error:
+            if is_non_cgroup_exit_107(recent_lines):
                 self.append_log(
                     translate(self.language, "sandbox_unexpected_exit_log", code=returncode),
                     is_error=True,
@@ -4411,10 +4714,13 @@ class SafeBoxGUI:
                 for el in error_lines[-3:]:
                     self.append_log(el, is_error=True)
                 self.append_log("-------------------")
+        elif isinstance(capture, dict) and capture.get("error"):
+            error_lines = [safe_display_text(capture["error"])]
         elif log_read_error:
             error_lines = [log_read_error]
 
         self._show_sandbox_error_dialog(returncode, error_lines)
+        return False
 
     def _show_rootfs_dialog(self):
         title = translate(self.language, "rootfs_dialog_title")
@@ -4554,19 +4860,23 @@ class SafeBoxGUI:
                 )
                 if process.stdout is not None:
                     for line in process.stdout:
-                        self.GLib.idle_add(self.append_log, line.rstrip("\r\n"))
+                        if not getattr(self, "_closing", False):
+                            self.GLib.idle_add(
+                                self.append_log, line.rstrip("\r\n")
+                            )
                 returncode = process.wait()
             except Exception as error:
-                self.GLib.idle_add(
-                    self.append_log,
-                    translate(
-                        lang,
-                        "rootfs_install_unavailable",
-                        code=127,
-                        error=str(error),
-                    ),
-                    True,
-                )
+                if not getattr(self, "_closing", False):
+                    self.GLib.idle_add(
+                        self.append_log,
+                        translate(
+                            lang,
+                            "rootfs_install_unavailable",
+                            code=127,
+                            error=str(error),
+                        ),
+                        True,
+                    )
                 returncode = 127
             finally:
                 self.GLib.idle_add(self._finish_rootfs_install, returncode)
@@ -4574,6 +4884,8 @@ class SafeBoxGUI:
         threading.Thread(target=setup_thread, daemon=True).start()
 
     def _finish_rootfs_install(self, returncode):
+        if getattr(self, "_closing", False):
+            return False
         self._busy_installing = False
         key = "rootfs_install_success" if returncode == 0 else "rootfs_install_failure"
         self.append_log(
@@ -4581,6 +4893,7 @@ class SafeBoxGUI:
             is_error=returncode != 0,
         )
         self.refresh_status()
+        return False
 
 
 def main():

@@ -1062,6 +1062,56 @@ pub fn list_dir_entries_fd(dirfd: RawFd) -> io::Result<Vec<std::ffi::OsString>> 
     Ok(entries)
 }
 
+/// Writes a formatted line followed by `\n` and flushes `writer`, silently
+/// swallowing `ErrorKind::BrokenPipe` (`EPIPE`) so closing the GUI launcher
+/// pipe never panics `safebox-core` background threads or cleanup paths.
+pub fn write_line_ignoring_epipe<W: Write>(
+    mut writer: W,
+    args: std::fmt::Arguments<'_>,
+) -> io::Result<()> {
+    match writer
+        .write_fmt(args)
+        .and_then(|()| writer.write_all(b"\n"))
+        .and_then(|()| writer.flush())
+    {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[macro_export]
+macro_rules! safe_println {
+    () => {{
+        let _ = $crate::sys::write_line_ignoring_epipe(
+            ::std::io::stdout().lock(),
+            ::std::format_args!(""),
+        );
+    }};
+    ($($arg:tt)*) => {{
+        let _ = $crate::sys::write_line_ignoring_epipe(
+            ::std::io::stdout().lock(),
+            ::std::format_args!($($arg)*),
+        );
+    }};
+}
+
+#[macro_export]
+macro_rules! safe_eprintln {
+    () => {{
+        let _ = $crate::sys::write_line_ignoring_epipe(
+            ::std::io::stderr().lock(),
+            ::std::format_args!(""),
+        );
+    }};
+    ($($arg:tt)*) => {{
+        let _ = $crate::sys::write_line_ignoring_epipe(
+            ::std::io::stderr().lock(),
+            ::std::format_args!($($arg)*),
+        );
+    }};
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1221,5 +1271,40 @@ mod tests {
         }
         let code = wait_child_exit_code(pid).expect("waitpid succeeds");
         assert_eq!(code, 0, "expected child RLIMIT_CORE soft+hard == (0, 0)");
+    }
+
+    #[test]
+    fn write_line_ignoring_epipe_swallows_broken_pipe_and_preserves_other_errors() {
+        struct BrokenPipeWriter;
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed pipe"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed pipe"))
+            }
+        }
+
+        struct PermDeniedWriter;
+        impl Write for PermDeniedWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut ok_buf = Vec::new();
+        write_line_ignoring_epipe(&mut ok_buf, format_args!("hello {}", 42)).unwrap();
+        assert_eq!(ok_buf, b"hello 42\n");
+
+        assert!(
+            write_line_ignoring_epipe(BrokenPipeWriter, format_args!("dropped")).is_ok(),
+            "BrokenPipe must not return Err or panic"
+        );
+
+        let err = write_line_ignoring_epipe(PermDeniedWriter, format_args!("fail")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }
