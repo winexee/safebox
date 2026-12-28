@@ -1,3 +1,21 @@
+safebox (2.8.0-1) stable; urgency=medium
+
+  * Add multi-file import queue (up to 64 files, 256 MiB per file, SHA-256,
+    0400 read-only staging, cancel/error temp cleanup), Gtk.DropTarget
+    drag-and-drop, and safebox-open.desktop ("Open with SafeBox") integration.
+  * Add optional, privacy-safe Session Security Report (off by default; zero
+    file contents or personal paths) with 0600 JSON and Cairo/PangoCairo PDF
+    export.
+  * Add fail-closed minisign (Ed25519) signature verification support to the
+    updater, CycloneDX 1.5 SBOM and expanded build provenance in release.yml,
+    supply-chain-audit (cargo audit) in ci.yml, and docs/SUPPLY_CHAIN.md.
+  * Add RootFS Management Center (safebox-core rootfs info/verify/clean-cache/
+    rollback, integrity checks, active-session lock, atomic swap with .prev
+    automatic rollback) and modular DisplayBackend preparation (XephyrBackend
+    default preserved; WaylandBackend explicit Unsupported skeleton).
+
+ -- Mehmet Akif Şahin <mehmetakifsahin500@gmail.com>  Mon, 28 Dec 2026 23:30:00 +0300
+
 safebox (2.7.3-1) stable; urgency=medium
 
   * Split the sidebar footer into neutral version text and a color-coded update

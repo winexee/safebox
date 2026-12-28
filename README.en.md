@@ -2,17 +2,17 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
-[![Release](https://img.shields.io/badge/Release-v2.7.3-brightgreen.svg)](https://github.com/winexee/safebox/releases)
+[![Release](https://img.shields.io/badge/Release-v2.8.0-brightgreen.svg)](https://github.com/winexee/safebox/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.82+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
 [![safebox](https://snapcraft.io/safebox/badge.svg)](https://snapcraft.io/safebox)
 
-**[Türkçe dokümantasyon (README.md)](README.md)** · **[Architecture and developer guide](docs/ARCHITECTURE.md)** · **[Security policy](SECURITY.md)**
+**[Türkçe dokümantasyon (README.md)](README.md)** · **[Architecture and developer guide](docs/ARCHITECTURE.md)** · **[Supply-chain security](docs/SUPPLY_CHAIN.md)** · **[Security policy](SECURITY.md)**
 
 SafeBox is a **Rust** and **Bubblewrap**-based Linux desktop sandbox that provides **layered application and filesystem isolation** (defense-in-depth). It helps protect your personal files and host system directories inside a disposable session, but it is not a hypervisor or virtual machine (VM) and shares the host's Linux kernel.
 
-**v2.7.3:** Patch release adding color-coded sidebar update status (`Up to date` green, `Update available` red), a `Version & Updates` section in `About` with a manual `Check for Updates` button, and a user-confirmed updater verified by official release URL prefix and `SHA256SUMS.txt` (`hmac.compare_digest`) supporting `deb`, `git`, `snap`, and fallback guidance (GTK 4.8.3 / Libadwaita 1.2.2 compatible). Published packages bundle the XFCE `rootfs.squashfs` image; `Host Read-Only` runs only when explicitly selected.
+**v2.8.0:** Feature release adding a multi-file import queue with drag-and-drop (`Gtk.DropTarget`) and `Open with SafeBox` (`safebox-open.desktop`), an optional privacy-safe session security report (JSON and Cairo/PangoCairo PDF), fail-closed `minisign` (Ed25519) signature verification with CycloneDX 1.5 SBOM and CI `cargo audit`, a `RootFS Management Center` (integrity verification, active-session lock, cache cleanup, and `.prev` atomic rollback), and `DisplayBackend` preparation (preserving `Xephyr` as default) with full GTK 4.8.3 / Libadwaita 1.2.2 compatibility. Published packages bundle the XFCE `rootfs.squashfs` image; `Host Read-Only` runs only when explicitly selected.
 
 > **Isolation boundary:** SafeBox provides layered application and filesystem isolation, not hardware virtualization. Guest applications share the host Linux kernel. For real malware analysis or kernel-level separation, use a hardware-virtualized VM such as QEMU/KVM.
 
@@ -23,7 +23,9 @@ SafeBox is a **Rust** and **Bubblewrap**-based Linux desktop sandbox that provid
 - **Six organized sections:** `Overview`, `Resources & Display`, `Permissions & Sharing`, `Console & Diagnostics`, `Settings`, and `About`.
 - **Pardus 23 / Debian 12 compatibility:** Application styles (`usr/share/safebox/style.css`) load via `load_from_data` without GTK 4.10+ or Libadwaita 1.4+ only widgets. Supports both light and dark themes.
 - **Read-only Overview:** Displays session status, a single dynamic `Start`/`Stop` action, a `Diagnostics` shortcut, and four read-only summary rows (`Active Profile`, `Resource Allocation`, `Display Configuration`, `Isolation & Masking`).
-- **Dynamic OS detection and update status:** The `Target System` row in `About` reads the running operating system from `/etc/os-release`. The sidebar footer performs periodic background version checks using only the Python standard library and color-codes the status (`Up to date` green, `Update available` red, `Offline` and `Check failed` neutral). The `Version & Updates` section in `About` provides a manual `Check for Updates` button and an `Update` button (shown only when an update is available) backed by an `Adw.MessageDialog`-confirmed updater that validates official GitHub Releases URLs and `SHA256SUMS.txt` (`hmac.compare_digest`) across `deb`, `git`, `snap`, and fallback guidance.
+- **Dynamic OS detection, signed updates, and supply-chain security:** The `Target System` row in `About` reads the running operating system from `/etc/os-release`. The sidebar footer performs periodic background version checks using only the Python standard library and color-codes the status (`Up to date` green, `Update available` red, `Offline` and `Check failed` neutral). The `Version & Updates` section in `About` displays package integrity/signature status, provides a manual `Check for Updates` button, and runs an `Adw.MessageDialog`-confirmed updater enforcing official GitHub Releases URL prefixes, `SHA256SUMS.txt` (`hmac.compare_digest`), and fail-closed `minisign` (Ed25519) signature verification when configured; releases also publish a CycloneDX 1.5 SBOM (`safebox-sbom.cdx.json`) and build provenance ([`docs/SUPPLY_CHAIN.md`](docs/SUPPLY_CHAIN.md)).
+- **RootFS Management Center and Wayland architectural preparation:** The `RootFS Management Center` in `Settings` shows version, disk/cache usage, core component/package summary, integrity verification, confirmed cache cleanup, and `.prev` rollback while locking maintenance actions during active sessions. A modular `DisplayBackend` layer in `safebox-core` preserves the default `Xephyr` (`x11`) flow while preparing `--display-backend` for future Wayland support.
+- **Optional session security report:** Disabled by default; when enabled in `Settings`, records profile, active mechanisms, open permissions, CPU/RAM summary, duration, file counts, watchdog alerts, and security check results without file contents or personal paths, with `0600` JSON and lightweight PDF export in `Console & Diagnostics`.
 - **Expanded background Diagnostics scan:** Clicking `Diagnostics` runs a non-blocking background health scan covering `safebox-core` version and `--ram-mb` flag compatibility, required system tools (`bwrap`, `Xephyr`, `systemd-run`, `dbus-daemon`, `fuse-overlayfs`), `/dev/fuse` and userns permissions, RootFS and `settings.json` integrity, and recent engine log errors, outputting actionable `[INFO]`, `[OK]`, `[WARN]`, and `[ERROR]` results.
 
 ### Desktop Environment: XFCE
@@ -125,10 +127,10 @@ Every control on the `Permissions & Sharing` page is documented below in plain t
 - **When enabled:** Transfers plain text only (`Host to Sandbox`, `Sandbox to Host`, or `Bidirectional`) while stripping unsafe ANSI/OSC, NUL, and BiDi control sequences (requires `xclip` or `xsel` on the host).
 - **When disabled / Security note:** Defaults to `Off`, keeping host and sandbox clipboards isolated. `Sandbox to Host` and `Bidirectional` carry password/token leak risks and display a high-impact warning badge.
 
-### One-time file import (`btn_import_file`)
-- **What it does:** Copies a single regular file (up to `256 MiB`) read-only into `~/Imported` and starts a new sandbox session.
-- **When used:** Lets you inspect a document or archive inside the sandbox without enabling a writable shared folder; the original host file is untouched.
-- **When unused / Security note:** Cannot be triggered while a session is already running; symlinks and special files are rejected.
+### Multi-file transfer queue and drag-and-drop (`btn_import_file`, `Gtk.DropTarget`)
+- **What it does:** Stages multiple regular files selected, dropped, or opened via `Open with SafeBox` (`safebox --import %F`) sequentially in a background queue (up to `64` files, `256 MiB` per file) as `0400` read-only copies.
+- **When used:** Displays file type, size, SHA-256 digest, status badge, and progress bar per item; files appear read-only under `~/Imported` inside the sandbox while leaving host originals untouched.
+- **When unused / Security note:** Directories, symlinks, hardlinks, special files, and files over `256 MiB` are rejected; cancelling or encountering an error cleanly removes partial `.tmp` copies.
 
 ## Supported Systems
 
@@ -144,16 +146,16 @@ Every control on the `Permissions & Sharing` page is documented below in plain t
 
 ### Prebuilt Distribution Packages (Recommended)
 
-Download the `v2.7.3` package for your distribution from [GitHub Releases (Latest)](https://github.com/winexee/safebox/releases/latest) and verify with `SHA256SUMS.txt`:
+Download the `v2.8.0` package for your distribution from [GitHub Releases (Latest)](https://github.com/winexee/safebox/releases/latest) and verify with `SHA256SUMS.txt`:
 
 | Distribution | Package | Install Command |
 |---|---|---|
-| **Debian 12 (Bookworm) / LMDE 6** | `safebox_2.7.3-1_debian12_amd64.deb` | `sudo apt install ./safebox_2.7.3-1_debian12_amd64.deb` |
-| **Pardus 23** | `safebox_2.7.3-1_pardus23_amd64.deb` | `sudo apt install ./safebox_2.7.3-1_pardus23_amd64.deb` |
-| **Debian 13 (Trixie) / Pardus 25** | `safebox_2.7.3-1_debian13_amd64.deb` | `sudo apt install ./safebox_2.7.3-1_debian13_amd64.deb` |
-| **Ubuntu 24.04+ / Mint 22+ / Pop!_OS** | `safebox_2.7.3-1_ubuntu24.04_amd64.deb` | `sudo apt install ./safebox_2.7.3-1_ubuntu24.04_amd64.deb` |
+| **Debian 12 (Bookworm) / LMDE 6** | `safebox_2.8.0-1_debian12_amd64.deb` | `sudo apt install ./safebox_2.8.0-1_debian12_amd64.deb` |
+| **Pardus 23** | `safebox_2.8.0-1_pardus23_amd64.deb` | `sudo apt install ./safebox_2.8.0-1_pardus23_amd64.deb` |
+| **Debian 13 (Trixie) / Pardus 25** | `safebox_2.8.0-1_debian13_amd64.deb` | `sudo apt install ./safebox_2.8.0-1_debian13_amd64.deb` |
+| **Ubuntu 24.04+ / Mint 22+ / Pop!_OS** | `safebox_2.8.0-1_ubuntu24.04_amd64.deb` | `sudo apt install ./safebox_2.8.0-1_ubuntu24.04_amd64.deb` |
 | **Generic Debian/Ubuntu (`glibc 2.36+`)** | `safebox_latest_amd64.deb` | `sudo apt install ./safebox_latest_amd64.deb` |
-| **Arch Linux / EndeavourOS / Manjaro / CachyOS** | `safebox-2.7.3-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./safebox-2.7.3-1-x86_64.pkg.tar.zst` |
+| **Arch Linux / EndeavourOS / Manjaro / CachyOS** | `safebox-2.8.0-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./safebox-2.8.0-1-x86_64.pkg.tar.zst` |
 
 ```bash
 curl -fLO https://github.com/winexee/safebox/releases/latest/download/safebox_latest_amd64.deb
@@ -183,6 +185,7 @@ sudo install -D -m 0755 usr/bin/safebox /usr/bin/safebox
 sudo install -d /usr/share/safebox
 sudo cp -a usr/share/safebox/. /usr/share/safebox/
 sudo install -D -m 0644 usr/share/applications/safebox.desktop /usr/share/applications/safebox.desktop
+sudo install -D -m 0644 usr/share/applications/safebox-open.desktop /usr/share/applications/safebox-open.desktop
 sudo install -D -m 0644 usr/share/applications/safebox-workspace.desktop /usr/share/applications/safebox-workspace.desktop
 safebox
 ```
@@ -226,11 +229,11 @@ SafeBox provides **layered application and filesystem isolation** to reduce risk
 - **Non-dumpable and `execve()` boundary:** The Linux kernel resets the `dumpable` flag across `execve()` of non-setuid binaries, so post-exec core dump protection is enforced by `RLIMIT_CORE=0`, while `ptrace` isolation relies on PID namespaces and Seccomp.
 - **Landlock kernel requirements:** Filesystem rules require Linux `5.13+` and TCP port blocking requires Linux `6.7+`; older kernels and `--experimental-sudo` sessions fall back gracefully.
 - **Non-systemd environments:** Without `systemd-run`, Cgroup v2 limits cannot be enforced and SafeBox fails closed with exit code `107`.
-- **Direct CLI usage:** Run `safebox-core --mode <host|rootfs> --desktop <xfce|openbox|icewm|auto> [--ram-mb <MB>] [--fullscreen] [--pids-max <N>] [--allow-swap] [--strict-seccomp] [--identity-mask] [--quarantine-export] [--landlock] [--non-dumpable] [--import-file <path>] [--experimental-writable] [--experimental-sudo]`. Inspect with `safebox-core status --json` and stop with `safebox-core stop`.
+- **Direct CLI usage:** Run `safebox-core --mode <host|rootfs> --desktop <xfce|openbox|icewm|auto> [--display-backend <x11|wayland>] [--ram-mb <MB>] [--fullscreen] [--pids-max <N>] [--allow-swap] [--strict-seccomp] [--identity-mask] [--quarantine-export] [--landlock] [--non-dumpable] [--import-file <path>]... [--experimental-writable] [--experimental-sudo]`. Inspect with `safebox-core status --json`, manage RootFS with `safebox-core rootfs <info|verify|clean-cache|rollback> --json`, and stop with `safebox-core stop`.
 
 ## Verification and Tests
 
-`v2.7.3` is verified with **126 Rust tests** (`82` `safebox-core` + `15` `cli_integration` + `29` `safebox-setup`), **72 Python unit tests**, a headless GTK4/Libadwaita GUI smoke test, and version consistency validation:
+`v2.8.0` is verified with **131 Rust tests** (`87` `safebox-core` + `15` `cli_integration` + `29` `safebox-setup`), **82 Python unit tests**, a headless GTK4/Libadwaita GUI smoke test, and version consistency validation:
 
 ```bash
 python3 tests/check_version_consistency.py

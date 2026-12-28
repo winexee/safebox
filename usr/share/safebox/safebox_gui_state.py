@@ -51,7 +51,7 @@ MAX_IMPORT_FILE_BYTES = 256 * 1024 * 1024
 MAX_IMPORT_QUEUE_FILES = 64
 TRANSFER_CHUNK_BYTES = 64 * 1024
 TRANSFER_STATUSES = ("pending", "copying", "completed", "rejected", "error")
-FALLBACK_APP_VERSION = "2.7.3"
+FALLBACK_APP_VERSION = "2.8.0"
 
 
 @dataclass(frozen=True)

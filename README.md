@@ -2,17 +2,17 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
-[![Release](https://img.shields.io/badge/Release-v2.7.3-brightgreen.svg)](https://github.com/winexee/safebox/releases)
+[![Release](https://img.shields.io/badge/Release-v2.8.0-brightgreen.svg)](https://github.com/winexee/safebox/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.82+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
 [![safebox](https://snapcraft.io/safebox/badge.svg)](https://snapcraft.io/safebox)
 
-**[English documentation (README.en.md)](README.en.md)** · **[Mimari ve geliştirici rehberi](docs/ARCHITECTURE.md)** · **[Güvenlik politikası](SECURITY.md)**
+**[English documentation (README.en.md)](README.en.md)** · **[Mimari ve geliştirici rehberi](docs/ARCHITECTURE.md)** · **[Tedarik zinciri güvenliği](docs/SUPPLY_CHAIN.md)** · **[Güvenlik politikası](SECURITY.md)**
 
 SafeBox, Linux üzerinde ayrı ve geçici bir masaüstü oturumu sunan, **Rust** ve **Bubblewrap** tabanlı bir **katmanlı uygulama ve dosya sistemi yalıtımı** (defense-in-depth) aracıdır. Kişisel dosyalarınızı ve ana sistem dizinlerini korumaya yardımcı olur; ancak bir hipervizör veya donanım tabanlı sanal makine (VM) değildir ve ana makinenin Linux çekirdeğini paylaşır.
 
-**v2.7.3:** Sol alt çubukta renkli güncelleme durumu (`Güncel` yeşil, `Güncel değil` kırmızı), `Hakkında` sayfasında manuel `Güncellemeleri Kontrol Et` düğmeli `Sürüm ve Güncelleme` bölümü ve kullanıcı onaylı, URL ile `SHA256SUMS.txt` (`hmac.compare_digest`) doğrulamalı güncelleme motoru (`deb`, `git`, `snap` ve yönlendirme) ekleyen yama sürümüdür (GTK 4.8.3 / Libadwaita 1.2.2 uyumlu). Yayımlanan paketler gömülü XFCE `rootfs.squashfs` imajını içerir; `Host Read-Only` yalnızca kullanıcı açıkça seçtiğinde çalışır.
+**v2.8.0:** Çoklu dosya aktarım kuyruğu ve sürükle-bırak (`Gtk.DropTarget`) + `SafeBox ile Aç` (`safebox-open.desktop`), isteğe bağlı gizlilik korumalı oturum güvenlik raporu (JSON ve Cairo/PangoCairo PDF), fail-closed `minisign` (Ed25519) imza doğrulaması + CycloneDX 1.5 SBOM + CI `cargo audit`, `RootFS Yönetim Merkezi` (bütünlük doğrulaması, aktif oturum kilidi, önbellek temizliği ve `.prev` atomik geri alma) ve `DisplayBackend` (Wayland hazırlığı, varsayılan `Xephyr` korunmuş) ekleyen özellik sürümüdür (GTK 4.8.3 / Libadwaita 1.2.2 uyumlu). Yayımlanan paketler gömülü XFCE `rootfs.squashfs` imajını içerir; `Host Read-Only` yalnızca kullanıcı açıkça seçtiğinde çalışır.
 
 > **Yalıtım sınırı:** SafeBox katmanlı uygulama ve dosya sistemi yalıtımı sağlar; donanım sanallaştırması değildir. Konuk uygulamalar ana makinenin Linux çekirdeğini paylaşır. Gerçek zararlı yazılım analizi veya çekirdek düzeyinde ayrım gerektiren işler için QEMU/KVM gibi bir sanal makine kullanın.
 
@@ -23,7 +23,9 @@ SafeBox, Linux üzerinde ayrı ve geçici bir masaüstü oturumu sunan, **Rust**
 - **6 düzenli bölüm:** `Genel Bakış`, `Kaynak ve Ekran`, `İzinler ve Paylaşım`, `Konsol ve Tanılama`, `Ayarlar` ve `Hakkında`.
 - **Pardus 23 / Debian 12 uyumluluğu:** Arayüz stilleri (`usr/share/safebox/style.css`) `load_from_data` ile yüklenir; GTK 4.10+ veya Libadwaita 1.4+ gerektiren bileşenler kullanılmaz. Açık ve koyu tema desteği sunar.
 - **Salt-okunur Genel Bakış:** Ana sayfada yalnızca oturum durumu, tek dinamik `Başlat`/`Durdur` düğmesi, `Tanılama` kısayolu ve aktif yapılandırmayı gösteren 4 salt-okunur özet satırı (`Aktif Profil`, `Kaynak Tahsisi`, `Ekran Yapılandırması`, `Yalıtım ve Maskeleme`) yer alır.
-- **Dinamik sistem tespiti ve güncelleme durumu:** `Hakkında` sayfasındaki `Hedef Sistem` satırı çalışan işletim sistemini `/etc/os-release` dosyasından otomatik okur. Sol kenar çubuğunun altındaki sürüm etiketi yalnızca Python standart kütüphanesiyle periyodik güncelleme kontrolü yapar ve durum bilgisini renkli gösterir (`Güncel` yeşil, `Güncel değil` kırmızı, `Çevrimdışı` ve `Kontrol edilemedi` nötr). `Hakkında` sayfasındaki `Sürüm ve Güncelleme` bölümü manuel `Güncellemeleri Kontrol Et` düğmesi ve yalnızca yeni sürüm bulunduğunda görünen, `Adw.MessageDialog` onaylı, resmi GitHub Releases URL ön eki ile `SHA256SUMS.txt` (`hmac.compare_digest`) doğrulaması yapan güncelleyici (`deb`, `git`, `snap` ve yönlendirme desteği) sunar.
+- **Dinamik sistem tespiti, imzalı güncelleme ve tedarik zinciri güvenliği:** `Hakkında` sayfasındaki `Hedef Sistem` satırı çalışan işletim sistemini `/etc/os-release` dosyasından otomatik okur. Sol kenar çubuğunun altındaki sürüm etiketi yalnızca Python standart kütüphanesiyle periyodik güncelleme kontrolü yapar ve durum bilgisini renkli gösterir (`Güncel` yeşil, `Güncel değil` kırmızı, `Çevrimdışı` ve `Kontrol edilemedi` nötr). `Hakkında` sayfasındaki `Sürüm ve Güncelleme` bölümü paket bütünlüğü/imza durumunu, manuel `Güncellemeleri Kontrol Et` düğmesini ve `Adw.MessageDialog` onaylı, resmi GitHub Releases URL ön eki, `SHA256SUMS.txt` (`hmac.compare_digest`) ve yapılandırıldığında fail-closed `minisign` (Ed25519) imza doğrulaması yapan güncelleyiciyi sunar; sürümlerde CycloneDX 1.5 SBOM (`safebox-sbom.cdx.json`) ve build provenance üretilir ([`docs/SUPPLY_CHAIN.md`](docs/SUPPLY_CHAIN.md)).
+- **RootFS Yönetim Merkezi ve Wayland mimari hazırlığı:** `Ayarlar` sayfasındaki `RootFS Yönetim Merkezi` sürüm, disk/önbellek kullanımı, temel bileşen/paket özeti, bütünlük doğrulaması, onaylı önbellek temizliği ve `.prev` yedeğinden geri alma sunar; etkin oturum varken bakım işlemleri kilitlenir. Çekirdekteki modüler `DisplayBackend` katmanı varsayılan `Xephyr` (`x11`) akışını korurken gelecekteki Wayland desteği için `--display-backend` yapılandırma iskeletini hazırlar.
+- **İsteğe bağlı oturum güvenlik raporu:** Varsayılan olarak kapalı gelir; `Ayarlar` üzerinden etkinleştirildiğinde dosya içeriği veya kişisel yollar içermeden profil, mekanizmalar, açık izinler, CPU/RAM özeti, süre, dosya sayıları, watchdog uyarıları ve kontrol sonuçlarını `Konsol ve Tanılama` bölümünden `0600` izinli JSON veya hafif PDF olarak dışa aktarır.
 - **Gelişmiş arka plan Tanılama taraması:** `Tanılama` düğmesi arayüzü dondurmadan arka planda `safebox-core` sürüm/bayrak uyumunu (`--ram-mb`), kritik sistem araçlarını (`bwrap`, `Xephyr`, `systemd-run`, `dbus-daemon`, `fuse-overlayfs`), `/dev/fuse` ve userns izinlerini, RootFS ve `settings.json` bütünlüğünü ve son motor günlüğü hatalarını tarayıp `[BİLGİ]`, `[OK]`, `[UYARI]`, `[HATA]` etiketleriyle çözüm önerileri sunar.
 
 ### Masaüstü Ortamı: XFCE
@@ -125,10 +127,10 @@ Aşağıdaki liste `İzinler ve Paylaşım` sayfasındaki tüm gerçek seçenekl
 - **Açık olduğunda:** Seçilen yöne göre (`Bilgisayardan Sanal Alana`, `Sanal Alandan Bilgisayara` veya `Çift Taraflı`) düz metin aktarılır; zararlı ANSI/OSC, NUL ve BiDi kontrol karakterleri otomatik temizlenir (ana sistemde `xclip` veya `xsel` gerekir).
 - **Kapalı olduğunda / Güvenlik notu:** Varsayılan olarak `Kapalı` gelir ve panolar tamamen ayrı kalır. `Sanal Alandan Bilgisayara` ve `Çift Taraflı` modları parola/token sızıntısı riski taşıdığı için arayüzde yüksek etki uyarısı gösterir.
 
-### Tek seferlik dosya içe aktarma (`btn_import_file`)
-- **Ne yapar?** Ana bilgisayardan seçtiğiniz tek bir normal dosyayı (en fazla `256 MiB`) sanal alana salt-okunur olarak kopyalayıp yeni oturum başlatır.
-- **Açık olduğunda / Kullanıldığında:** Seçilen dosya sanal alan içinde `~/Imported` dizininde salt-okunur görünür; orijinal dosya değiştirilmez ve klasör paylaşımı açmaya gerek kalmaz.
-- **Kapalı olduğunda / Güvenlik notu:** Oturum çalışırken yeni içe aktarma yapılamaz; sembolik bağlantılar ve özel dosyalar güvenlik gereği reddedilir.
+### Çoklu dosya aktarım kuyruğu ve sürükle-bırak (`btn_import_file`, `Gtk.DropTarget`)
+- **Ne yapar?** Ana bilgisayardan seçtiğiniz, sürükleyip bıraktığınız veya dosya yöneticisinde `SafeBox ile Aç` (`safebox --import %F`) ile gönderdiğiniz birden fazla normal dosyayı (en fazla `64` dosya, dosya başına en fazla `256 MiB`) arka plan kuyruğunda sırayla sanal alana salt-okunur (`0400`) hazırlar.
+- **Açık olduğunda / Kullanıldığında:** Her dosya için tür, boyut, SHA-256 özeti, durum etiketi ve ilerleme çubuğu gösterilir; dosyalar sanal alan içinde `~/Imported` dizininde salt-okunur görünür ve orijinal dosyalar değiştirilmez.
+- **Kapalı olduğunda / Güvenlik notu:** Dizinler, sembolik bağlantılar (symlink), hardlink'ler, özel dosyalar ve `256 MiB` üstü dosyalar reddedilir; iptal veya hata durumunda yarım kalan `.tmp` kopyalar güvenli biçimde silinir.
 
 ## Desteklenen Sistemler
 
@@ -144,16 +146,16 @@ Aşağıdaki liste `İzinler ve Paylaşım` sayfasındaki tüm gerçek seçenekl
 
 ### Hazır Dağıtım Paketleri (Önerilen)
 
-Her dağıtım için uygun `v2.7.3` paketini [GitHub Releases (Latest)](https://github.com/winexee/safebox/releases/latest) sayfasından indirin ve `SHA256SUMS.txt` ile doğrulayın:
+Her dağıtım için uygun `v2.8.0` paketini [GitHub Releases (Latest)](https://github.com/winexee/safebox/releases/latest) sayfasından indirin ve `SHA256SUMS.txt` ile doğrulayın:
 
 | Dağıtım | İndirilecek Paket | Kurulum Komutu |
 |---|---|---|
-| **Debian 12 (Bookworm) / LMDE 6** | `safebox_2.7.3-1_debian12_amd64.deb` | `sudo apt install ./safebox_2.7.3-1_debian12_amd64.deb` |
-| **Pardus 23** | `safebox_2.7.3-1_pardus23_amd64.deb` | `sudo apt install ./safebox_2.7.3-1_pardus23_amd64.deb` |
-| **Debian 13 (Trixie) / Pardus 25** | `safebox_2.7.3-1_debian13_amd64.deb` | `sudo apt install ./safebox_2.7.3-1_debian13_amd64.deb` |
-| **Ubuntu 24.04+ / Mint 22+ / Pop!_OS** | `safebox_2.7.3-1_ubuntu24.04_amd64.deb` | `sudo apt install ./safebox_2.7.3-1_ubuntu24.04_amd64.deb` |
+| **Debian 12 (Bookworm) / LMDE 6** | `safebox_2.8.0-1_debian12_amd64.deb` | `sudo apt install ./safebox_2.8.0-1_debian12_amd64.deb` |
+| **Pardus 23** | `safebox_2.8.0-1_pardus23_amd64.deb` | `sudo apt install ./safebox_2.8.0-1_pardus23_amd64.deb` |
+| **Debian 13 (Trixie) / Pardus 25** | `safebox_2.8.0-1_debian13_amd64.deb` | `sudo apt install ./safebox_2.8.0-1_debian13_amd64.deb` |
+| **Ubuntu 24.04+ / Mint 22+ / Pop!_OS** | `safebox_2.8.0-1_ubuntu24.04_amd64.deb` | `sudo apt install ./safebox_2.8.0-1_ubuntu24.04_amd64.deb` |
 | **Genel Debian/Ubuntu uyumlu (`glibc 2.36+`)** | `safebox_latest_amd64.deb` | `sudo apt install ./safebox_latest_amd64.deb` |
-| **Arch Linux / EndeavourOS / Manjaro / CachyOS** | `safebox-2.7.3-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./safebox-2.7.3-1-x86_64.pkg.tar.zst` |
+| **Arch Linux / EndeavourOS / Manjaro / CachyOS** | `safebox-2.8.0-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./safebox-2.8.0-1-x86_64.pkg.tar.zst` |
 
 ```bash
 curl -fLO https://github.com/winexee/safebox/releases/latest/download/safebox_latest_amd64.deb
@@ -183,6 +185,7 @@ sudo install -D -m 0755 usr/bin/safebox /usr/bin/safebox
 sudo install -d /usr/share/safebox
 sudo cp -a usr/share/safebox/. /usr/share/safebox/
 sudo install -D -m 0644 usr/share/applications/safebox.desktop /usr/share/applications/safebox.desktop
+sudo install -D -m 0644 usr/share/applications/safebox-open.desktop /usr/share/applications/safebox-open.desktop
 sudo install -D -m 0644 usr/share/applications/safebox-workspace.desktop /usr/share/applications/safebox-workspace.desktop
 safebox
 ```
@@ -226,11 +229,11 @@ SafeBox, **katmanlı uygulama ve dosya sistemi yalıtımı** ile günlük gezint
 - **Non-dumpable ve `execve()` sınırı:** Linux çekirdeği non-setuid ikililerin `execve()` çağrısında `dumpable` bayrağını sıfırladığından `exec` sonrası core dump koruması `RLIMIT_CORE=0`, `ptrace` koruması ise PID ad alanı ve Seccomp ile sağlanır.
 - **Landlock çekirdek gereksinimi:** Dosya sistemi kuralları Linux `5.13+`, TCP port engeli Linux `6.7+` gerektirir; desteklenmeyen sistemlerde veya `--experimental-sudo` altında zarif geri düşüş yapılır.
 - **Non-systemd ortamlar:** `systemd-run` bulunmayan dağıtımlarda Cgroup v2 kaynak sınırları uygulanamadığı için SafeBox fail-closed (çıkış kodu `107`) davranır.
-- **CLI ile kullanım:** Doğrudan `safebox-core --mode <host|rootfs> --desktop <xfce|openbox|icewm|auto> [--ram-mb <MB>] [--fullscreen] [--pids-max <N>] [--allow-swap] [--strict-seccomp] [--identity-mask] [--quarantine-export] [--landlock] [--non-dumpable] [--import-file <yol>] [--experimental-writable] [--experimental-sudo]` ile çalıştırılabilir; durum için `safebox-core status --json`, durdurmak için `safebox-core stop` kullanılır.
+- **CLI ile kullanım:** Doğrudan `safebox-core --mode <host|rootfs> --desktop <xfce|openbox|icewm|auto> [--display-backend <x11|wayland>] [--ram-mb <MB>] [--fullscreen] [--pids-max <N>] [--allow-swap] [--strict-seccomp] [--identity-mask] [--quarantine-export] [--landlock] [--non-dumpable] [--import-file <yol>]... [--experimental-writable] [--experimental-sudo]` ile çalıştırılabilir; durum için `safebox-core status --json`, RootFS yönetimi için `safebox-core rootfs <info|verify|clean-cache|rollback> --json`, durdurmak için `safebox-core stop` kullanılır.
 
 ## Doğrulama ve Testler
 
-`v2.7.3` sürümü toplam **126 Rust testi** (`82` `safebox-core` + `15` `cli_integration` + `29` `safebox-setup`), **72 Python birim testi**, GTK4/Libadwaita arayüz smoke testi ve sürüm tutarlılık denetimi ile doğrulanır:
+`v2.8.0` sürümü toplam **131 Rust testi** (`87` `safebox-core` + `15` `cli_integration` + `29` `safebox-setup`), **82 Python birim testi**, GTK4/Libadwaita arayüz smoke testi ve sürüm tutarlılık denetimi ile doğrulanır:
 
 ```bash
 python3 tests/check_version_consistency.py
