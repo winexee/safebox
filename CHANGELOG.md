@@ -1,3 +1,17 @@
+# SafeBox v2.7.3 (2026-12-28)
+
+## Türkçe
+
+- **Sol Alt Çubukta Renkli Güncelleme Durumu:** Sol alt sürüm bilgisi nötr sürüm metni ve ayrı durum etiketi olarak bölündü; açık ve koyu temada yüksek kontrastlı CSS sınıflarıyla `Güncel` yeşil (`.sb-update-current`), `Güncel değil` kırmızı (`.sb-update-outdated`) olarak renklendirildi.
+- **`Hakkında` Sayfasında `Sürüm ve Güncelleme` Bölümü:** `Sistem ve Altyapı` ile `Bağlantılar` arasına canlı güncelleme durumunu gösteren `Sürüm ve Güncelleme` grubu, arka planda çalışan manuel `Güncellemeleri Kontrol Et` düğmesi ve yalnızca yeni sürüm bulunduğunda görünen `Güncelle` düğmesi eklendi.
+- **Kullanıcı Onaylı ve Doğrulanmış Güncelleme Motoru:** `Güncelle` seçildiğinde `Adw.MessageDialog` ile onay alan; `deb` kurulumlarında resmi GitHub Releases HTTPS URL ön eki ve `SHA256SUMS.txt` (`hmac.compare_digest`) özet doğrulaması sonrası `pkexec apt install -y` çalıştıran, `git` depolarında kirli çalışma ağacı denetimiyle `git pull --ff-only` ve `cargo build` uygulayan, `snap` ve diğer ortamlarda güvenli yönlendirme sunan güncelleme motoru eklendi.
+
+## English
+
+- **Color-Coded Sidebar Update Status:** Split the sidebar footer into neutral version text and a dedicated status label styled with high-contrast light/dark CSS classes (`Up to date` in green via `.sb-update-current`, `Update available` in red via `.sb-update-outdated`).
+- **`Version & Updates` Section in `About`:** Added a `Version & Updates` group between `System & Infrastructure` and `Links` showing live version/update status, a background manual `Check for Updates` button, and an `Update` button shown only when an update is available.
+- **User-Confirmed Verified Updater Engine:** Added an `Adw.MessageDialog`-confirmed updater supporting `deb` packages (official GitHub Releases HTTPS URL validation, `SHA256SUMS.txt` verification with `hmac.compare_digest`, and `pkexec apt install -y`), clean `git` checkouts (`git pull --ff-only` and `cargo build`), `snap` refresh instructions, and fallback release page navigation.
+
 # SafeBox v2.7.2 (2026-12-28)
 
 ## Türkçe
