@@ -183,6 +183,10 @@ def main():
                 assert gui.language == "en"
                 assert gui.btn_start.get_label() == safebox_gui_state.translate("en", "start")
                 assert gui.window_title.get_subtitle() == safebox_gui_state.translate("en", "subtitle")
+                assert gui.about_updates_group.get_title() == "Version &amp; Updates" or gui.about_updates_group.get_title() == "Version & Updates"
+                assert gui.about_version_row.get_title() == "Version"
+                assert gui.btn_check_updates.get_label() == "Check for Updates"
+                assert gui.btn_apply_update.get_label() == "Update"
                 wait_layout_and_check(
                     safebox_gui_state.translate("en", f"sandbox_mode_{expected_mode}")
                 )
@@ -190,6 +194,22 @@ def main():
                 gui.language_combo.set_selected(0)
                 assert gui.language == "tr"
                 assert gui.btn_start.get_label() == safebox_gui_state.translate("tr", "start")
+                assert gui.about_updates_group.get_title() == "Sürüm ve Güncelleme"
+                assert gui.about_version_row.get_title() == "Sürüm"
+                assert not gui.about_version_row.get_use_markup()
+                assert gui.btn_check_updates.get_label() == "Güncellemeleri Kontrol Et"
+                assert gui.btn_apply_update.get_label() == "Güncelle"
+                assert not gui.btn_apply_update.get_visible()
+                gui._apply_update_check_result(gui.version, None)
+                assert gui.sidebar_footer_status.has_css_class("sb-update-current")
+                assert not gui.btn_apply_update.get_visible()
+                gui._apply_update_check_result("99.0.0", None)
+                assert gui.sidebar_footer_status.has_css_class("sb-update-outdated")
+                assert gui.btn_apply_update.get_visible()
+                gui._apply_update_check_result(None, "offline")
+                assert not gui.sidebar_footer_status.has_css_class("sb-update-current")
+                assert not gui.sidebar_footer_status.has_css_class("sb-update-outdated")
+                assert not gui.btn_apply_update.get_visible()
                 # At startup, no security profile is pre-selected until the user chooses one.
                 assert gui.selected_profile is None
                 assert gui.active_profile_name is None

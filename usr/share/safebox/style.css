@@ -100,6 +100,16 @@ window.safebox-main popover.background > arrow {
     border-top: 1px solid @sb_border;
 }
 
+.sb-update-current {
+    color: #1E8E3E;
+    font-weight: 600;
+}
+
+.sb-update-outdated {
+    color: #C5221F;
+    font-weight: 600;
+}
+
 /* Typography */
 .sb-page-title {
     font-size: 22px;
@@ -409,6 +419,14 @@ window.safebox-main:not(.light) .sb-sidebar list.navigation-sidebar > row:select
 window.safebox-main:not(.light) .sb-sidebar-footer {
     color: #8B949E;
     border-top: 1px solid #373E47;
+}
+
+window.safebox-main:not(.light) .sb-update-current {
+    color: #3FB950;
+}
+
+window.safebox-main:not(.light) .sb-update-outdated {
+    color: #F87171;
 }
 
 window.safebox-main:not(.light) .sb-page-title,

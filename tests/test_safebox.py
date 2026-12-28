@@ -3194,6 +3194,232 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
         ) as fh:
             self.assertIn("safebox-workspace.desktop", fh.read())
 
+    def test_update_status_css_install_detection_deb_target_and_sha256_verification(self):
+        import hashlib
+
+        # 1. _detect_install_method(): snap / git / deb / other
+        self.assertEqual(
+            safebox_gui._detect_install_method(
+                app_file="/usr/share/safebox/safebox_gui.py",
+                environ={"SNAP": "/snap/safebox/current"},
+            ),
+            ("snap", "/snap/safebox/current"),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            git_repo = os.path.join(td, "repo")
+            os.makedirs(os.path.join(git_repo, ".git"))
+            nested_py = os.path.join(git_repo, "usr", "share", "safebox", "safebox_gui.py")
+            os.makedirs(os.path.dirname(nested_py))
+            with open(nested_py, "w", encoding="utf-8") as fh:
+                fh.write("# stub\n")
+            self.assertEqual(
+                safebox_gui._detect_install_method(app_file=nested_py, environ={}),
+                ("git", os.path.realpath(git_repo)),
+            )
+
+            other_py = os.path.join(td, "opt", "safebox", "safebox_gui.py")
+            os.makedirs(os.path.dirname(other_py))
+            with open(other_py, "w", encoding="utf-8") as fh:
+                fh.write("# stub\n")
+            self.assertEqual(
+                safebox_gui._detect_install_method(app_file=other_py, environ={})[0],
+                "other",
+            )
+
+        dpkg_ok = subprocess.CompletedProcess(
+            args=["dpkg", "-s", "safebox"],
+            returncode=0,
+            stdout="Package: safebox\nStatus: install ok installed\n",
+            stderr="",
+        )
+        dpkg_fail = subprocess.CompletedProcess(
+            args=["dpkg", "-s", "safebox"],
+            returncode=1,
+            stdout="",
+            stderr="not installed",
+        )
+        with mock.patch("os.path.realpath", return_value="/usr/share/safebox/safebox_gui.py"):
+            self.assertEqual(
+                safebox_gui._detect_install_method(
+                    app_file="/usr/share/safebox/safebox_gui.py",
+                    environ={},
+                    run_fn=lambda *a, **kw: dpkg_ok,
+                ),
+                ("deb", "/usr/share/safebox"),
+            )
+            self.assertEqual(
+                safebox_gui._detect_install_method(
+                    app_file="/usr/share/safebox/safebox_gui.py",
+                    environ={},
+                    run_fn=lambda *a, **kw: dpkg_fail,
+                )[0],
+                "other",
+            )
+
+        # 2. .deb distro target matching (pardus23, debian12, debian13, ubuntu24.04)
+        with tempfile.TemporaryDirectory() as td:
+            cases = [
+                ("ID=pardus\nVERSION_ID=\"23.2\"\n", "x86_64", "pardus23"),
+                ("ID=debian\nVERSION_ID=\"12\"\n", "x86_64", "debian12"),
+                ("ID=debian\nVERSION_ID=\"13\"\n", "x86_64", "debian13"),
+                ("ID=pardus\nVERSION_ID=\"25.0\"\n", "x86_64", "debian13"),
+                ("ID=ubuntu\nVERSION_ID=\"24.04\"\n", "x86_64", "ubuntu24.04"),
+                ("ID=ubuntu\nVERSION_ID=\"22.04\"\n", "x86_64", None),
+                ("ID=arch\n", "x86_64", None),
+                ("ID=debian\nVERSION_ID=\"12\"\n", "aarch64", None),
+            ]
+            for idx, (content, arch, expected_target) in enumerate(cases):
+                os_rel = os.path.join(td, f"os-release-{idx}")
+                with open(os_rel, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+                self.assertEqual(
+                    safebox_gui.match_deb_distro_target(
+                        os_release_path=os_rel, arch=arch
+                    ),
+                    expected_target,
+                )
+
+        # 3. URL prefix validation & SHA256SUMS.txt digest verification (match / mismatch / missing)
+        self.assertTrue(
+            safebox_gui.is_trusted_github_release_asset_url(
+                "https://github.com/winexee/safebox/releases/download/v2.7.3/safebox_2.7.3-1_debian12_amd64.deb"
+            )
+        )
+        self.assertFalse(
+            safebox_gui.is_trusted_github_release_asset_url(
+                "http://github.com/winexee/safebox/releases/download/v2.7.3/SHA256SUMS.txt"
+            )
+        )
+        self.assertFalse(
+            safebox_gui.is_trusted_github_release_asset_url(
+                "https://evil.example.com/winexee/safebox/releases/download/v2.7.3/SHA256SUMS.txt"
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            deb_file = os.path.join(td, "safebox_2.7.3-1_pardus23_amd64.deb")
+            payload_bytes = b"fake-deb-binary-payload-for-sha256-test"
+            with open(deb_file, "wb") as fh:
+                fh.write(payload_bytes)
+            real_sha = hashlib.sha256(payload_bytes).hexdigest()
+            wrong_sha = "0" * 64
+            sums_txt = (
+                f"{real_sha}  safebox_2.7.3-1_pardus23_amd64.deb\n"
+                f"{'a' * 64}  safebox_2.7.3-1_debian13_amd64.deb\n"
+            )
+            parsed = safebox_gui.parse_sha256sums_for_asset(
+                sums_txt, "safebox_2.7.3-1_pardus23_amd64.deb"
+            )
+            self.assertEqual(parsed, real_sha)
+            self.assertIsNone(
+                safebox_gui.parse_sha256sums_for_asset(
+                    sums_txt, "safebox_2.7.3-1_ubuntu24.04_amd64.deb"
+                )
+            )
+            self.assertTrue(safebox_gui.verify_file_sha256(deb_file, parsed))
+            self.assertFalse(safebox_gui.verify_file_sha256(deb_file, wrong_sha))
+
+            # Reject untrusted URL inside _execute_verified_deb_update before touching pkexec/downloads
+            gui_u = safebox_gui.SafeBoxGUI.__new__(safebox_gui.SafeBoxGUI)
+            with mock.patch.object(
+                safebox_gui,
+                "fetch_latest_release_manifest",
+                return_value=(
+                    "2.7.3",
+                    {
+                        "safebox_2.7.3-1_pardus23_amd64.deb": "https://attacker.invalid/safebox.deb",
+                        "SHA256SUMS.txt": "https://github.com/winexee/safebox/releases/download/v2.7.3/SHA256SUMS.txt",
+                    },
+                    None,
+                ),
+            ):
+                ok_url, msg_url = gui_u._execute_verified_deb_update(
+                    "pardus23", "2.7.3", "tr"
+                )
+            self.assertFalse(ok_url)
+            self.assertIn("reddedildi", msg_url)
+
+        # 4. Sidebar footer & About status CSS classes (.sb-update-current / .sb-update-outdated) and Update button visibility
+        class _CssLabel:
+            def __init__(self):
+                self.text = ""
+                self.tooltip = None
+                self.classes = set()
+
+            def set_text(self, val):
+                self.text = val
+
+            def set_tooltip_text(self, val):
+                self.tooltip = val
+
+            def add_css_class(self, cls):
+                self.classes.add(cls)
+
+            def remove_css_class(self, cls):
+                self.classes.discard(cls)
+
+        class _ActionRowStub:
+            def __init__(self):
+                self.subtitle = ""
+
+            def set_subtitle(self, val):
+                self.subtitle = val
+
+        class _ActionBtnStub:
+            def __init__(self):
+                self.visible = False
+                self.sensitive = True
+                self.label = ""
+
+            def set_visible(self, val):
+                self.visible = bool(val)
+
+            def set_sensitive(self, val):
+                self.sensitive = bool(val)
+
+            def set_label(self, val):
+                self.label = val
+
+        gui = safebox_gui.SafeBoxGUI.__new__(safebox_gui.SafeBoxGUI)
+        gui.version = "2.7.2"
+        gui.language = "tr"
+        gui._closing = False
+        gui._update_check_in_progress = False
+        gui._update_install_in_progress = False
+        gui.sidebar_footer_box = _CssLabel()
+        gui.sidebar_footer = _CssLabel()
+        gui.sidebar_footer_status = _CssLabel()
+        gui.about_version_row = _ActionRowStub()
+        gui.btn_update_status_badge = _CssLabel()
+        gui.btn_check_updates = _ActionBtnStub()
+        gui.btn_apply_update = _ActionBtnStub()
+
+        # Up to date -> .sb-update-current, Update button hidden
+        gui._apply_update_check_result("2.7.2", None)
+        self.assertEqual(gui.sidebar_footer.text, "v2.7.2 · ")
+        self.assertEqual(gui.sidebar_footer_status.text, "Güncel")
+        self.assertIn("sb-update-current", gui.sidebar_footer_status.classes)
+        self.assertNotIn("sb-update-outdated", gui.sidebar_footer_status.classes)
+        self.assertIn("sb-update-current", gui.btn_update_status_badge.classes)
+        self.assertFalse(gui.btn_apply_update.visible)
+        self.assertIn("2.7.2 · Güncel", gui.about_version_row.subtitle)
+
+        # Outdated -> .sb-update-outdated, Update button visible
+        gui._apply_update_check_result("2.7.3", None)
+        self.assertEqual(gui.sidebar_footer_status.text, "Güncel değil")
+        self.assertIn("sb-update-outdated", gui.sidebar_footer_status.classes)
+        self.assertNotIn("sb-update-current", gui.sidebar_footer_status.classes)
+        self.assertIn("sb-update-outdated", gui.btn_update_status_badge.classes)
+        self.assertTrue(gui.btn_apply_update.visible)
+        self.assertIn("En son: 2.7.3", gui.about_version_row.subtitle)
+
+        # Offline -> neither green nor red class, Update button hidden
+        gui._apply_update_check_result(None, "offline")
+        self.assertEqual(gui.sidebar_footer_status.text, "Çevrimdışı")
+        self.assertEqual(gui.sidebar_footer_status.classes, set())
+        self.assertEqual(gui.btn_update_status_badge.classes, set())
+        self.assertFalse(gui.btn_apply_update.visible)
+
 
 if __name__ == "__main__":
     unittest.main()

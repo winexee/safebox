@@ -4,6 +4,8 @@
 
 import collections
 import glob
+import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -13,6 +15,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -103,6 +106,10 @@ window.safebox-main popover > arrow,
 window.safebox-main popover.background > arrow {
     background-color: @sb_popover_bg;
 }
+.sb-update-current { color: #1E8E3E; font-weight: 600; }
+.sb-update-outdated { color: #C5221F; font-weight: 600; }
+window.safebox-main:not(.light) .sb-update-current { color: #3FB950; }
+window.safebox-main:not(.light) .sb-update-outdated { color: #F87171; }
 """
 
 
@@ -118,7 +125,7 @@ APP_CSS = _load_app_css()
 
 _UI_LABELS = {
     "tr": {
-        "sidebar_footer_checking": "v{version} · Kontrol ediliyor",
+        "sidebar_footer_checking": "v{version} · Kontrol ediliyor…",
         "sidebar_footer_up_to_date": "v{version} · Güncel",
         "sidebar_footer_outdated": "v{version} · Güncel değil",
         "sidebar_footer_offline": "v{version} · Çevrimdışı",
@@ -168,7 +175,7 @@ _UI_LABELS = {
         "about_github": "GitHub",
     },
     "en": {
-        "sidebar_footer_checking": "v{version} · Checking",
+        "sidebar_footer_checking": "v{version} · Checking…",
         "sidebar_footer_up_to_date": "v{version} · Up to date",
         "sidebar_footer_outdated": "v{version} · Update available",
         "sidebar_footer_offline": "v{version} · Offline",
@@ -260,11 +267,19 @@ def _detect_host_os_name(os_release_path="/etc/os-release"):
 _GITHUB_RELEASES_API_URL = (
     "https://api.github.com/repos/winexee/safebox/releases/latest"
 )
+_GITHUB_RELEASES_PAGE_URL = "https://github.com/winexee/safebox/releases/latest"
+_GITHUB_DOWNLOAD_URL_PREFIX = (
+    "https://github.com/winexee/safebox/releases/download/"
+)
 _UPDATE_CHECK_INITIAL_DELAY_SECONDS = 3
 _UPDATE_CHECK_INTERVAL_SECONDS = 3600
 _UPDATE_CHECK_TIMEOUT_SECONDS = 5
+_UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 120
 _MAX_UPDATE_RESPONSE_BYTES = 512 * 1024
+_MAX_SHA256SUMS_BYTES = 256 * 1024
+_MAX_DEB_DOWNLOAD_BYTES = 900 * 1024 * 1024
 _SEMVER_RE = re.compile(r"^[vV]?(\d+(?:\.\d+)*)")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 def parse_version_tuple(version_str):
@@ -375,6 +390,207 @@ def fetch_latest_release_version(
     """Fetch the latest SafeBox release tag via GitHub API, with read-only git fallback."""
     version, _failure = fetch_latest_release_info(timeout=timeout, repo_dir=repo_dir)
     return version
+
+
+def _parse_os_release_dict(os_release_path="/etc/os-release"):
+    info = {}
+    try:
+        with open(os_release_path, "r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+                    value = value[1:-1]
+                info[key.strip()] = value
+    except OSError:
+        info = {}
+    return info
+
+
+def match_deb_distro_target(os_release_path="/etc/os-release", arch=None):
+    """Map /etc/os-release and machine architecture to a published .deb matrix target.
+
+    Returns one of 'pardus23', 'debian12', 'debian13', 'ubuntu24.04', or None.
+    """
+    machine = (arch or platform.machine() or "").strip().lower()
+    if machine not in ("x86_64", "amd64"):
+        return None
+    info = _parse_os_release_dict(os_release_path=os_release_path)
+    distro_id = (info.get("ID") or "").strip().lower()
+    version_id = (info.get("VERSION_ID") or "").strip()
+    codename = (info.get("VERSION_CODENAME") or "").strip().lower()
+    major_match = re.match(r"^(\d+)", version_id)
+    major = int(major_match.group(1)) if major_match else None
+
+    if distro_id == "pardus":
+        if major == 23 or codename == "yirmiuc":
+            return "pardus23"
+        if (major is not None and major >= 25) or codename == "yirmibes":
+            return "debian13"
+        return None
+    if distro_id == "debian":
+        if major == 12 or codename == "bookworm":
+            return "debian12"
+        if (major is not None and major >= 13) or codename in ("trixie", "forky", "sid"):
+            return "debian13"
+        return None
+    if distro_id == "ubuntu":
+        if major is not None and major >= 24:
+            return "ubuntu24.04"
+        return None
+    return None
+
+
+def _detect_install_method(
+    app_file=None,
+    environ=None,
+    run_fn=subprocess.run,
+):
+    """Return (kind, detail) where kind is 'snap', 'git', 'deb', or 'other'."""
+    env = os.environ if environ is None else environ
+    if env.get("SNAP"):
+        return "snap", env.get("SNAP")
+
+    resolved_file = os.path.realpath(app_file or __file__)
+    cur = os.path.dirname(resolved_file)
+    for _ in range(8):
+        if os.path.exists(os.path.join(cur, ".git")):
+            return "git", cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+
+    app_dir = os.path.dirname(resolved_file)
+    if app_dir == "/usr/share/safebox" or app_dir.startswith("/usr/share/safebox/"):
+        try:
+            res = run_fn(
+                ["dpkg", "-s", "safebox"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if res.returncode == 0 and "Status: install ok installed" in (res.stdout or ""):
+                return "deb", "/usr/share/safebox"
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    return "other", app_dir
+
+
+def is_trusted_github_release_asset_url(url):
+    """Allow only official HTTPS GitHub release download URLs for winexee/safebox."""
+    return (
+        isinstance(url, str)
+        and url.startswith(_GITHUB_DOWNLOAD_URL_PREFIX)
+        and len(url) > len(_GITHUB_DOWNLOAD_URL_PREFIX)
+        and not any(ch.isspace() for ch in url)
+    )
+
+
+def parse_sha256sums_for_asset(sums_text, asset_name):
+    """Extract the 64-hex SHA-256 digest for exact `asset_name` from SHA256SUMS.txt."""
+    if not isinstance(sums_text, str) or not asset_name:
+        return None
+    for raw_line in sums_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, raw_target = parts[0].strip(), parts[1].strip()
+        if raw_target.startswith("*"):
+            raw_target = raw_target[1:]
+        if raw_target.startswith("./"):
+            raw_target = raw_target[2:]
+        if raw_target == asset_name and _SHA256_HEX_RE.match(digest):
+            return digest.lower()
+    return None
+
+
+def verify_file_sha256(file_path, expected_hex):
+    """Verify file SHA-256 against expected_hex in constant time via hmac.compare_digest."""
+    if not isinstance(expected_hex, str) or not _SHA256_HEX_RE.match(expected_hex.strip()):
+        return False
+    hasher = hashlib.sha256()
+    with open(file_path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hmac.compare_digest(hasher.hexdigest().lower(), expected_hex.strip().lower())
+
+
+def fetch_latest_release_manifest(timeout=15):
+    """Fetch and parse GitHub /releases/latest JSON with 512 KiB cap and HTTPException safety.
+
+    Returns (version_str, assets_url_map, error_detail).
+    """
+    req = urllib.request.Request(
+        _GITHUB_RELEASES_API_URL,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "SafeBox",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status_code = getattr(resp, "status", 200)
+            if status_code != 200:
+                return None, None, f"HTTP {status_code}"
+            raw_bytes = resp.read(_MAX_UPDATE_RESPONSE_BYTES + 1)
+            if len(raw_bytes) > _MAX_UPDATE_RESPONSE_BYTES:
+                return None, None, "GitHub API response exceeded 512 KiB limit"
+            payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        return None, None, f"HTTP {exc.code}"
+    except (http.client.HTTPException, ValueError, urllib.error.URLError, TimeoutError, OSError) as exc:
+        return None, None, safe_display_text(exc, max_chars=240)
+
+    if not isinstance(payload, dict):
+        return None, None, "Invalid JSON payload"
+    tag = payload.get("tag_name")
+    if not isinstance(tag, str) or parse_version_tuple(tag) is None:
+        return None, None, "Invalid or missing tag_name"
+    assets_raw = payload.get("assets")
+    assets = {}
+    if isinstance(assets_raw, list):
+        for item in assets_raw:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            dl_url = item.get("browser_download_url")
+            if isinstance(name, str) and name and isinstance(dl_url, str) and dl_url:
+                assets[name] = dl_url
+    return tag.strip().lstrip("vV"), assets, None
+
+
+def _download_bounded_url(url, dest_path, max_bytes, timeout=_UPDATE_DOWNLOAD_TIMEOUT_SECONDS):
+    """Download a validated HTTPS release asset to dest_path enforcing max_bytes."""
+    if not is_trusted_github_release_asset_url(url):
+        raise ValueError(f"Untrusted release URL: {url}")
+    req = urllib.request.Request(url, headers={"User-Agent": "SafeBox"})
+    total = 0
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        status_code = getattr(resp, "status", 200)
+        if status_code != 200:
+            raise OSError(f"HTTP {status_code}")
+        with open(dest_path, "wb") as out_fh:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"Download exceeded size limit ({max_bytes} bytes)")
+                out_fh.write(chunk)
 
 
 def collect_health_diagnostics(
@@ -1082,6 +1298,7 @@ class SafeBoxGUI:
         self._update_status = "checking"
         self._latest_version = None
         self._update_check_in_progress = False
+        self._update_install_in_progress = False
         self._update_init_source_id = None
         self._update_poll_source_id = None
         self._saved_strict_seccomp = None
@@ -1316,10 +1533,16 @@ class SafeBoxGUI:
         self.nav_list.connect("row-selected", self._on_navigation_selected)
         sidebar_box.append(self.nav_list)
 
+        self.sidebar_footer_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL, spacing=0
+        )
+        self.sidebar_footer_box.add_css_class("sb-sidebar-footer")
         self.sidebar_footer = Gtk.Label(xalign=0)
-        self.sidebar_footer.add_css_class("sb-sidebar-footer")
+        self.sidebar_footer_status = Gtk.Label(xalign=0)
+        self.sidebar_footer_box.append(self.sidebar_footer)
+        self.sidebar_footer_box.append(self.sidebar_footer_status)
         self._update_sidebar_footer()
-        sidebar_box.append(self.sidebar_footer)
+        sidebar_box.append(self.sidebar_footer_box)
 
         sidebar_box.set_size_request(220, -1)
         self.sidebar_box = sidebar_box
@@ -2160,6 +2383,41 @@ class SafeBoxGUI:
             row.set_child(row_box)
             sys_list.append(row)
         page.append(sys_list)
+
+        # Version & Updates section (between System & Infrastructure and Links)
+        self.about_updates_group = self._preferences_group(
+            page, "about_version_updates_group"
+        )
+        self.about_version_row = self.Adw.ActionRow()
+        if hasattr(self.about_version_row, "set_use_markup"):
+            self.about_version_row.set_use_markup(False)
+        self._bind(self.about_version_row, "set_title", "version")
+
+        about_btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        about_btn_box.set_valign(Gtk.Align.CENTER)
+
+        self.btn_update_status_badge = Gtk.Label(xalign=1)
+        self.btn_update_status_badge.set_valign(Gtk.Align.CENTER)
+        about_btn_box.append(self.btn_update_status_badge)
+
+        self.btn_check_updates = Gtk.Button()
+        self._bind(self.btn_check_updates, "set_label", "update_check_btn")
+        self.btn_check_updates.add_css_class("sb-outline")
+        self.btn_check_updates.set_valign(Gtk.Align.CENTER)
+        self.btn_check_updates.connect("clicked", self._on_manual_update_check_clicked)
+        about_btn_box.append(self.btn_check_updates)
+
+        self.btn_apply_update = Gtk.Button()
+        self._bind(self.btn_apply_update, "set_label", "update_apply_btn")
+        self.btn_apply_update.add_css_class("suggested-action")
+        self.btn_apply_update.set_valign(Gtk.Align.CENTER)
+        self.btn_apply_update.set_visible(False)
+        self.btn_apply_update.connect("clicked", self._on_apply_update_clicked)
+        about_btn_box.append(self.btn_apply_update)
+
+        self.about_version_row.add_suffix(about_btn_box)
+        self.about_updates_group.add(self.about_version_row)
+        self._sync_update_status_widgets()
 
         # Links card
         links_heading = Gtk.Label(xalign=0)
@@ -3626,32 +3884,107 @@ class SafeBoxGUI:
                 except Exception:
                     pass
 
-    def _update_sidebar_footer(self):
-        if not hasattr(self, "sidebar_footer"):
+    def _apply_update_status_css(self, widget, status):
+        if widget is None:
             return
+        if hasattr(widget, "remove_css_class"):
+            widget.remove_css_class("sb-update-current")
+            widget.remove_css_class("sb-update-outdated")
+        if hasattr(widget, "add_css_class"):
+            if status == "up_to_date":
+                widget.add_css_class("sb-update-current")
+            elif status == "outdated":
+                widget.add_css_class("sb-update-outdated")
+
+    def _sync_update_status_widgets(self):
         status = getattr(self, "_update_status", "offline")
-        key_map = {
-            "checking": "sidebar_footer_checking",
-            "up_to_date": "sidebar_footer_up_to_date",
-            "outdated": "sidebar_footer_outdated",
-            "offline": "sidebar_footer_offline",
-            "check_failed": "sidebar_footer_check_failed",
-        }
-        key = key_map.get(status, "sidebar_footer_offline")
-        self.sidebar_footer.set_text(
-            _ui_label(self.language, key, version=self.version)
-        )
         latest = getattr(self, "_latest_version", None)
-        if status == "outdated" and latest:
-            self.sidebar_footer.set_tooltip_text(
-                _ui_label(
+        checking = bool(getattr(self, "_update_check_in_progress", False)) or status == "checking"
+        installing = bool(getattr(self, "_update_install_in_progress", False))
+        effective_status = "checking" if checking else status
+
+        status_key_map = {
+            "checking": "update_status_checking",
+            "up_to_date": "update_status_up_to_date",
+            "outdated": "update_status_outdated",
+            "offline": "update_status_offline",
+            "check_failed": "update_status_check_failed",
+        }
+        short_status_text = translate(
+            self.language, status_key_map.get(effective_status, "update_status_offline")
+        )
+        tooltip_text = (
+            _ui_label(
+                self.language,
+                "sidebar_footer_update_tooltip",
+                latest=latest,
+            )
+            if effective_status == "outdated" and latest
+            else None
+        )
+
+        footer_status = getattr(self, "sidebar_footer_status", None)
+        if hasattr(self, "sidebar_footer"):
+            if footer_status is not None:
+                self.sidebar_footer.set_text(f"v{self.version} · ")
+                footer_status.set_text(short_status_text)
+                self._apply_update_status_css(footer_status, effective_status)
+                target_box = getattr(self, "sidebar_footer_box", self.sidebar_footer)
+                if hasattr(target_box, "set_tooltip_text"):
+                    target_box.set_tooltip_text(tooltip_text)
+                self.sidebar_footer.set_tooltip_text(tooltip_text)
+                footer_status.set_tooltip_text(tooltip_text)
+            else:
+                key_map = {
+                    "checking": "sidebar_footer_checking",
+                    "up_to_date": "sidebar_footer_up_to_date",
+                    "outdated": "sidebar_footer_outdated",
+                    "offline": "sidebar_footer_offline",
+                    "check_failed": "sidebar_footer_check_failed",
+                }
+                self.sidebar_footer.set_text(
+                    _ui_label(
+                        self.language,
+                        key_map.get(effective_status, "sidebar_footer_offline"),
+                        version=self.version,
+                    )
+                )
+                self._apply_update_status_css(self.sidebar_footer, effective_status)
+                self.sidebar_footer.set_tooltip_text(tooltip_text)
+
+        about_row = getattr(self, "about_version_row", None)
+        if about_row is not None:
+            if effective_status == "outdated" and latest:
+                detail_status = translate(
+                    self.language, "update_status_outdated_latest", latest=latest
+                )
+            else:
+                detail_status = short_status_text
+            about_row.set_subtitle(f"{self.version} · {detail_status}")
+
+        about_badge = getattr(self, "btn_update_status_badge", None)
+        if about_badge is not None:
+            about_badge.set_text(short_status_text)
+            self._apply_update_status_css(about_badge, effective_status)
+
+        check_btn = getattr(self, "btn_check_updates", None)
+        if check_btn is not None:
+            check_btn.set_sensitive(not checking and not installing)
+
+        apply_btn = getattr(self, "btn_apply_update", None)
+        if apply_btn is not None:
+            show_update = (status == "outdated" and not checking) or installing
+            apply_btn.set_visible(show_update)
+            apply_btn.set_sensitive(not checking and not installing)
+            apply_btn.set_label(
+                translate(
                     self.language,
-                    "sidebar_footer_update_tooltip",
-                    latest=latest,
+                    "update_installing_btn" if installing else "update_apply_btn",
                 )
             )
-        else:
-            self.sidebar_footer.set_tooltip_text(None)
+
+    def _update_sidebar_footer(self):
+        self._sync_update_status_widgets()
 
     def _schedule_update_checks(self):
         if getattr(self, "_closing", False):
@@ -3687,12 +4020,26 @@ class SafeBoxGUI:
         self._run_update_check_async()
         return True
 
+    def _on_manual_update_check_clicked(self, *_args):
+        if getattr(self, "_closing", False):
+            return
+        if getattr(self, "_update_check_in_progress", False) or getattr(
+            self, "_update_install_in_progress", False
+        ):
+            return
+        self._update_status = "checking"
+        self._sync_update_status_widgets()
+        self._run_update_check_async()
+
     def _run_update_check_async(self):
-        if getattr(self, "_closing", False) or getattr(
-            self, "_update_check_in_progress", False
+        if (
+            getattr(self, "_closing", False)
+            or getattr(self, "_update_check_in_progress", False)
+            or getattr(self, "_update_install_in_progress", False)
         ):
             return
         self._update_check_in_progress = True
+        self._sync_update_status_widgets()
 
         def worker():
             latest = None
@@ -3732,6 +4079,461 @@ class SafeBoxGUI:
                 self._update_status = "check_failed"
                 self._latest_version = None
         self._update_sidebar_footer()
+        return False
+
+    def _open_releases_page(self):
+        window = getattr(self, "window", None)
+        if hasattr(self, "Gtk") and hasattr(self.Gtk, "show_uri"):
+            timestamp = 0
+            if hasattr(self, "Gdk") and hasattr(self.Gdk, "CURRENT_TIME"):
+                timestamp = self.Gdk.CURRENT_TIME
+            try:
+                self.Gtk.show_uri(window, _GITHUB_RELEASES_PAGE_URL, timestamp)
+                return
+            except Exception:
+                pass
+
+    def _present_simple_message_dialog(self, title, body, is_error=False):
+        if getattr(self, "_closing", False):
+            return
+        window = getattr(self, "window", None)
+        if window is None:
+            self.append_log(safe_display_text(f"{title}: {body}", max_chars=1600), is_error=is_error)
+            return
+        if hasattr(self, "Adw") and hasattr(self.Adw, "MessageDialog"):
+            dialog = self.Adw.MessageDialog.new(window, title, body)
+            dialog.add_response("close", translate(self.language, "close"))
+            dialog.set_default_response("close")
+            dialog.set_close_response("close")
+            dialog.present()
+            return
+        if hasattr(self, "Gtk") and hasattr(self.Gtk, "MessageDialog"):
+            msg_type = (
+                self.Gtk.MessageType.ERROR if is_error else self.Gtk.MessageType.INFO
+            )
+            dialog = self.Gtk.MessageDialog(
+                transient_for=window,
+                modal=True,
+                message_type=msg_type,
+                buttons=self.Gtk.ButtonsType.CLOSE,
+                text=title,
+                secondary_text=body,
+            )
+            dialog.connect("response", lambda d, *_a: d.destroy())
+            dialog.present()
+
+    def _on_apply_update_clicked(self, *_args):
+        if getattr(self, "_closing", False):
+            return
+        if getattr(self, "_update_install_in_progress", False) or getattr(
+            self, "_update_check_in_progress", False
+        ):
+            return
+        if getattr(self, "_update_status", None) != "outdated":
+            return
+        latest = getattr(self, "_latest_version", None)
+        if not latest:
+            return
+
+        install_kind, detail = _detect_install_method()
+        if install_kind == "snap":
+            self._present_simple_message_dialog(
+                translate(self.language, "update_info_title"),
+                translate(self.language, "update_info_snap"),
+            )
+            return
+
+        deb_target = match_deb_distro_target() if install_kind == "deb" else None
+        if install_kind == "other" or (install_kind == "deb" and not deb_target):
+            reason = (
+                _detect_host_os_name()
+                if install_kind == "deb"
+                else safe_display_text(detail, max_chars=120)
+            )
+            self._present_open_releases_dialog(latest, reason)
+            return
+
+        title = translate(self.language, "update_confirm_title", latest=latest)
+        if install_kind == "deb":
+            expected_asset = f"safebox_{latest}-1_{deb_target}_amd64.deb"
+            body = translate(
+                self.language,
+                "update_confirm_deb",
+                target=deb_target,
+                asset=expected_asset,
+            )
+        else:
+            body = translate(
+                self.language,
+                "update_confirm_git",
+                path=safe_display_text(detail, max_chars=200),
+            )
+
+        window = getattr(self, "window", None)
+        if window is not None and hasattr(self, "Adw") and hasattr(self.Adw, "MessageDialog"):
+            dialog = self.Adw.MessageDialog.new(window, title, body)
+            dialog.add_response("cancel", translate(self.language, "cancel"))
+            dialog.add_response("update", translate(self.language, "update_confirm_proceed"))
+            dialog.set_response_appearance(
+                "update", self.Adw.ResponseAppearance.SUGGESTED
+            )
+            dialog.set_default_response("update")
+            dialog.set_close_response("cancel")
+            dialog.connect(
+                "response",
+                lambda _d, resp: (
+                    self._start_verified_update_async(install_kind, detail, deb_target, latest)
+                    if resp == "update"
+                    else None
+                ),
+            )
+            dialog.present()
+        elif window is not None and hasattr(self, "Gtk") and hasattr(self.Gtk, "MessageDialog"):
+            dialog = self.Gtk.MessageDialog(
+                transient_for=window,
+                modal=True,
+                message_type=self.Gtk.MessageType.QUESTION,
+                buttons=self.Gtk.ButtonsType.NONE,
+                text=title,
+                secondary_text=body,
+            )
+            dialog.add_button(
+                translate(self.language, "cancel"), self.Gtk.ResponseType.CANCEL
+            )
+            dialog.add_button(
+                translate(self.language, "update_confirm_proceed"),
+                self.Gtk.ResponseType.ACCEPT,
+            )
+
+            def _on_gtk_resp(msg_dialog, resp):
+                msg_dialog.destroy()
+                if resp == self.Gtk.ResponseType.ACCEPT:
+                    self._start_verified_update_async(
+                        install_kind, detail, deb_target, latest
+                    )
+
+            dialog.connect("response", _on_gtk_resp)
+            dialog.present()
+
+    def _present_open_releases_dialog(self, latest, reason):
+        if getattr(self, "_closing", False):
+            return
+        window = getattr(self, "window", None)
+        title = translate(self.language, "update_info_title")
+        body = translate(
+            self.language, "update_info_other", detail=reason, latest=latest
+        )
+        if window is not None and hasattr(self, "Adw") and hasattr(self.Adw, "MessageDialog"):
+            dialog = self.Adw.MessageDialog.new(window, title, body)
+            dialog.add_response("cancel", translate(self.language, "close"))
+            dialog.add_response(
+                "open", translate(self.language, "update_open_releases_btn")
+            )
+            dialog.set_response_appearance(
+                "open", self.Adw.ResponseAppearance.SUGGESTED
+            )
+            dialog.set_default_response("open")
+            dialog.set_close_response("cancel")
+            dialog.connect(
+                "response",
+                lambda _d, resp: self._open_releases_page() if resp == "open" else None,
+            )
+            dialog.present()
+        else:
+            self._present_simple_message_dialog(title, body)
+
+    def _execute_verified_deb_update(self, deb_target, expected_latest, lang):
+        rel_ver, assets, fetch_err = fetch_latest_release_manifest()
+        if fetch_err or not rel_ver or not isinstance(assets, dict):
+            return False, translate(
+                lang,
+                "update_err_release_fetch",
+                detail=fetch_err or translate(lang, "unknown_error"),
+            )
+        deb_name = f"safebox_{rel_ver}-1_{deb_target}_amd64.deb"
+        sums_name = "SHA256SUMS.txt"
+        deb_url = assets.get(deb_name)
+        if not deb_url:
+            return False, translate(
+                lang, "update_err_asset_missing", latest=rel_ver, name=deb_name
+            )
+        sums_url = assets.get(sums_name)
+        if not sums_url:
+            return False, translate(
+                lang, "update_err_asset_missing", latest=rel_ver, name=sums_name
+            )
+        for candidate_url in (sums_url, deb_url):
+            if not is_trusted_github_release_asset_url(candidate_url):
+                return False, translate(
+                    lang,
+                    "update_err_url_untrusted",
+                    url=safe_display_text(candidate_url, max_chars=200),
+                )
+
+        pkexec_bin = shutil.which("pkexec")
+        if not pkexec_bin:
+            return False, translate(lang, "update_err_pkexec_missing")
+
+        with tempfile.TemporaryDirectory(prefix="safebox-update-") as tmp_dir:
+            os.chmod(tmp_dir, 0o700)
+            sums_path = os.path.join(tmp_dir, sums_name)
+            deb_path = os.path.join(tmp_dir, deb_name)
+            try:
+                _download_bounded_url(sums_url, sums_path, _MAX_SHA256SUMS_BYTES)
+            except Exception as exc:
+                return False, translate(
+                    lang,
+                    "update_err_download",
+                    name=sums_name,
+                    detail=safe_display_text(exc, max_chars=240),
+                )
+            try:
+                with open(sums_path, "r", encoding="utf-8", errors="replace") as sf:
+                    sums_text = sf.read(_MAX_SHA256SUMS_BYTES)
+            except OSError as exc:
+                return False, translate(
+                    lang,
+                    "update_err_download",
+                    name=sums_name,
+                    detail=safe_display_text(exc, max_chars=240),
+                )
+
+            expected_sha = parse_sha256sums_for_asset(sums_text, deb_name)
+            if not expected_sha:
+                return False, translate(
+                    lang, "update_err_checksum_missing", name=deb_name
+                )
+
+            try:
+                _download_bounded_url(deb_url, deb_path, _MAX_DEB_DOWNLOAD_BYTES)
+            except Exception as exc:
+                return False, translate(
+                    lang,
+                    "update_err_download",
+                    name=deb_name,
+                    detail=safe_display_text(exc, max_chars=240),
+                )
+
+            if not verify_file_sha256(deb_path, expected_sha):
+                return False, translate(
+                    lang, "update_err_checksum_mismatch", name=deb_name
+                )
+
+            try:
+                os.chmod(deb_path, 0o644)
+                os.chmod(tmp_dir, 0o755)
+                res = subprocess.run(
+                    [pkexec_bin, "apt", "install", "-y", deb_path],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=600,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return False, translate(
+                    lang,
+                    "update_err_apt_failed",
+                    code=-1,
+                    detail=safe_display_text(exc, max_chars=300),
+                )
+
+            if res.returncode == 0:
+                return True, translate(lang, "update_result_ok_body")
+            combined_out = safe_display_text(
+                ((res.stderr or "") + "\n" + (res.stdout or "")).strip(),
+                max_chars=400,
+            )
+            if res.returncode in (126, 127):
+                if "not found" in combined_out.lower() and "pkexec" in combined_out.lower():
+                    return False, translate(lang, "update_err_pkexec_missing")
+                return False, translate(
+                    lang, "update_err_pkexec_cancelled", code=res.returncode
+                )
+            lower_out = combined_out.lower()
+            if any(
+                marker in lower_out
+                for marker in (
+                    "could not get lock",
+                    "unable to lock",
+                    "dpkg frontend lock",
+                    "kilit alınamadı",
+                    "kilidi alınamadı",
+                )
+            ):
+                return False, translate(
+                    lang, "update_err_apt_lock", detail=combined_out
+                )
+            return False, translate(
+                lang,
+                "update_err_apt_failed",
+                code=res.returncode,
+                detail=combined_out or translate(lang, "unknown_error"),
+            )
+
+    def _execute_verified_git_update(self, repo_dir, lang):
+        git_bin = shutil.which("git")
+        if not git_bin:
+            return False, translate(
+                lang, "update_err_git_pull", detail="git binary not found"
+            )
+        git_env = os.environ.copy()
+        git_env["GIT_TERMINAL_PROMPT"] = "0"
+        git_env["GIT_SSH_COMMAND"] = "ssh -oBatchMode=yes"
+        try:
+            st_res = subprocess.run(
+                [git_bin, "-C", repo_dir, "status", "--porcelain"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+                env=git_env,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, translate(
+                lang,
+                "update_err_git_pull",
+                detail=safe_display_text(exc, max_chars=240),
+            )
+        if st_res.returncode != 0:
+            return False, translate(
+                lang,
+                "update_err_git_pull",
+                detail=safe_display_text(
+                    st_res.stderr or st_res.stdout, max_chars=240
+                ),
+            )
+        if (st_res.stdout or "").strip():
+            return False, translate(
+                lang,
+                "update_err_dirty_git",
+                path=safe_display_text(repo_dir, max_chars=200),
+            )
+
+        try:
+            pull_res = subprocess.run(
+                [git_bin, "-C", repo_dir, "pull", "--ff-only"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+                env=git_env,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, translate(
+                lang,
+                "update_err_git_pull",
+                detail=safe_display_text(exc, max_chars=240),
+            )
+        if pull_res.returncode != 0:
+            return False, translate(
+                lang,
+                "update_err_git_pull",
+                detail=safe_display_text(
+                    pull_res.stderr or pull_res.stdout, max_chars=300
+                ),
+            )
+
+        cargo_bin = shutil.which("cargo")
+        if not cargo_bin:
+            candidate_cargo = os.path.expanduser("~/.cargo/bin/cargo")
+            if os.path.isfile(candidate_cargo) and os.access(candidate_cargo, os.X_OK):
+                cargo_bin = candidate_cargo
+        if not cargo_bin:
+            return False, translate(lang, "update_err_cargo_missing")
+
+        try:
+            build_res = subprocess.run(
+                [cargo_bin, "build", "--release", "--workspace", "--locked"],
+                cwd=repo_dir,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=600,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, translate(
+                lang,
+                "update_err_cargo_build",
+                detail=safe_display_text(exc, max_chars=300),
+            )
+        if build_res.returncode != 0:
+            return False, translate(
+                lang,
+                "update_err_cargo_build",
+                detail=safe_display_text(
+                    build_res.stderr or build_res.stdout, max_chars=350
+                ),
+            )
+        return True, translate(lang, "update_result_ok_body")
+
+    def _start_verified_update_async(
+        self, install_kind, detail, deb_target, expected_latest
+    ):
+        if getattr(self, "_closing", False) or getattr(
+            self, "_update_install_in_progress", False
+        ):
+            return
+        self._update_install_in_progress = True
+        self._sync_update_status_widgets()
+        lang = self.language
+
+        def worker():
+            ok = False
+            msg = ""
+            try:
+                if install_kind == "deb":
+                    ok, msg = self._execute_verified_deb_update(
+                        deb_target, expected_latest, lang
+                    )
+                elif install_kind == "git":
+                    ok, msg = self._execute_verified_git_update(detail, lang)
+                else:
+                    ok = False
+                    msg = translate(
+                        lang,
+                        "update_info_other",
+                        detail=safe_display_text(detail, max_chars=120),
+                        latest=expected_latest,
+                    )
+            except Exception as exc:
+                ok = False
+                msg = safe_display_text(exc, max_chars=300)
+            if hasattr(self, "GLib") and hasattr(self.GLib, "idle_add"):
+                self.GLib.idle_add(
+                    self._finish_verified_update, ok, msg, expected_latest
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_verified_update(self, success, message, target_version=None):
+        self._update_install_in_progress = False
+        if getattr(self, "_closing", False):
+            return False
+        if success:
+            if target_version:
+                self.version = target_version
+                self._latest_version = target_version
+            self._update_status = "up_to_date"
+            self._sync_update_status_widgets()
+            self.append_log(f"[OK] {message}")
+            self._present_simple_message_dialog(
+                translate(self.language, "update_result_ok_title"),
+                message,
+                is_error=False,
+            )
+        else:
+            self._sync_update_status_widgets()
+            prefix = "[HATA]" if self.language == "tr" else "[ERROR]"
+            self.append_log(f"{prefix} {message}", is_error=True)
+            self._present_simple_message_dialog(
+                translate(self.language, "update_result_err_title"),
+                message,
+                is_error=True,
+            )
         return False
 
     def _on_window_close_request(self, *_args):
