@@ -23,7 +23,7 @@ SafeBox, Linux üzerinde ayrı ve geçici bir masaüstü oturumu sunan, **Rust**
 - **6 düzenli bölüm:** `Genel Bakış`, `Kaynak ve Ekran`, `İzinler ve Paylaşım`, `Konsol ve Tanılama`, `Ayarlar` ve `Hakkında`.
 - **Pardus 23 / Debian 12 uyumluluğu:** Arayüz stilleri (`usr/share/safebox/style.css`) `load_from_data` ile yüklenir; GTK 4.10+ veya Libadwaita 1.4+ gerektiren bileşenler kullanılmaz. Açık ve koyu tema desteği sunar.
 - **Salt-okunur Genel Bakış:** Ana sayfada yalnızca oturum durumu, tek dinamik `Başlat`/`Durdur` düğmesi, `Tanılama` kısayolu ve aktif yapılandırmayı gösteren 4 salt-okunur özet satırı (`Aktif Profil`, `Kaynak Tahsisi`, `Ekran Yapılandırması`, `Yalıtım ve Maskeleme`) yer alır.
-- **Dinamik sistem tespiti ve güncelleme durumu:** `Hakkında` sayfasındaki `Hedef Sistem` satırı çalışan işletim sistemini `/etc/os-release` dosyasından otomatik okur. Sol kenar çubuğunun altındaki sürüm etiketi yalnızca Python standart kütüphanesiyle periyodik güncelleme kontrolü yapar ve `Güncel`, `Güncel değil` (tooltip ile yeni sürüm) veya `Çevrimdışı` durumunu gösterir.
+- **Dinamik sistem tespiti ve güncelleme durumu:** `Hakkında` sayfasındaki `Hedef Sistem` satırı çalışan işletim sistemini `/etc/os-release` dosyasından otomatik okur. Sol kenar çubuğunun altındaki sürüm etiketi yalnızca Python standart kütüphanesiyle periyodik güncelleme kontrolü yapar ve durum bilgisini renkli gösterir (`Güncel` yeşil, `Güncel değil` kırmızı, `Çevrimdışı` ve `Kontrol edilemedi` nötr). `Hakkında` sayfasındaki `Sürüm ve Güncelleme` bölümü manuel `Güncellemeleri Kontrol Et` düğmesi ve yalnızca yeni sürüm bulunduğunda görünen, `Adw.MessageDialog` onaylı, resmi GitHub Releases URL ön eki ile `SHA256SUMS.txt` (`hmac.compare_digest`) doğrulaması yapan güncelleyici (`deb`, `git`, `snap` ve yönlendirme desteği) sunar.
 - **Gelişmiş arka plan Tanılama taraması:** `Tanılama` düğmesi arayüzü dondurmadan arka planda `safebox-core` sürüm/bayrak uyumunu (`--ram-mb`), kritik sistem araçlarını (`bwrap`, `Xephyr`, `systemd-run`, `dbus-daemon`, `fuse-overlayfs`), `/dev/fuse` ve userns izinlerini, RootFS ve `settings.json` bütünlüğünü ve son motor günlüğü hatalarını tarayıp `[BİLGİ]`, `[OK]`, `[UYARI]`, `[HATA]` etiketleriyle çözüm önerileri sunar.
 
 ### Masaüstü Ortamı: XFCE
@@ -34,9 +34,9 @@ SafeBox, Linux üzerinde ayrı ve geçici bir masaüstü oturumu sunan, **Rust**
 
 ### Kaynak ve Ekran Sınırları
 
-- **İşlemci ve Bellek:** Çekirdek sayısı ve MB cinsinden RAM sınırı (`Cgroup v2` `MemoryMax`) adım kutularıyla ayarlanır. Bellek sınırı disk kotası değildir; `/home/safebox` oturumluk geçici `tmpfs` alanında tutulur ve kapanınca sıfırlanır.
+- **İşlemci ve Bellek:** Çekirdek sayısı ve MB cinsinden RAM sınırı (`Cgroup v2` `MemoryMax`) adım kutularıyla ayarlanır; yüksek RAM seçimlerinde `/proc/meminfo` `MemAvailable` değerini de dikkate alan uyarı gösterilir. Bellek sınırı disk kotası değildir; `/home/safebox` ve `/tmp` oturumluk bellek içi `tmpfs` (`%50 MemTotal` çekirdek varsayılanı) olarak bağlandığından misafir içinde görünen kapasite ana makine toplam RAM'inin yarısı kadardır, yazılan dosyalar `MemoryMax` RAM havuzunu uygulamalarla paylaşır ve oturum kapanınca sıfırlanır.
 - **Süreç (PIDs) ve Swap:** Eşzamanlı süreç sınırı (`512`, `1536`, `2048`) ve disk takasını kapatma (`MemorySwapMax=0`) `Kaynak ve Ekran` sayfasından yönetilir.
-- **Sanal Ekran:** `800x600` ile `1920x1080` arası çözünürlükler (varsayılan `1024x576`) veya `Tam Ekran Başlat` seçeneği sunulur. Xephyr yeniden boyutlandırılabilir (`-resizeable`), `-tst` (XTEST kapalı) ve `0600` izinli oturumluk `Xauthority` çereziyle çalışır.
+- **Sanal Ekran:** `800x600` ile `1920x1080` arası çözünürlükler (varsayılan `1024x576`) veya `Tam Ekran Başlat` seçeneği sunulur. Xephyr yeniden boyutlandırılabilir (`-resizeable`), `-tst` (XTEST kapalı) ve `0600` izinli oturumluk `Xauthority` çereziyle çalışır; pencere başlığı `SAFEBOX_LANG` değerine göre TR/EN (`SafeBox Güvenli Çalışma Alanı` / `SafeBox Secure Workspace`) yerelleştirilir ve dock kimliği `-name SafeBoxWorkspace` (`WM_CLASS`) + `safebox-workspace.desktop` ile eşleştirilir.
 
 ## Güvenlik Profilleri (`Sıkı`, `Dengeli`, `Esnek`)
 
@@ -57,7 +57,7 @@ SafeBox başlatılırken güvenlik profili seçimi gerekir. Profiller, **Ayrı R
 | **Deneysel `sudo`** | Kapalı | Kapalı | Kapalı |
 | **Pano Paylaşımı** | Kapalı | Kapalı | Kapalı |
 | **Sıkı Seccomp / Kimlik Maskeleme / Landlock / Karantina / Non-dumpable** | Kapalı (isteğe bağlı) | Kapalı (isteğe bağlı) | Kapalı (isteğe bağlı) |
-| **PIDs Sınırı / Swap Kapatma** | `1536` / Kapalı | `1536` / Kapalı | `1536` / Kapalı |
+| **PIDs Sınırı / Swap Kapatma** | `1536` / Açık | `1536` / Açık | `1536` / Açık |
 
 **Özel (`Custom`) profil durumu:** Herhangi bir profil seçildikten sonra `İzinler ve Paylaşım` veya `Kaynak ve Ekran` içindeki oturum izinlerinden (ağ, ses, Seccomp, Sıkı Seccomp, kimlik maskeleme, Landlock, karantina, OverlayFS, paylaşılan klasör, deneysel `sudo`, pano modu/boyutu, PIDs sınırı veya swap ayarı) herhangi birini el ile değiştirirseniz aktif profil göstergesi otomatik olarak **Özel** durumuna geçer. Bir profil düğmesine tekrar tıklayarak şablon varsayılanlarına dönebilirsiniz.
 
@@ -152,7 +152,7 @@ Her dağıtım için uygun `v2.7.3` paketini [GitHub Releases (Latest)](https://
 | **Pardus 23** | `safebox_2.7.3-1_pardus23_amd64.deb` | `sudo apt install ./safebox_2.7.3-1_pardus23_amd64.deb` |
 | **Debian 13 (Trixie) / Pardus 25** | `safebox_2.7.3-1_debian13_amd64.deb` | `sudo apt install ./safebox_2.7.3-1_debian13_amd64.deb` |
 | **Ubuntu 24.04+ / Mint 22+ / Pop!_OS** | `safebox_2.7.3-1_ubuntu24.04_amd64.deb` | `sudo apt install ./safebox_2.7.3-1_ubuntu24.04_amd64.deb` |
-| **Genel Debian/Ubuntu uyumlu (en geniş `glibc`)** | `safebox_latest_amd64.deb` | `sudo apt install ./safebox_latest_amd64.deb` |
+| **Genel Debian/Ubuntu uyumlu (`glibc 2.36+`)** | `safebox_latest_amd64.deb` | `sudo apt install ./safebox_latest_amd64.deb` |
 | **Arch Linux / EndeavourOS / Manjaro / CachyOS** | `safebox-2.7.3-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./safebox-2.7.3-1-x86_64.pkg.tar.zst` |
 
 ```bash
@@ -183,6 +183,7 @@ sudo install -D -m 0755 usr/bin/safebox /usr/bin/safebox
 sudo install -d /usr/share/safebox
 sudo cp -a usr/share/safebox/. /usr/share/safebox/
 sudo install -D -m 0644 usr/share/applications/safebox.desktop /usr/share/applications/safebox.desktop
+sudo install -D -m 0644 usr/share/applications/safebox-workspace.desktop /usr/share/applications/safebox-workspace.desktop
 safebox
 ```
 
@@ -203,10 +204,16 @@ makepkg -si
 
 ### Snap
 
-Depodaki `snap/snapcraft.yaml`, `core24` tabanlı ve `classic` confinement kullanan Snap paketini tanımlar (Bubblewrap namespace'leri ve Cgroup için gereklidir):
+Depodaki `snap/snapcraft.yaml`, `core24` tabanlı ve `classic` confinement kullanan Snap paketini tanımlar (Bubblewrap namespace'leri ve Cgroup için gereklidir). Yerelde derlenen `.snap` paketini kurmak için:
 
 ```bash
 snapcraft
+sudo snap install --dangerous --classic ./safebox_*.snap
+```
+
+Snap Store üzerinden kurmak için (not: Snap Store kanalı GitHub Releases sürümünden geride olabilir):
+
+```bash
 sudo snap install safebox --classic
 ```
 

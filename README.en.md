@@ -23,7 +23,7 @@ SafeBox is a **Rust** and **Bubblewrap**-based Linux desktop sandbox that provid
 - **Six organized sections:** `Overview`, `Resources & Display`, `Permissions & Sharing`, `Console & Diagnostics`, `Settings`, and `About`.
 - **Pardus 23 / Debian 12 compatibility:** Application styles (`usr/share/safebox/style.css`) load via `load_from_data` without GTK 4.10+ or Libadwaita 1.4+ only widgets. Supports both light and dark themes.
 - **Read-only Overview:** Displays session status, a single dynamic `Start`/`Stop` action, a `Diagnostics` shortcut, and four read-only summary rows (`Active Profile`, `Resource Allocation`, `Display Configuration`, `Isolation & Masking`).
-- **Dynamic OS detection and update status:** The `Target System` row in `About` reads the running operating system from `/etc/os-release`. The sidebar footer performs periodic background version checks using only the Python standard library and displays `Up to date`, `Update available` (with tooltip showing the new version), or `Offline`.
+- **Dynamic OS detection and update status:** The `Target System` row in `About` reads the running operating system from `/etc/os-release`. The sidebar footer performs periodic background version checks using only the Python standard library and color-codes the status (`Up to date` green, `Update available` red, `Offline` and `Check failed` neutral). The `Version & Updates` section in `About` provides a manual `Check for Updates` button and an `Update` button (shown only when an update is available) backed by an `Adw.MessageDialog`-confirmed updater that validates official GitHub Releases URLs and `SHA256SUMS.txt` (`hmac.compare_digest`) across `deb`, `git`, `snap`, and fallback guidance.
 - **Expanded background Diagnostics scan:** Clicking `Diagnostics` runs a non-blocking background health scan covering `safebox-core` version and `--ram-mb` flag compatibility, required system tools (`bwrap`, `Xephyr`, `systemd-run`, `dbus-daemon`, `fuse-overlayfs`), `/dev/fuse` and userns permissions, RootFS and `settings.json` integrity, and recent engine log errors, outputting actionable `[INFO]`, `[OK]`, `[WARN]`, and `[ERROR]` results.
 
 ### Desktop Environment: XFCE
@@ -34,9 +34,9 @@ SafeBox is a **Rust** and **Bubblewrap**-based Linux desktop sandbox that provid
 
 ### Resources and Display
 
-- **CPU and RAM limits:** Configure CPU core count and RAM limit in MB (`Cgroup v2` `MemoryMax`) via centered steppers. The memory limit is RAM, not disk quota; `/home/safebox` lives in ephemeral per-session `tmpfs` and resets on exit.
+- **CPU and RAM limits:** Configure CPU core count and RAM limit in MB (`Cgroup v2` `MemoryMax`) via centered steppers; high RAM selections trigger a headroom warning that also checks `/proc/meminfo` `MemAvailable`. The memory limit is RAM, not disk quota; `/home/safebox` and `/tmp` are mounted as per-session in-memory `tmpfs` (`50% MemTotal` kernel default), so reported guest capacity equals half of host total RAM, stored files share the `MemoryMax` RAM pool with guest apps, and everything resets on exit.
 - **Process (PIDs) limit and Swap:** Configure maximum concurrent tasks (`512`, `1536`, `2048`) and disable disk swap (`MemorySwapMax=0`) from `Resources & Display`.
-- **Virtual Display:** Choose resolutions from `800x600` to `1920x1080` (default `1024x576`) or enable `Start fullscreen`. Xephyr runs resizable (`-resizeable`) with `-tst` (XTEST disabled) and a per-session `0600` `Xauthority` cookie.
+- **Virtual Display:** Choose resolutions from `800x600` to `1920x1080` (default `1024x576`) or enable `Start fullscreen`. Xephyr runs resizable (`-resizeable`) with `-tst` (XTEST disabled) and a per-session `0600` `Xauthority` cookie; the window title is localized in TR/EN via `SAFEBOX_LANG` (`SafeBox Güvenli Çalışma Alanı` / `SafeBox Secure Workspace`) and dock branding is matched via `-name SafeBoxWorkspace` (`WM_CLASS`) and `safebox-workspace.desktop`.
 
 ## Security Profiles (`Strict`, `Balanced`, `Flexible`)
 
@@ -183,6 +183,7 @@ sudo install -D -m 0755 usr/bin/safebox /usr/bin/safebox
 sudo install -d /usr/share/safebox
 sudo cp -a usr/share/safebox/. /usr/share/safebox/
 sudo install -D -m 0644 usr/share/applications/safebox.desktop /usr/share/applications/safebox.desktop
+sudo install -D -m 0644 usr/share/applications/safebox-workspace.desktop /usr/share/applications/safebox-workspace.desktop
 safebox
 ```
 
@@ -203,10 +204,16 @@ makepkg -si
 
 ### Snap
 
-The repository's `snap/snapcraft.yaml` defines a `core24` Snap with `classic` confinement (required for Bubblewrap namespaces and Cgroups):
+The repository's `snap/snapcraft.yaml` defines a `core24` Snap with `classic` confinement (required for Bubblewrap namespaces and Cgroups). To install a locally built `.snap` package:
 
 ```bash
 snapcraft
+sudo snap install --dangerous --classic ./safebox_*.snap
+```
+
+To install from the Snap Store (note: the Snap Store channel may trail the latest GitHub Releases version):
+
+```bash
 sudo snap install safebox --classic
 ```
 
