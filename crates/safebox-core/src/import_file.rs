@@ -404,6 +404,7 @@ mod tests {
         let cfg = SandboxConfig {
             mode: SandboxMode::Rootfs,
             desktop: DesktopEnvironment::Auto,
+            display_backend: crate::display::DisplayBackendKind::X11,
             ram_gb: 2,
             ram_mb: 2048,
             cpu_cores: 2,

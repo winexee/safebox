@@ -1,11 +1,13 @@
 //! SafeBox Enterprise Hardened Engine (Rust implementation).
 
 mod config;
+mod display;
 mod import_file;
 mod lifecycle;
 mod mock;
 mod mounts;
 mod quarantine;
+mod rootfs_mgmt;
 mod seccomp;
 mod sys;
 mod telemetry;
@@ -17,6 +19,7 @@ use config::{parse_args, CliAction, RuntimePaths, VERSION};
 use lifecycle::{
     ensure_runtime_dirs, exec_bwrap_bridge, log_early_error, run_engine, stop_active_sandbox,
 };
+use rootfs_mgmt::run_rootfs_command;
 use telemetry::run_status;
 
 fn print_help() {
@@ -24,11 +27,13 @@ fn print_help() {
         "SafeBox Engine v{VERSION}\n\
          Kullanım:\n\
          \x20 safebox-core [SEÇENEKLER] [RAM_GB] [CPU_CORES] [RESOLUTION] [SHARE] [AUDIO] [NET] [SECCOMP]\n\
-         \x20 safebox-core status [--json] [--rootfs <YOL>]\n\n\
+         \x20 safebox-core status [--json] [--rootfs <YOL>]\n\
+         \x20 safebox-core rootfs <info|verify|clean-cache|rollback> [--json] [--rootfs <YOL>]\n\
          \x20 safebox-core stop     Çalışan SafeBox oturumunu durdur\n\
          Seçenekler:\n\
          \x20 --mode <host|rootfs> Varsayılan host modu veya izole RootFS modu\n\
          \x20 --desktop <ad>      auto, openbox, icewm veya xfce (varsayılan: xfce)\n\
+         \x20 --display-backend <x11|wayland> Görüntüleme arka ucu (varsayılan: x11 / Xephyr)\n\
          \x20 --ram-mb <MB>       Bellek sınırı (MB cinsinden, 256-1048576)\n\
          \x20 --fullscreen        Xephyr penceresini tam ekran başlat\n\
          \x20 --import-file <yol> Bir veya daha fazla dosyanın salt okunur, geçici kopyasını aktar (tekrarlanabilir, dosya başına en fazla 256 MiB)\n\
@@ -61,6 +66,11 @@ fn main() {
             sys::EXIT_OK
         }
         Ok(CliAction::Status { json, rootfs }) => run_status(json, &rootfs),
+        Ok(CliAction::Rootfs {
+            action,
+            json,
+            rootfs,
+        }) => run_rootfs_command(action, json, &rootfs),
         Ok(CliAction::Stop) => stop_active_sandbox(&RuntimePaths::from_env()),
         Ok(CliAction::ExecBwrap {
             bwrap_json,

@@ -3902,5 +3902,75 @@ class TestSupplyChainSignatureVerification(unittest.TestCase):
         self.assertIn("SAFEBOX_RELEASE_PUBKEY", doc_txt)
 
 
+class TestRootfsManagementAndDisplayBackend(unittest.TestCase):
+    def test_rootfs_cli_info_verify_clean_cache_and_wayland_backend_unsupported(self):
+        core_bin = safebox_gui_state.resolve_bin("safebox-core")
+        if not os.path.isfile(core_bin):
+            self.skipTest("safebox-core binary not built yet")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["XDG_RUNTIME_DIR"] = os.path.join(tmp, "run")
+            os.makedirs(env["XDG_RUNTIME_DIR"], mode=0o700, exist_ok=True)
+
+            rf = os.path.join(tmp, "rootfs")
+            os.makedirs(os.path.join(rf, "bin"), exist_ok=True)
+            os.makedirs(os.path.join(rf, "usr", "bin"), exist_ok=True)
+            os.makedirs(os.path.join(rf, "etc"), exist_ok=True)
+            with open(os.path.join(rf, ".safebox-rootfs-complete"), "w", encoding="utf-8") as f:
+                f.write("ok\n")
+            for rel in ("bin/bash", "usr/bin/xfce4-session"):
+                p = os.path.join(rf, rel)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("#!/bin/sh\n")
+                os.chmod(p, 0o755)
+            with open(os.path.join(rf, "etc", "os-release"), "w", encoding="utf-8") as f:
+                f.write('PRETTY_NAME="Debian 12 Test"\n')
+
+            res = subprocess.run(
+                [core_bin, "rootfs", "info", "--json", "--rootfs", rf],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            info = json.loads(res.stdout)
+            self.assertTrue(info["healthy"])
+            self.assertEqual(info["version"], "Debian 12 Test")
+            self.assertFalse(info["backup_available"])
+            self.assertFalse(info["session_active"])
+
+            # Verify status --json exposes display_backend=x11 and wayland_supported=False
+            st = subprocess.run(
+                [core_bin, "status", "--json", "--rootfs", rf],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(st.returncode, 0, st.stderr)
+            st_json = json.loads(st.stdout)
+            self.assertEqual(st_json["display_backend"], "x11")
+            self.assertFalse(st_json["wayland_supported"])
+
+            # Wayland backend fails closed with explicit unsupported error
+            wl = subprocess.run(
+                [core_bin, "--display-backend", "wayland", "--mode", "host", "1", "1", "800x600", "0", "0", "0", "1"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertNotEqual(wl.returncode, 0)
+            combined = (wl.stdout or "") + "\n" + (wl.stderr or "")
+            self.assertIn("Wayland", combined)
+            self.assertIn("henüz tam desteklenmiyor", combined)
+
+
 if __name__ == "__main__":
     unittest.main()

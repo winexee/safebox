@@ -3,6 +3,7 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
+use crate::display::DisplayBackendKind;
 use crate::sys;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -87,6 +88,7 @@ impl DesktopEnvironment {
 pub struct SandboxConfig {
     pub mode: SandboxMode,
     pub desktop: DesktopEnvironment,
+    pub display_backend: DisplayBackendKind,
     pub ram_gb: u32,
     pub ram_mb: u32,
     pub cpu_cores: u32,
@@ -263,10 +265,23 @@ pub fn detect_multi_uid_support() -> Result<MultiUidSpec, String> {
 
 pub const FALLBACK_CMD_SENTINEL: &str = "--safebox-fallback";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootfsAction {
+    Info,
+    Verify,
+    CleanCache,
+    Rollback,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliAction {
     Run(SandboxConfig),
     Status {
+        json: bool,
+        rootfs: PathBuf,
+    },
+    Rootfs {
+        action: RootfsAction,
         json: bool,
         rootfs: PathBuf,
     },
@@ -451,6 +466,9 @@ where
         if first == "status" {
             return parse_status(&raw[1..]);
         }
+        if first == "rootfs" {
+            return parse_rootfs(&raw[1..]);
+        }
         if first == "stop" {
             if raw.len() != 1 {
                 return Err("[HATA] 'stop' komutu ek argüman kabul etmez.".into());
@@ -465,8 +483,10 @@ where
     let env_mode = env::var("SAFEBOX_MODE").ok();
     let mode_default = env_mode.as_deref().unwrap_or("rootfs");
     let desktop_default = env::var("SAFEBOX_DESKTOP").unwrap_or_else(|_| "xfce".into());
+    let display_default = env::var("SAFEBOX_DISPLAY_BACKEND").unwrap_or_else(|_| "x11".into());
     let mut mode = SandboxMode::parse(mode_default)?;
     let mut desktop = DesktopEnvironment::parse(&desktop_default)?;
+    let mut display_backend = DisplayBackendKind::parse(&display_default)?;
     let mut share_dir_override: Option<PathBuf> = None;
     let mut import_files: Vec<PathBuf> = Vec::new();
     let mut experimental_writable = match env::var("SAFEBOX_WRITABLE_ROOTFS").ok().as_deref() {
@@ -579,6 +599,16 @@ where
                     return Err("[HATA] --desktop için masaüstü adı gereklidir.".into());
                 }
                 desktop = DesktopEnvironment::parse(&raw[i])?;
+            }
+            "--display-backend" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err("[HATA] --display-backend için x11 veya wayland gereklidir.".into());
+                }
+                display_backend = DisplayBackendKind::parse(&raw[i])?;
+            }
+            _ if arg.starts_with("--display-backend=") => {
+                display_backend = DisplayBackendKind::parse(&arg["--display-backend=".len()..])?;
             }
             _ if arg.starts_with("--mode=") => {
                 mode = SandboxMode::parse(&arg["--mode=".len()..])?;
@@ -756,6 +786,7 @@ where
     Ok(CliAction::Run(SandboxConfig {
         mode,
         desktop,
+        display_backend,
         ram_gb,
         ram_mb,
         cpu_cores,
@@ -875,6 +906,64 @@ fn parse_status(args: &[String]) -> Result<CliAction, String> {
         i += 1;
     }
     Ok(CliAction::Status {
+        json,
+        rootfs: rootfs_override.unwrap_or_else(|| PathBuf::from(DEFAULT_ROOTFS)),
+    })
+}
+
+fn parse_rootfs(args: &[String]) -> Result<CliAction, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(
+            "[HATA] rootfs alt komutu gereklidir (info, verify, clean-cache veya rollback).".into(),
+        );
+    };
+    let action = match sub {
+        "info" => RootfsAction::Info,
+        "verify" => RootfsAction::Verify,
+        "clean-cache" => RootfsAction::CleanCache,
+        "rollback" => RootfsAction::Rollback,
+        "-h" | "--help" => return Ok(CliAction::Help),
+        other => {
+            return Err(format!(
+                "[HATA] Bilinmeyen rootfs alt komutu: {other} (info, verify, clean-cache veya rollback olmalı)"
+            ));
+        }
+    };
+    let mut json = false;
+    let mut rootfs_override: Option<PathBuf> = env::var_os("SAFEBOX_ROOTFS")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true,
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "--rootfs" => {
+                i += 1;
+                if i >= args.len() || args[i].is_empty() || args[i].starts_with('-') {
+                    return Err(
+                        "[HATA] --rootfs parametresi için bir dizin yolu gereklidir.".into(),
+                    );
+                }
+                rootfs_override = Some(PathBuf::from(&args[i]));
+            }
+            s if s.starts_with("--rootfs=") => {
+                let val = &s["--rootfs=".len()..];
+                if val.is_empty() {
+                    return Err("[HATA] --rootfs parametresi boş olamaz.".into());
+                }
+                rootfs_override = Some(PathBuf::from(val));
+            }
+            other => {
+                return Err(format!(
+                    "[HATA] rootfs alt komutu için bilinmeyen argüman: {other}"
+                ));
+            }
+        }
+        i += 1;
+    }
+    Ok(CliAction::Rootfs {
+        action,
         json,
         rootfs: rootfs_override.unwrap_or_else(|| PathBuf::from(DEFAULT_ROOTFS)),
     })

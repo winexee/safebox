@@ -17,10 +17,12 @@ use crate::config::{
     validate_rootfs_dir, validate_rootfs_with_share, MultiUidSpec, RuntimePaths, SandboxConfig,
     SandboxMode, DEFAULT_HOSTNAME, FALLBACK_CMD_SENTINEL, VERSION,
 };
+use crate::display;
 use crate::import_file::{clear_import_files, stage_import_files};
 use crate::mock;
 use crate::mounts::{build_bwrap_args_with_options, resolve_cpu_affinity, BwrapFeatures};
 use crate::quarantine;
+use crate::rootfs_mgmt;
 use crate::seccomp;
 use crate::sys;
 use crate::telemetry::{
@@ -2280,11 +2282,12 @@ fn prepare_squashfs_rootfs(squashfs_path: &Path, guard: &mut RuntimeGuard) -> Re
     match exit_status {
         Ok(st) if st.success() && validate_rootfs_dir(&tmp_dir) => {
             let _ = fs::write(tmp_dir.join(".safebox-squashfs-stamp"), stamp.as_bytes());
-            let _ = fs::remove_dir_all(&extracted_dir);
-            if let Err(err) = fs::rename(&tmp_dir, &extracted_dir) {
+            if let Err(err) =
+                rootfs_mgmt::atomic_replace_rootfs(&extracted_dir, &tmp_dir, validate_rootfs_dir)
+            {
                 let _ = fs::remove_dir_all(&tmp_dir);
                 guard.log_line(&format!(
-                    "[HATA] Açılan SquashFS dizini taşınamadı ({}): {err}",
+                    "[HATA] Açılan SquashFS dizini atomik olarak yerleştirilemedi ({}): {err}",
                     extracted_dir.display()
                 ));
                 return Err(sys::EXIT_MISSING_ROOTFS);
@@ -2451,6 +2454,16 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
 
     if let Err(code) = validate_share_and_etc(&mut guard, &cfg.share_dir) {
         return code;
+    }
+
+    if let Err(display_err) = display::backend_for(cfg.display_backend).validate_launch() {
+        guard.log_line(&format!("[HATA] {display_err}"));
+        return match display_err {
+            display::DisplayLaunchError::Unsupported { .. } => sys::EXIT_INVALID_ARGS,
+            display::DisplayLaunchError::MissingTool(_) => sys::EXIT_MISSING_TOOL_OR_XEPHYR,
+            display::DisplayLaunchError::NoFreeDisplay
+            | display::DisplayLaunchError::StartFailed(_) => sys::EXIT_NO_DISPLAY,
+        };
     }
 
     for req_bin in ["Xephyr", "bwrap"] {

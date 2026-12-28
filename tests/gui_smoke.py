@@ -452,6 +452,42 @@ def main():
                 gui.session_report_switch.set_active(False)
                 assert not gui.session_report_enabled
 
+                # Verify RootFS Management Center widgets, backup gating, and active-session locking.
+                assert gui.rootfs_mgmt_group is not None
+                assert gui.btn_rootfs_verify is not None
+                assert gui.btn_rootfs_clean_cache is not None
+                assert gui.btn_rootfs_rollback is not None
+                assert not gui.btn_rootfs_rollback.get_sensitive()
+
+                gui._rootfs_info = {
+                    "kind": "directory",
+                    "version": "Ubuntu 24.04 LTS",
+                    "healthy": True,
+                    "issues": [],
+                    "rootfs_bytes": 512 * 1024 * 1024,
+                    "cache_bytes": 16 * 1024 * 1024,
+                    "components_present": ["bash", "xfce4-session"],
+                    "components_missing": [],
+                    "package_count": 320,
+                    "backup_available": True,
+                    "session_active": False,
+                }
+                gui._status_data = {"running": False}
+                gui._sync_rootfs_mgmt_ui()
+                assert gui.btn_rootfs_clean_cache.get_sensitive()
+                assert gui.btn_rootfs_rollback.get_sensitive()
+                assert not gui.rootfs_active_lock_notice.get_visible()
+                assert "Ubuntu 24.04 LTS" in (gui.rootfs_version_row.get_subtitle() or "")
+
+                # Active session must lock dangerous RootFS maintenance actions and show notice.
+                gui._status_data = {"running": True}
+                gui._sync_rootfs_mgmt_ui()
+                assert not gui.btn_rootfs_clean_cache.get_sensitive()
+                assert not gui.btn_rootfs_rollback.get_sensitive()
+                assert gui.rootfs_active_lock_notice.get_visible()
+                gui._status_data = {"running": False}
+                gui._sync_rootfs_mgmt_ui()
+
                 gui.appearance_combo.set_selected(1)
                 assert not gui.window.has_css_class("light")
                 gui.appearance_combo.set_selected(2)

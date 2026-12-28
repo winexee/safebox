@@ -1384,6 +1384,8 @@ class SafeBoxGUI:
         self._busy_starting = False
         self._busy_importing = False
         self._busy_installing = False
+        self._busy_rootfs_action = False
+        self._rootfs_info = None
         self._busy_diagnostics = False
         self._update_status = "checking"
         self._latest_version = None
@@ -2505,6 +2507,93 @@ class SafeBoxGUI:
             "notify::active", self._on_session_report_toggled
         )
 
+        # RootFS Management Center
+        Gtk = self.Gtk
+        self.rootfs_mgmt_group = self._preferences_group(page, "rootfs_mgmt_group")
+
+        self.rootfs_version_row = self.Adw.ActionRow()
+        if hasattr(self.rootfs_version_row, "set_use_markup"):
+            self.rootfs_version_row.set_use_markup(False)
+        self._bind(self.rootfs_version_row, "set_title", "rootfs_mgmt_version_row")
+        self.rootfs_version_row.set_subtitle("—")
+        self.rootfs_mgmt_group.add(self.rootfs_version_row)
+
+        self.rootfs_disk_row = self.Adw.ActionRow()
+        if hasattr(self.rootfs_disk_row, "set_use_markup"):
+            self.rootfs_disk_row.set_use_markup(False)
+        self._bind(self.rootfs_disk_row, "set_title", "rootfs_mgmt_disk_row")
+        self.rootfs_disk_row.set_subtitle("—")
+        self.rootfs_mgmt_group.add(self.rootfs_disk_row)
+
+        self.rootfs_integrity_row = self.Adw.ActionRow()
+        if hasattr(self.rootfs_integrity_row, "set_use_markup"):
+            self.rootfs_integrity_row.set_use_markup(False)
+        self._bind(self.rootfs_integrity_row, "set_title", "rootfs_mgmt_integrity_row")
+        self.rootfs_integrity_badge = Gtk.Label()
+        self.rootfs_integrity_badge.add_css_class("status-pill")
+        self.rootfs_integrity_badge.set_valign(Gtk.Align.CENTER)
+        self.rootfs_integrity_row.add_suffix(self.rootfs_integrity_badge)
+        self.rootfs_mgmt_group.add(self.rootfs_integrity_row)
+
+        self.rootfs_components_row = self.Adw.ActionRow()
+        if hasattr(self.rootfs_components_row, "set_use_markup"):
+            self.rootfs_components_row.set_use_markup(False)
+        self._bind(
+            self.rootfs_components_row, "set_title", "rootfs_mgmt_components_row"
+        )
+        self.rootfs_components_row.set_subtitle("—")
+        self.rootfs_mgmt_group.add(self.rootfs_components_row)
+
+        rootfs_actions_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        rootfs_actions_box.set_margin_top(6)
+        self.btn_rootfs_verify = Gtk.Button()
+        self._bind(self.btn_rootfs_verify, "set_label", "rootfs_mgmt_verify_btn")
+        self.btn_rootfs_verify.add_css_class("sb-outline")
+        self.btn_rootfs_verify.connect(
+            "clicked", lambda *_a: self._run_rootfs_mgmt_action("verify")
+        )
+        rootfs_actions_box.append(self.btn_rootfs_verify)
+
+        self.btn_rootfs_clean_cache = Gtk.Button()
+        self._bind(
+            self.btn_rootfs_clean_cache, "set_label", "rootfs_mgmt_clean_cache_btn"
+        )
+        self.btn_rootfs_clean_cache.add_css_class("sb-outline")
+        self.btn_rootfs_clean_cache.connect(
+            "clicked", lambda *_a: self._confirm_rootfs_mgmt_action("clean-cache")
+        )
+        rootfs_actions_box.append(self.btn_rootfs_clean_cache)
+
+        self.btn_rootfs_rollback = Gtk.Button()
+        self._bind(self.btn_rootfs_rollback, "set_label", "rootfs_mgmt_rollback_btn")
+        self.btn_rootfs_rollback.add_css_class("sb-outline")
+        self.btn_rootfs_rollback.connect(
+            "clicked", lambda *_a: self._confirm_rootfs_mgmt_action("rollback")
+        )
+        rootfs_actions_box.append(self.btn_rootfs_rollback)
+        self.rootfs_mgmt_group.add(rootfs_actions_box)
+
+        self.rootfs_active_lock_notice = Gtk.Label(xalign=0, wrap=True)
+        self.rootfs_active_lock_notice.add_css_class("warning-pill")
+        self.rootfs_active_lock_notice.set_margin_top(6)
+        self._bind(
+            self.rootfs_active_lock_notice, "set_text", "rootfs_mgmt_active_lock_notice"
+        )
+        self.rootfs_active_lock_notice.set_visible(False)
+        self.rootfs_mgmt_group.add(self.rootfs_active_lock_notice)
+
+        self.rootfs_progress_bar = Gtk.ProgressBar()
+        self.rootfs_progress_bar.set_margin_top(6)
+        self.rootfs_progress_bar.set_visible(False)
+        self.rootfs_mgmt_group.add(self.rootfs_progress_bar)
+
+        self.rootfs_action_status_label = Gtk.Label(xalign=0, wrap=True)
+        self.rootfs_action_status_label.add_css_class("sb-card-subtitle")
+        self.rootfs_action_status_label.set_margin_top(4)
+        self.rootfs_action_status_label.set_visible(False)
+        self.rootfs_mgmt_group.add(self.rootfs_action_status_label)
+
+        self._sync_rootfs_mgmt_ui()
         self._update_permission_availability()
         self._refresh_settings_choices()
         self._add_scrolled_page(page, "settings")
@@ -3507,6 +3596,7 @@ class SafeBoxGUI:
         self._update_resource_monitor(self._status_data, resample_cpu=False)
         self._refresh_transfer_queue_ui()
         self._refresh_session_report_ui()
+        self._sync_rootfs_mgmt_ui()
 
     def _sync_theme_class(self, *_args):
         manager = self.Adw.StyleManager.get_default()
@@ -3743,6 +3833,7 @@ class SafeBoxGUI:
             and ((host_mode and host_mode_ready) or (not host_mode and rootfs_ready))
         )
         self._refresh_transfer_queue_ui()
+        self._sync_rootfs_mgmt_ui()
 
     def _log_cgroup_diagnostic(self, cgroup_error):
         if (
@@ -4345,6 +4436,248 @@ class SafeBoxGUI:
         )
         self._report_export_dialog = chooser
         chooser.show()
+
+    def _sync_rootfs_mgmt_ui(self):
+        if not hasattr(self, "rootfs_version_row"):
+            return
+        info = getattr(self, "_rootfs_info", None)
+        running = bool(getattr(self, "_status_data", {}).get("running"))
+        busy_any = self._is_busy() or bool(getattr(self, "_busy_rootfs_action", False))
+        locked = running or (isinstance(info, dict) and bool(info.get("session_active")))
+
+        if isinstance(info, dict):
+            self.rootfs_version_row.set_subtitle(str(info.get("version") or "—"))
+            self.rootfs_disk_row.set_subtitle(
+                translate(
+                    self.language,
+                    "rootfs_mgmt_disk_summary",
+                    rootfs=format_file_size(int(info.get("rootfs_bytes") or 0)),
+                    cache=format_file_size(int(info.get("cache_bytes") or 0)),
+                )
+            )
+            healthy = bool(info.get("healthy"))
+            issues = info.get("issues") or []
+            if healthy:
+                self.rootfs_integrity_row.set_subtitle(
+                    translate(self.language, "rootfs_mgmt_integrity_healthy")
+                )
+                self.rootfs_integrity_badge.set_text(
+                    translate(self.language, "rootfs_mgmt_integrity_healthy")
+                )
+                self.rootfs_integrity_badge.remove_css_class("warning-pill")
+                self.rootfs_integrity_badge.add_css_class("status-pill")
+            else:
+                issue_str = ", ".join(str(x) for x in issues) or "unknown"
+                self.rootfs_integrity_row.set_subtitle(
+                    translate(
+                        self.language, "rootfs_mgmt_integrity_corrupt", issues=issue_str
+                    )
+                )
+                self.rootfs_integrity_badge.set_text(
+                    translate(self.language, "rootfs_missing")
+                )
+                self.rootfs_integrity_badge.remove_css_class("status-pill")
+                self.rootfs_integrity_badge.add_css_class("warning-pill")
+
+            present = info.get("components_present") or []
+            pkg_count = info.get("package_count")
+            pkg_text = (
+                translate(self.language, "rootfs_mgmt_packages_count", count=pkg_count)
+                if isinstance(pkg_count, int)
+                else translate(self.language, "rootfs_mgmt_packages_na")
+            )
+            self.rootfs_components_row.set_subtitle(
+                translate(
+                    self.language,
+                    "rootfs_mgmt_components_summary",
+                    present=", ".join(present) if present else "—",
+                    packages=pkg_text,
+                )
+            )
+            backup_ok = bool(info.get("backup_available"))
+        else:
+            self.rootfs_version_row.set_subtitle("—")
+            self.rootfs_disk_row.set_subtitle("—")
+            unknown_txt = translate(self.language, "rootfs_mgmt_integrity_unknown")
+            self.rootfs_integrity_row.set_subtitle(unknown_txt)
+            self.rootfs_integrity_badge.set_text("—")
+            self.rootfs_components_row.set_subtitle("—")
+            backup_ok = False
+
+        self.btn_rootfs_verify.set_sensitive(not busy_any)
+        self.btn_rootfs_clean_cache.set_sensitive(not busy_any and not locked)
+        self.btn_rootfs_rollback.set_sensitive(not busy_any and not locked and backup_ok)
+        if not backup_ok and not locked:
+            self.btn_rootfs_rollback.set_tooltip_text(
+                translate(self.language, "rootfs_mgmt_no_backup")
+            )
+        else:
+            self.btn_rootfs_rollback.set_tooltip_text(None)
+        self.rootfs_active_lock_notice.set_visible(locked)
+        if hasattr(self, "rootfs_progress_bar"):
+            self.rootfs_progress_bar.set_visible(bool(getattr(self, "_busy_rootfs_action", False)))
+
+    def _confirm_rootfs_mgmt_action(self, action):
+        running = bool(getattr(self, "_status_data", {}).get("running"))
+        if running or getattr(self, "_busy_rootfs_action", False):
+            self.append_log(
+                translate(self.language, "rootfs_mgmt_active_lock_notice"),
+                is_error=True,
+            )
+            self._sync_rootfs_mgmt_ui()
+            return
+        if action == "clean-cache":
+            title = translate(self.language, "rootfs_mgmt_clean_confirm_title")
+            body = translate(self.language, "rootfs_mgmt_clean_confirm_body")
+        else:
+            title = translate(self.language, "rootfs_mgmt_rollback_confirm_title")
+            body = translate(self.language, "rootfs_mgmt_rollback_confirm_body")
+        window = getattr(self, "window", None)
+        if window is not None and hasattr(self, "Adw") and hasattr(self.Adw, "MessageDialog"):
+            dialog = self.Adw.MessageDialog.new(window, title, body)
+            dialog.add_response("cancel", translate(self.language, "cancel"))
+            dialog.add_response(
+                "proceed", translate(self.language, "rootfs_mgmt_confirm_proceed")
+            )
+            dialog.set_response_appearance(
+                "proceed", self.Adw.ResponseAppearance.DESTRUCTIVE
+            )
+            dialog.set_default_response("cancel")
+            dialog.set_close_response("cancel")
+            dialog.connect(
+                "response",
+                lambda _d, resp, act=action: (
+                    self._run_rootfs_mgmt_action(act) if resp == "proceed" else None
+                ),
+            )
+            dialog.present()
+        else:
+            self._run_rootfs_mgmt_action(action)
+
+    def _run_rootfs_mgmt_action(self, action):
+        if getattr(self, "_busy_rootfs_action", False):
+            return
+        running = bool(getattr(self, "_status_data", {}).get("running"))
+        if action in ("clean-cache", "rollback") and running:
+            self.append_log(
+                translate(self.language, "rootfs_mgmt_active_lock_notice"),
+                is_error=True,
+            )
+            self._sync_rootfs_mgmt_ui()
+            return
+        self._busy_rootfs_action = True
+        if hasattr(self, "rootfs_progress_bar"):
+            self.rootfs_progress_bar.set_fraction(0.25)
+            self.rootfs_progress_bar.set_visible(True)
+        if hasattr(self, "rootfs_action_status_label"):
+            self.rootfs_action_status_label.set_text(
+                translate(self.language, "rootfs_mgmt_working")
+            )
+            self.rootfs_action_status_label.set_visible(True)
+        self._sync_rootfs_mgmt_ui()
+
+        def worker():
+            core_bin = resolve_bin("safebox-core")
+            payload = None
+            err = None
+            try:
+                res = subprocess.run(
+                    [core_bin, "rootfs", action, "--json"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                raw = (res.stdout or "").strip()
+                if raw:
+                    payload = json.loads(raw)
+                elif res.returncode != 0:
+                    err = (res.stderr or "").strip() or f"exit code {res.returncode}"
+            except Exception as exc:
+                err = safe_display_text(exc, max_chars=240)
+            info_after = None
+            if action in ("clean-cache", "rollback"):
+                try:
+                    info_res = subprocess.run(
+                        [core_bin, "rootfs", "info", "--json"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    if (info_res.stdout or "").strip():
+                        info_after = json.loads(info_res.stdout.strip())
+                except Exception:
+                    pass
+            if hasattr(self, "GLib") and hasattr(self.GLib, "idle_add"):
+                self.GLib.idle_add(
+                    self._finish_rootfs_mgmt_action, action, payload, err, info_after
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_rootfs_mgmt_action(self, action, payload, err, info_after):
+        self._busy_rootfs_action = False
+        if getattr(self, "_closing", False):
+            return False
+        if hasattr(self, "rootfs_progress_bar"):
+            self.rootfs_progress_bar.set_fraction(1.0)
+            self.rootfs_progress_bar.set_visible(False)
+
+        msg = ""
+        is_error = False
+        if err:
+            is_error = True
+            msg = translate(self.language, "rootfs_mgmt_action_failed", reason=err)
+        elif action in ("info", "verify") and isinstance(payload, dict):
+            self._rootfs_info = payload
+            if payload.get("healthy"):
+                msg = translate(self.language, "rootfs_mgmt_verify_ok")
+            else:
+                is_error = True
+                issues = ", ".join(str(x) for x in (payload.get("issues") or []))
+                msg = translate(
+                    self.language, "rootfs_mgmt_verify_fail", issues=issues or "unknown"
+                )
+        elif action == "clean-cache" and isinstance(payload, dict):
+            if isinstance(info_after, dict):
+                self._rootfs_info = info_after
+            if payload.get("ok"):
+                msg = translate(
+                    self.language,
+                    "rootfs_mgmt_clean_ok",
+                    items=int(payload.get("removed_items") or 0),
+                    freed=format_file_size(int(payload.get("freed_bytes") or 0)),
+                )
+            else:
+                is_error = True
+                msg = translate(
+                    self.language,
+                    "rootfs_mgmt_action_failed",
+                    reason=payload.get("error") or translate(self.language, "unknown_error"),
+                )
+        elif action == "rollback" and isinstance(payload, dict):
+            if isinstance(info_after, dict):
+                self._rootfs_info = info_after
+            if payload.get("ok"):
+                msg = translate(self.language, "rootfs_mgmt_rollback_ok")
+            else:
+                is_error = True
+                msg = translate(
+                    self.language,
+                    "rootfs_mgmt_action_failed",
+                    reason=payload.get("error") or translate(self.language, "unknown_error"),
+                )
+
+        if msg:
+            if hasattr(self, "rootfs_action_status_label"):
+                self.rootfs_action_status_label.set_text(msg)
+                self.rootfs_action_status_label.set_visible(True)
+            self.append_log(msg, is_error=is_error)
+        self._sync_rootfs_mgmt_ui()
+        return False
 
     def _on_report_export_response(self, dialog, response, fmt):
         self._report_export_dialog = None

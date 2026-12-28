@@ -1252,6 +1252,7 @@ mod tests {
         let cfg = SandboxConfig {
             mode: SandboxMode::Rootfs,
             desktop: DesktopEnvironment::Xfce,
+            display_backend: crate::display::DisplayBackendKind::X11,
             ram_gb: 2,
             ram_mb: 2048,
             cpu_cores: 2,
@@ -1328,6 +1329,7 @@ mod tests {
         let cfg = SandboxConfig {
             mode: SandboxMode::Host,
             desktop: DesktopEnvironment::Auto,
+            display_backend: crate::display::DisplayBackendKind::X11,
             ram_gb: 2,
             ram_mb: 2048,
             cpu_cores: 2,
@@ -1692,6 +1694,7 @@ mod tests {
         let cfg = SandboxConfig {
             mode: SandboxMode::Rootfs,
             desktop: DesktopEnvironment::Xfce,
+            display_backend: crate::display::DisplayBackendKind::X11,
             ram_gb: 2,
             ram_mb: 2048,
             cpu_cores: 1,
@@ -1783,6 +1786,7 @@ mod tests {
         let cfg = SandboxConfig {
             mode: SandboxMode::Rootfs,
             desktop: DesktopEnvironment::Xfce,
+            display_backend: crate::display::DisplayBackendKind::X11,
             ram_gb: 2,
             ram_mb: 2048,
             cpu_cores: 1,
@@ -1895,6 +1899,7 @@ mod tests {
         let cfg = SandboxConfig {
             mode: SandboxMode::Rootfs,
             desktop: DesktopEnvironment::Xfce,
+            display_backend: crate::display::DisplayBackendKind::X11,
             ram_gb: 2,
             ram_mb: 2048,
             cpu_cores: 1,
@@ -1945,6 +1950,7 @@ mod tests {
         let default_cfg = SandboxConfig {
             mode: SandboxMode::Rootfs,
             desktop: DesktopEnvironment::Xfce,
+            display_backend: crate::display::DisplayBackendKind::X11,
             ram_gb: 2,
             ram_mb: 2048,
             cpu_cores: 2,
@@ -2142,6 +2148,7 @@ mod tests {
         let strict_cfg = SandboxConfig {
             mode: SandboxMode::Rootfs,
             desktop: DesktopEnvironment::Xfce,
+            display_backend: crate::display::DisplayBackendKind::X11,
             ram_gb: 2,
             ram_mb: 2048,
             cpu_cores: 2,
@@ -2331,6 +2338,7 @@ mod tests {
         let cfg = SandboxConfig {
             mode: SandboxMode::Rootfs,
             desktop: DesktopEnvironment::Xfce,
+            display_backend: crate::display::DisplayBackendKind::X11,
             ram_gb: 2,
             ram_mb: 2048,
             cpu_cores: 2,
@@ -2478,6 +2486,7 @@ mod tests {
             let cfg = SandboxConfig {
                 mode: SandboxMode::Rootfs,
                 desktop: DesktopEnvironment::Xfce,
+                display_backend: crate::display::DisplayBackendKind::X11,
                 ram_gb: 2,
                 ram_mb: 2048,
                 cpu_cores: 2,
@@ -2548,6 +2557,7 @@ mod tests {
         let cfg = SandboxConfig {
             mode: SandboxMode::Rootfs,
             desktop: DesktopEnvironment::Xfce,
+            display_backend: crate::display::DisplayBackendKind::X11,
             ram_gb: 2,
             ram_mb: 2048,
             cpu_cores: 2,

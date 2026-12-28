@@ -11,6 +11,7 @@ use crate::config::{
     validate_rootfs_with_share, RuntimePaths, SandboxConfig, DEFAULT_HOSTNAME, DEFAULT_ROOTFS,
     VERSION,
 };
+use crate::display;
 use crate::sys;
 
 pub(crate) const WATCHDOG_ENGINE_STALE_SECS: u32 = 15;
@@ -694,10 +695,14 @@ fn try_build_status_json_payload(
         )
     };
 
+    let display_caps = display::detect_display_capabilities();
     let payload = format!(
         "{{\n\
          \x20 \"version\": \"{}\",\n\
          \x20 \"desktop\": \"{}\",\n\
+         \x20 \"display_backend\": \"{}\",\n\
+         \x20 \"wayland_compositor_available\": {},\n\
+         \x20 \"wayland_supported\": {},\n\
          \x20 \"mode\": {},\n\
          \x20 \"running\": {running},\n\
          \x20 \"engine_alive\": {engine_alive},\n\
@@ -752,6 +757,9 @@ fn try_build_status_json_payload(
          }}",
         json_escape(VERSION),
         json_escape(&desktop),
+        display_caps.default_backend.as_str(),
+        display_caps.weston_available,
+        display_caps.wayland_supported,
         opt_str(mode),
         json_escape(&effective_rootfs.to_string_lossy()),
         json_escape(&paths.runtime_dir.to_string_lossy()),
@@ -1094,6 +1102,7 @@ mod tests {
         let cfg = SandboxConfig {
             mode: SandboxMode::Host,
             desktop: DesktopEnvironment::Auto,
+            display_backend: crate::display::DisplayBackendKind::X11,
             ram_gb: 2,
             ram_mb: 2048,
             cpu_cores: 2,
