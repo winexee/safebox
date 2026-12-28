@@ -25,7 +25,9 @@ from safebox_gui_state import (
     CLIPBOARD_MODES,
     CLIPBOARD_SIZE_LIMITS,
     DEFAULT_PIDS_MAX,
+    FALLBACK_APP_VERSION,
     PIDS_LIMIT_OPTIONS,
+    available_memory_mb,
     available_resolutions,
     clamp_stepper_value,
     detect_cgroup_event_deltas,
@@ -123,7 +125,7 @@ _UI_LABELS = {
         "sidebar_footer_check_failed": "v{version} · Kontrol edilemedi",
         "sidebar_footer_update_tooltip": "Yeni sürüm mevcut: v{latest}",
         "overview_ready_title": "Oturum başlatılmaya hazır",
-        "overview_running_title": "Yalıtılmış oturum çalışıyor",
+        "overview_running_title": "Sanal alan çalışıyor",
         "overview_starting_title": "Sanal alan başlatılıyor…",
         "overview_stopping_title": "Sanal alan durduruluyor…",
         "overview_missing_title": "RootFS kurulumu gerekiyor",
@@ -136,6 +138,10 @@ _UI_LABELS = {
         "overview_mode_fullscreen": "Tam Ekran",
         "overview_isolation_standard": "Standart Yalıtım",
         "overview_footer": "Son durum: SafeBox v{version} hazır · Ayarlar sol menüdeki ilgili bölümlerden yönetilir.",
+        "overview_footer_starting": "Son durum: Sanal alan başlatılıyor…",
+        "overview_footer_stopping": "Son durum: Sanal alan durduruluyor…",
+        "overview_footer_running": "Son durum: Sanal alan çalışıyor ({details}) · Oturum kapanınca geçici tmpfs verileri silinir.",
+        "overview_footer_unresponsive": "Son durum: {detail} · Gerekirse oturumu durdurun.",
         "resources_subtitle": "İşlemci, bellek, süreç ve sanal ekran sınırlarını yapılandırın",
         "resources_group_hardware": "Donanım Kaynakları",
         "resources_group_display": "Sanal Ekran",
@@ -169,7 +175,7 @@ _UI_LABELS = {
         "sidebar_footer_check_failed": "v{version} · Check failed",
         "sidebar_footer_update_tooltip": "New version available: v{latest}",
         "overview_ready_title": "Session ready to start",
-        "overview_running_title": "Isolated session is running",
+        "overview_running_title": "Sandbox is running",
         "overview_starting_title": "Starting sandbox…",
         "overview_stopping_title": "Stopping sandbox…",
         "overview_missing_title": "RootFS setup required",
@@ -182,6 +188,10 @@ _UI_LABELS = {
         "overview_mode_fullscreen": "Fullscreen",
         "overview_isolation_standard": "Standard Isolation",
         "overview_footer": "Status: SafeBox v{version} ready · Manage settings from the sidebar sections.",
+        "overview_footer_starting": "Status: Starting sandbox…",
+        "overview_footer_stopping": "Status: Stopping sandbox…",
+        "overview_footer_running": "Status: Sandbox is running ({details}) · Ephemeral tmpfs data is cleared on exit.",
+        "overview_footer_unresponsive": "Status: {detail} · Stop the session if needed.",
         "resources_subtitle": "Configure CPU, memory, process, and virtual display limits",
         "resources_group_hardware": "Hardware Resources",
         "resources_group_display": "Virtual Display",
@@ -1454,11 +1464,8 @@ class SafeBoxGUI:
         # Quiet bottom status line
         self.overview_footer = Gtk.Label(xalign=0, wrap=True)
         self.overview_footer.add_css_class("sb-footer-note")
-        self._bind_ui(
-            self.overview_footer,
-            "set_text",
-            "overview_footer",
-            version=self.version,
+        self.overview_footer.set_text(
+            _ui_label(self.language, "overview_footer", version=self.version)
         )
         page.append(self.overview_footer)
         self._add_scrolled_page(page, "overview")
@@ -2948,13 +2955,17 @@ class SafeBoxGUI:
             )
             return
         warn_total = ram_mb_exceeds_safe_headroom(selected_mb)
+        tmpfs_gib = f"{(total_mb / 2.0) / 1024.0:.1f}"
         if warn_total is not None:
+            avail_mb = available_memory_mb() or warn_total
             row.set_subtitle(
                 translate(
                     self.language,
                     "memory_mb_high_warning",
                     selected=selected_mb,
                     total=warn_total,
+                    avail=min(warn_total, avail_mb),
+                    tmpfs_gib=tmpfs_gib,
                 )
             )
         else:
@@ -2963,6 +2974,7 @@ class SafeBoxGUI:
                     self.language,
                     "memory_mb_description",
                     total=total_mb,
+                    tmpfs_gib=tmpfs_gib,
                 )
             )
 
@@ -3095,6 +3107,9 @@ class SafeBoxGUI:
     def _update_status_labels(self):
         status = self._status_data
         running = bool(status.get("running"))
+        if running and (self._busy_starting or getattr(self, "_busy_importing", False)):
+            self._busy_starting = False
+            self._busy_importing = False
         unresponsive = bool(getattr(self, "_watchdog_unresponsive", False)) and running
         busy_importing = bool(getattr(self, "_busy_importing", False))
         reason_key = getattr(self, "_watchdog_reason_key", None) or "status_unresponsive"
@@ -3127,7 +3142,7 @@ class SafeBoxGUI:
         if hasattr(self, "overview_status_title"):
             if self._busy_stopping:
                 title_key = "overview_stopping_title"
-            elif self._busy_starting or busy_importing:
+            elif (self._busy_starting or busy_importing) and not running:
                 title_key = "overview_starting_title"
             elif running:
                 title_key = "overview_running_title"
@@ -3138,7 +3153,47 @@ class SafeBoxGUI:
                 title_key = "overview_missing_title"
             else:
                 title_key = "overview_ready_title"
-            self.overview_status_title.set_text(_ui_label(self.language, title_key))
+            if unresponsive and not self._busy_stopping:
+                self.overview_status_title.set_text(translate(self.language, reason_key))
+            else:
+                self.overview_status_title.set_text(_ui_label(self.language, title_key))
+        if hasattr(self, "overview_footer"):
+            version_text = getattr(self, "version", FALLBACK_APP_VERSION)
+            if self._busy_stopping:
+                footer_text = _ui_label(self.language, "overview_footer_stopping")
+            elif (self._busy_starting or busy_importing) and not running:
+                footer_text = _ui_label(self.language, "overview_footer_starting")
+            elif unresponsive:
+                footer_text = _ui_label(
+                    self.language,
+                    "overview_footer_unresponsive",
+                    detail=translate(self.language, reason_key),
+                )
+            elif running:
+                parts = []
+                disp = status.get("display")
+                if isinstance(disp, str) and disp:
+                    parts.append(f"{'Ekran' if self.language == 'tr' else 'Display'} {disp}")
+                pid = status.get("child_pid") or status.get("core_pid")
+                if pid:
+                    parts.append(f"PID {pid}")
+                res_val = status.get("resolution")
+                if isinstance(res_val, str) and res_val:
+                    parts.append(res_val)
+                ram_val = status.get("ram_mb")
+                if isinstance(ram_val, int) and ram_val > 0:
+                    parts.append(f"{ram_val} MB RAM")
+                detail_str = " · ".join(parts) if parts else translate(self.language, "status_running")
+                footer_text = _ui_label(
+                    self.language,
+                    "overview_footer_running",
+                    details=detail_str,
+                )
+            else:
+                footer_text = _ui_label(
+                    self.language, "overview_footer", version=version_text
+                )
+            self.overview_footer.set_text(footer_text)
         rootfs_ready = status.get("rootfs_ok") is True
         host_mode = self.sandbox_mode_combo.get_selected() == 0
         host_mode_ready, _missing_tools = parse_host_mode_status(status)

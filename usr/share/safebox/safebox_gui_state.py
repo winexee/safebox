@@ -319,8 +319,8 @@ TRANSLATIONS = {
         "cpu_limit_clamped_max": "Adjusted to system maximum ({max_val} cores).",
         "cpu_limit_clamped_min": "Adjusted to minimum allowed value ({min_val} core).",
         "cpu_limit_invalid": "Enter a valid number between {min_val} and {max_val}.",
-        "memory_mb_description": "RAM limit in MB (system total: {total} MB). /home/safebox uses temporary memory and resets on exit.",
-        "memory_mb_high_warning": "Warning: {selected} MB exceeds 80% of system RAM ({total} MB) and may slow down your computer.",
+        "memory_mb_description": "RAM limit in MB (system total: {total} MB). /home/safebox and /tmp are in-memory tmpfs mounts (~{tmpfs_gib} GiB kernel 50% RAM cap, capped by cgroup RAM) and reset on exit.",
+        "memory_mb_high_warning": "Warning: {selected} MB leaves little headroom (available: ~{avail} MB / total: {total} MB) and may slow down your computer. /home/safebox tmpfs shows ~{tmpfs_gib} GiB (50% RAM).",
         "memory_limit_clamped_max": "Adjusted to system RAM maximum ({max_val} MB).",
         "memory_limit_clamped_min": "Adjusted to minimum allowed value ({min_val} MB).",
         "memory_limit_invalid": "Enter a valid number between {min_val} and {max_val} MB.",
@@ -599,8 +599,8 @@ TRANSLATIONS = {
         "cpu_limit_clamped_max": "Sistem sınırına ({max_val} çekirdek) indirildi.",
         "cpu_limit_clamped_min": "En düşük izin verilen değere ({min_val} çekirdek) ayarlandı.",
         "cpu_limit_invalid": "{min_val} ile {max_val} arasında geçerli bir sayı girin.",
-        "memory_mb_description": "MB cinsinden RAM sınırı (sistem toplamı: {total} MB). /home/safebox geçici bellekte tutulur ve kapanınca sıfırlanır.",
-        "memory_mb_high_warning": "Uyarı: {selected} MB, sistem RAM miktarının ({total} MB) %80'ini aşıyor; bilgisayarınız yavaşlayabilir.",
+        "memory_mb_description": "MB cinsinden RAM sınırı (sistem toplamı: {total} MB). /home/safebox ve /tmp bellek içi tmpfs olarak bağlanır (çekirdek %50 RAM varsayılanıyla ~{tmpfs_gib} GiB görünür, cgroup RAM sınırına tabidir) ve kapanınca sıfırlanır.",
+        "memory_mb_high_warning": "Uyarı: {selected} MB, kullanılabilir belleğe (~{avail} MB / toplam {total} MB) çok yakın veya üzerinde; sistemi yavaşlatabilir. /home/safebox tmpfs alanı ~{tmpfs_gib} GiB (%50 RAM) görünür.",
         "memory_limit_clamped_max": "Sistem RAM sınırına ({max_val} MB) indirildi.",
         "memory_limit_clamped_min": "En düşük izin verilen değere ({min_val} MB) ayarlandı.",
         "memory_limit_invalid": "{min_val} ile {max_val} MB arasında geçerli bir sayı girin.",
@@ -822,12 +822,41 @@ def ram_mb_bounds(memory_bytes=None, allow_low_min=False):
     return (min_mb, max_mb)
 
 
-def ram_mb_exceeds_safe_headroom(selected_mb, memory_bytes=None):
-    """Return host total MiB when selected RAM is >= 80% of host MemTotal."""
+def available_memory_bytes(meminfo_path="/proc/meminfo"):
+    """Read host MemAvailable from /proc/meminfo, returning None if unavailable."""
+    try:
+        with open(meminfo_path, "r", encoding="ascii") as meminfo:
+            for line in meminfo:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def available_memory_mb(avail_bytes=None, meminfo_path="/proc/meminfo"):
+    """Return host currently available RAM in MiB when readable, else None."""
+    if avail_bytes is None:
+        avail_bytes = available_memory_bytes(meminfo_path=meminfo_path)
+    if not isinstance(avail_bytes, int) or avail_bytes <= 0:
+        return None
+    return max(1, avail_bytes // (1024 * 1024))
+
+
+def ram_mb_exceeds_safe_headroom(selected_mb, memory_bytes=None, available_bytes=None):
+    """Return host total MiB when selected RAM >= 80% of MemTotal or >= 90% of MemAvailable."""
     if not isinstance(selected_mb, int) or selected_mb <= 0:
         return None
     total_mb = total_memory_mb(memory_bytes)
-    if selected_mb * 100 >= total_mb * 80:
+    if available_bytes is not None:
+        avail_mb = available_memory_mb(avail_bytes=available_bytes)
+    elif memory_bytes is None:
+        avail_mb = available_memory_mb()
+    else:
+        avail_mb = None
+    if selected_mb * 100 >= total_mb * 80 or (
+        avail_mb is not None and selected_mb * 100 >= avail_mb * 90
+    ):
         return total_mb
     return None
 

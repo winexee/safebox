@@ -3054,6 +3054,146 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
             self.assertIn("Cgroup RAM: Seçilen değer uygulandı (memory.max=1610612736)", joined_ultra)
             self.assertNotIn("Cgroup RAM: HATALI!", joined_ultra)
 
+    def test_running_status_clears_busy_starting_updates_hero_card_and_workspace_desktop(self):
+        class _LabelStub:
+            def __init__(self):
+                self.text = ""
+                self.classes = set()
+
+            def set_text(self, val):
+                self.text = val
+
+            def add_css_class(self, cls):
+                self.classes.add(cls)
+
+            def remove_css_class(self, cls):
+                self.classes.discard(cls)
+
+        class _BtnStub(_LabelStub):
+            def __init__(self):
+                super().__init__()
+                self.label = ""
+                self.sensitive = True
+                self.visible = True
+
+            def set_label(self, val):
+                self.label = val
+
+            def set_sensitive(self, val):
+                self.sensitive = bool(val)
+
+            def set_visible(self, val):
+                self.visible = bool(val)
+
+        class _ComboStub:
+            def __init__(self, idx):
+                self._idx = idx
+
+            def get_selected(self):
+                return self._idx
+
+        gui = safebox_gui.SafeBoxGUI.__new__(safebox_gui.SafeBoxGUI)
+        gui.version = "2.7.1"
+        gui.language = "tr"
+        gui._busy_starting = True
+        gui._busy_importing = True
+        gui._busy_installing = False
+        gui._busy_stopping = False
+        gui._watchdog_unresponsive = False
+        gui._watchdog_reason_key = None
+        gui._status_diagnostic = None
+        gui._last_status_diagnostic = None
+        gui._last_status_diagnostic_language = "tr"
+        gui.status_badge = _LabelStub()
+        gui.status_dot = _LabelStub()
+        gui.overview_status_title = _LabelStub()
+        gui.overview_footer = _LabelStub()
+        gui.rootfs_badge = _LabelStub()
+        gui.btn_install_rootfs = _BtnStub()
+        gui.btn_start = _BtnStub()
+        gui.btn_import_file = _BtnStub()
+        gui.sandbox_mode_combo = _ComboStub(1)
+
+        # 1. Before engine reports running=True, hero card shows "Sanal alan başlatılıyor…"
+        gui._status_data = {"running": False, "rootfs_ok": True, "host_mode_ok": True}
+        gui._update_status_labels()
+        self.assertTrue(gui._busy_starting)
+        self.assertEqual(gui.overview_status_title.text, "Sanal alan başlatılıyor…")
+        self.assertIn("başlatılıyor", gui.overview_footer.text)
+
+        # 2. Once engine reports running=True, _busy_starting & _busy_importing clear and hero updates
+        gui._status_data = {
+            "running": True,
+            "rootfs_ok": True,
+            "host_mode_ok": True,
+            "display": ":10",
+            "child_pid": 4321,
+            "resolution": "1366x768",
+            "ram_mb": 4096,
+        }
+        gui._update_status_labels()
+        self.assertFalse(gui._busy_starting)
+        self.assertFalse(gui._busy_importing)
+        self.assertEqual(gui.status_badge.text, "Çalışıyor")
+        self.assertEqual(gui.overview_status_title.text, "Sanal alan çalışıyor")
+        self.assertEqual(gui.btn_start.label, "Durdur")
+        self.assertIn("Sanal alan çalışıyor", gui.overview_footer.text)
+        self.assertIn(":10", gui.overview_footer.text)
+        self.assertNotIn("SafeBox v2.7.1 hazır", gui.overview_footer.text)
+
+        # 3. English localization also shows "Sandbox is running" and active footer
+        gui.language = "en"
+        gui._update_status_labels()
+        self.assertEqual(gui.status_badge.text, "Running")
+        self.assertEqual(gui.overview_status_title.text, "Sandbox is running")
+        self.assertIn("Sandbox is running", gui.overview_footer.text)
+        self.assertIn("Display :10", gui.overview_footer.text)
+
+        # 4. When session stops, footer returns to ready summary
+        gui._status_data = {"running": False, "rootfs_ok": True, "host_mode_ok": True}
+        gui.language = "tr"
+        gui._update_status_labels()
+        self.assertEqual(gui.overview_status_title.text, "Oturum başlatılmaya hazır")
+        self.assertIn("SafeBox v2.7.1 hazır", gui.overview_footer.text)
+
+        # 5. MemAvailable-aware RAM headroom warning & tmpfs 50% note
+        eight_gib = 8 * 1024 * 1024 * 1024
+        four_gib_avail = 4 * 1024 * 1024 * 1024
+        self.assertEqual(
+            safebox_gui_state.ram_mb_exceeds_safe_headroom(
+                3800, memory_bytes=eight_gib, available_bytes=four_gib_avail
+            ),
+            8192,
+        )
+        self.assertIsNone(
+            safebox_gui_state.ram_mb_exceeds_safe_headroom(
+                2048, memory_bytes=eight_gib, available_bytes=four_gib_avail
+            )
+        )
+        self.assertIn(
+            "tmpfs",
+            safebox_gui_state.translate("tr", "memory_mb_description", total=7303, tmpfs_gib="3.6"),
+        )
+
+        # 6. Verify safebox-workspace.desktop branding and packaging entries
+        ws_desktop = os.path.join(
+            REPO_ROOT, "usr", "share", "applications", "safebox-workspace.desktop"
+        )
+        self.assertTrue(os.path.isfile(ws_desktop))
+        with open(ws_desktop, "r", encoding="utf-8") as fh:
+            ws_content = fh.read()
+        self.assertIn("NoDisplay=true", ws_content)
+        self.assertIn("StartupWMClass=SafeBoxWorkspace", ws_content)
+        self.assertIn("Icon=safebox", ws_content)
+        self.assertIn("Name[tr]=SafeBox Güvenli Çalışma Alanı", ws_content)
+
+        with open(os.path.join(REPO_ROOT, "debian", "install"), "r", encoding="utf-8") as fh:
+            self.assertIn("safebox-workspace.desktop", fh.read())
+        with open(
+            os.path.join(REPO_ROOT, "packaging", "arch", "PKGBUILD"), "r", encoding="utf-8"
+        ) as fh:
+            self.assertIn("safebox-workspace.desktop", fh.read())
+
 
 if __name__ == "__main__":
     unittest.main()

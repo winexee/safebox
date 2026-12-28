@@ -351,20 +351,30 @@ def main():
                 assert gui.cpu_usage_value.get_text() == cgroup_unavail
                 gui._update_resource_monitor({"running": False})
 
-                # Verify single dynamic Start/Stop button states across idle, starting, and running.
-                gui._status_data = {"running": True, "host_mode_ok": True, "rootfs_ok": True}
-                gui._update_status_labels()
-                assert gui.btn_start.get_sensitive()
-                assert gui.btn_start.get_label() == safebox_gui_state.translate("tr", "stop")
-                gui._status_data = {"running": False, "host_mode_ok": True, "rootfs_ok": True}
+                # Verify single dynamic Start/Stop button states and hero card title/footer transitions across idle, starting, and running.
                 gui._busy_starting = True
+                gui._status_data = {"running": False, "host_mode_ok": True, "rootfs_ok": True}
                 gui._update_status_labels()
                 assert gui.btn_start.get_sensitive()
                 assert gui.btn_start.get_label() == safebox_gui_state.translate("tr", "stop")
-                gui._busy_starting = False
+                assert gui.overview_status_title.get_text() == "Sanal alan başlatılıyor…"
+                gui._status_data = {
+                    "running": True,
+                    "host_mode_ok": True,
+                    "rootfs_ok": True,
+                    "display": ":10",
+                }
+                gui._update_status_labels()
+                assert not gui._busy_starting, "_busy_starting must clear once running=True"
+                assert gui.btn_start.get_sensitive()
+                assert gui.btn_start.get_label() == safebox_gui_state.translate("tr", "stop")
+                assert gui.overview_status_title.get_text() == "Sanal alan çalışıyor"
+                assert ":10" in gui.overview_footer.get_text()
+                gui._status_data = {"running": False, "host_mode_ok": True, "rootfs_ok": True}
                 gui._update_status_labels()
                 assert gui.btn_start.get_sensitive()
                 assert gui.btn_start.get_label() == safebox_gui_state.translate("tr", "start")
+                assert gui.overview_status_title.get_text() == "Oturum başlatılmaya hazır"
 
                 # Verify exit 107 error visibility in console buffer.
                 gui.on_sandbox_finished(107)

@@ -1354,12 +1354,40 @@ fn xephyr_supports_flag(xephyr_bin: &Path, flag: &str) -> bool {
     xephyr_supports_flag_with_timeout(xephyr_bin, flag, Duration::from_secs(2))
 }
 
-fn build_xephyr_args(
+const XEPHYR_WM_CLASS_NAME: &str = "SafeBoxWorkspace";
+
+fn xephyr_window_title_for_locale(disp: &str, locale: Option<&str>) -> String {
+    let is_turkish = locale
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none_or(|raw| {
+            let lower = raw.to_ascii_lowercase();
+            lower == "tr" || lower.starts_with("tr_") || lower.starts_with("tr-")
+        });
+    if is_turkish {
+        format!("SafeBox Güvenli Çalışma Alanı ({disp})")
+    } else {
+        format!("SafeBox Secure Workspace ({disp})")
+    }
+}
+
+fn resolve_xephyr_window_title(disp: &str) -> String {
+    let locale = env::var("SAFEBOX_LANG")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| env::var("LC_ALL").ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| env::var("LANG").ok().filter(|v| !v.trim().is_empty()));
+    xephyr_window_title_for_locale(disp, locale.as_deref())
+}
+
+fn build_xephyr_args_with_options(
     disp: &str,
     xauthority: &Path,
     resolution: &str,
     fullscreen: bool,
     resizeable_supported: bool,
+    name_supported: bool,
+    window_title: &str,
 ) -> Vec<String> {
     let mut args = vec![
         disp.to_string(),
@@ -1379,13 +1407,37 @@ fn build_xephyr_args(
         args.push("-screen".to_string());
         args.push(resolution.to_string());
     }
+    if name_supported {
+        args.push("-name".to_string());
+        args.push(XEPHYR_WM_CLASS_NAME.to_string());
+    }
     args.extend([
         "-title".to_string(),
-        format!("SafeBox Secure Workspace ({disp})"),
+        window_title.to_string(),
         "-extension".to_string(),
         "MIT-SHM".to_string(),
     ]);
     args
+}
+
+#[cfg(test)]
+fn build_xephyr_args(
+    disp: &str,
+    xauthority: &Path,
+    resolution: &str,
+    fullscreen: bool,
+    resizeable_supported: bool,
+) -> Vec<String> {
+    let title = xephyr_window_title_for_locale(disp, Some("tr_TR.UTF-8"));
+    build_xephyr_args_with_options(
+        disp,
+        xauthority,
+        resolution,
+        fullscreen,
+        resizeable_supported,
+        true,
+        &title,
+    )
 }
 
 fn launch_and_wait_xephyr(
@@ -1405,6 +1457,8 @@ fn launch_and_wait_xephyr(
     } else {
         xephyr_supports_flag(&xephyr_bin, "-resizeable")
     };
+    let name_supported = xephyr_supports_flag(&xephyr_bin, "-name");
+    let window_title = resolve_xephyr_window_title(disp);
     if fullscreen {
         guard.log_line("[BİLGİ] Xephyr tam ekran (-fullscreen) modunda başlatılıyor.");
     } else if !resizeable_supported {
@@ -1413,12 +1467,14 @@ fn launch_and_wait_xephyr(
         );
     }
     let mut cmd = Command::new(&xephyr_bin);
-    cmd.args(build_xephyr_args(
+    cmd.args(build_xephyr_args_with_options(
         disp,
         &guard.paths.xauthority,
         resolution,
         fullscreen,
         resizeable_supported,
+        name_supported,
+        &window_title,
     ));
 
     if let Some(log_file) = guard.log.as_ref().and_then(EngineLog::try_clone_file) {
@@ -4501,12 +4557,32 @@ mod tests {
     }
 
     #[test]
-    fn xephyr_args_respect_resizeable_and_fullscreen() {
+    fn xephyr_args_respect_resizeable_fullscreen_wm_class_and_locale_title() {
         let auth = Path::new("/tmp/safebox-xauth");
         let resizeable = build_xephyr_args(":15", auth, "1280x720", false, true);
         assert!(resizeable.contains(&"-resizeable".to_string()));
         assert!(resizeable.windows(2).any(|w| w == ["-screen", "1280x720"]));
+        assert!(resizeable
+            .windows(2)
+            .any(|w| w == ["-name", "SafeBoxWorkspace"]));
+        assert!(resizeable
+            .windows(2)
+            .any(|w| w == ["-title", "SafeBox Güvenli Çalışma Alanı (:15)"]));
         assert!(!resizeable.contains(&"-fullscreen".to_string()));
+
+        let en_title = xephyr_window_title_for_locale(":10", Some("en_US.UTF-8"));
+        assert_eq!(en_title, "SafeBox Secure Workspace (:10)");
+        let tr_title = xephyr_window_title_for_locale(":10", Some("tr_TR.UTF-8"));
+        assert_eq!(tr_title, "SafeBox Güvenli Çalışma Alanı (:10)");
+        let default_title = xephyr_window_title_for_locale(":10", None);
+        assert_eq!(default_title, "SafeBox Güvenli Çalışma Alanı (:10)");
+
+        let no_name_args =
+            build_xephyr_args_with_options(":10", auth, "1024x768", false, false, false, &en_title);
+        assert!(!no_name_args.contains(&"-name".to_string()));
+        assert!(no_name_args
+            .windows(2)
+            .any(|w| w == ["-title", "SafeBox Secure Workspace (:10)"]));
 
         let no_resize = build_xephyr_args(":15", auth, "1280x720", false, false);
         assert!(!no_resize.contains(&"-resizeable".to_string()));

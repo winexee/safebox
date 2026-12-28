@@ -1,0 +1,15 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=SafeBox Secure Workspace
+Name[tr]=SafeBox Güvenli Çalışma Alanı
+GenericName=Isolated Workspace Display
+GenericName[tr]=Yalıtılmış Çalışma Alanı Ekranı
+Comment=SafeBox isolated Xephyr desktop window
+Comment[tr]=SafeBox yalıtılmış Xephyr masaüstü penceresi
+Exec=safebox
+Icon=safebox
+NoDisplay=true
+StartupWMClass=SafeBoxWorkspace
+Terminal=false
+Categories=Utility;Security;System;
