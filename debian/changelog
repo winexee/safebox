@@ -1,3 +1,19 @@
+safebox (2.7.2-1) stable; urgency=medium
+
+  * Clear _busy_starting and _busy_importing flags when safebox-core reports
+    running=True so the Overview hero card transitions cleanly to "Sanal alan
+    çalışıyor" / "Sandbox is running" with a dynamic active-session footer.
+  * Clarify in-memory tmpfs capacity (~50% MemTotal under cgroup MemoryMax) for
+    /home/safebox and /tmp in Resources & Display, and expand the RAM headroom
+    warning to inspect /proc/meminfo MemAvailable (>=90% MemAvailable or >=80%
+    MemTotal).
+  * Localize the Xephyr window title ("SafeBox Güvenli Çalışma Alanı" /
+    "SafeBox Secure Workspace") from SAFEBOX_LANG, pass -name SafeBoxWorkspace
+    when supported, and ship a NoDisplay=true safebox-workspace.desktop entry
+    for proper GNOME dock branding.
+
+ -- Mehmet Akif Şahin <mehmetakifsahin500@gmail.com>  Mon, 28 Dec 2026 20:20:00 +0300
+
 safebox (2.7.1-1) stable; urgency=medium
 
   * Prevent EPIPE panics in safebox-core stdout/stderr logging and cleanup

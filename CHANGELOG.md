@@ -1,3 +1,17 @@
+# SafeBox v2.7.2 (2026-12-28)
+
+## Türkçe
+
+- **Genel Bakış Kartı Çalışma Durumu ve Dinamik Alt Satır:** `safebox-core` oturumu `running=True` olarak raporladığında `_busy_starting` ve `_busy_importing` bayrakları temizlenerek kart başlığının `Sanal alan başlatılıyor…` yazısında takılı kalması giderildi (`Sanal alan çalışıyor`); alt durum satırı da aktif oturum bilgileriyle (`Ekran`, `PID`, çözünürlük, RAM) dinamik olarak güncellenir.
+- **`tmpfs` Depolama Açıklaması ve `MemAvailable` Tabanlı RAM Uyarısı:** `Kaynak ve Ekran` bellek açıklamasında `/home/safebox` ve `/tmp` bağlamalarının bellek içi `tmpfs` olduğu (çekirdek `%50 MemTotal` varsayılan kapasitesi ve cgroup RAM sınırına tabi) açıkça belirtildi; RAM üst sınırı uyarısı `/proc/meminfo` `MemAvailable` değerini de denetleyecek şekilde (`>= %90 MemAvailable` veya `>= %80 MemTotal`) genişletildi.
+- **`Xephyr` Pencere Başlığı Yerelleştirmesi ve Dock Kimliği:** `Xephyr` pencere başlığı `SAFEBOX_LANG` (`LC_ALL`/`LANG` yedekli) değerine göre Türkçe (`SafeBox Güvenli Çalışma Alanı (:10)`) ve İngilizce (`SafeBox Secure Workspace (:10)`) olarak yerelleştirildi; desteklenen sistemlerde `-name SafeBoxWorkspace` (`WM_CLASS`) atanarak `NoDisplay=true` `safebox-workspace.desktop` tanımıyla GNOME dock üzerinde SafeBox adı ve ikonuyla görünmesi sağlandı.
+
+## English
+
+- **Overview Running State & Dynamic Session Footer:** Cleared `_busy_starting` and `_busy_importing` once `safebox-core` reports `running=True`, fixing the Overview hero card getting stuck on `Starting sandbox…` (`Sandbox is running`) and updating the footer dynamically with active session details (`Display`, `PID`, resolution, RAM).
+- **`tmpfs` Storage Clarification & `MemAvailable` RAM Headroom Warning:** Clarified in `Resources & Display` that `/home/safebox` and `/tmp` are in-memory `tmpfs` mounts (~50% kernel `MemTotal` default capacity, bounded by cgroup RAM), and expanded the high-RAM warning to check `/proc/meminfo` `MemAvailable` (`>= 90% MemAvailable` or `>= 80% MemTotal`).
+- **Localized `Xephyr` Window Title & Dock Branding:** Localized the `Xephyr` window title via `SAFEBOX_LANG` (`LC_ALL`/`LANG` fallback) to `SafeBox Güvenli Çalışma Alanı (:10)` / `SafeBox Secure Workspace (:10)`, set `-name SafeBoxWorkspace` (`WM_CLASS`) when supported, and packaged a `NoDisplay=true` `safebox-workspace.desktop` entry for proper GNOME dock name and icon matching.
+
 # SafeBox v2.7.1 (2026-12-27)
 
 ## Türkçe
