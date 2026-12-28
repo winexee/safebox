@@ -698,12 +698,12 @@ print("REAL_HOST_RO_SECCOMP_IMPORT_OK", flush=True)
         "\"{bin}\" --mode host --share-dir \"{share}\" --import-file \"$IMP1\" 2 1 1280x720 0 0 0 1 &\n\
          FIRST_PID=$!\n\
          for _ in $(seq 1 40); do\n\
-           [ -f \"{rt}/safebox-state.json\" ] && [ -f \"{rt}/safebox-imported-file\" ] && break\n\
+           [ -f \"{rt}/safebox-state.json\" ] && [ -f \"{rt}/imported-files/item-0\" ] && break\n\
            sleep 0.1\n\
          done\n\
          \"{bin}\" --mode host --share-dir \"{share}\" --import-file \"$IMP2\" 2 1 1280x720 0 0 0 1 || SECOND_RC=$?\n\
          SECOND_RC=${{SECOND_RC:-0}}\n\
-         STAGED_CHECK=$(cat \"{rt}/safebox-imported-file\")\n\
+         STAGED_CHECK=$(cat \"{rt}/imported-files/item-0\")\n\
          wait $FIRST_PID\n\
          FIRST_RC=$?\n\
          echo \"SECOND_RC=$SECOND_RC FIRST_RC=$FIRST_RC STAGED=$STAGED_CHECK\"\n\
@@ -774,6 +774,7 @@ print("REAL_HOST_RO_SECCOMP_IMPORT_OK", flush=True)
     assert!(log.contains("REAL_HOST_RO_SECCOMP_IMPORT_OK"), "log={log}");
     assert!(!xdg.join("safebox/safebox-imported-file").exists());
     assert!(!xdg.join("safebox/.safebox-imported-file.tmp").exists());
+    assert!(!xdg.join("safebox/imported-files").exists());
     assert!(!xdg.join("safebox/safebox-state.json").exists());
     assert!(!xdg.join("safebox/safebox-heartbeat").exists());
     assert!(!xdg.join("safebox/safebox-desktop-heartbeat").exists());

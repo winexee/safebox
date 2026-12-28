@@ -793,6 +793,7 @@ print("PY_ISOLATION_SECCOMP_OK", flush=True)
                         "sandbox_mode",
                         "desktop_environment",
                         "watchdog_enabled",
+                        "session_report_enabled",
                     },
                 )
 
