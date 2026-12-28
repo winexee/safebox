@@ -398,9 +398,10 @@ pub(crate) fn build_bwrap_args_with_hostname(
     features: BwrapFeatures,
     log: &mut Option<EngineLog>,
 ) -> Result<Vec<String>, String> {
-    build_bwrap_args_with_options(cfg, paths, disp, guest_hostname, features, &[], log)
+    build_bwrap_args_with_options(cfg, paths, disp, guest_hostname, features, &[], &[], log)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_bwrap_args_with_options(
     cfg: &SandboxConfig,
     paths: &RuntimePaths,
@@ -408,6 +409,7 @@ pub(crate) fn build_bwrap_args_with_options(
     guest_hostname: &str,
     features: BwrapFeatures,
     fuse_overlay_binds: &[(PathBuf, String)],
+    staged_imports: &[(PathBuf, String)],
     log: &mut Option<EngineLog>,
 ) -> Result<Vec<String>, String> {
     let mut emit = |msg: &str| {
@@ -655,7 +657,16 @@ pub(crate) fn build_bwrap_args_with_options(
         ]);
     }
     args.extend(["--dir".into(), "/home/safebox/.local/share".into()]);
-    if let Some(import_file) = cfg.import_file.as_ref() {
+    if !staged_imports.is_empty() {
+        args.extend(["--dir".into(), "/home/safebox/Imported".into()]);
+        for (staged_path, filename) in staged_imports {
+            args.extend([
+                "--ro-bind".into(),
+                staged_path.to_string_lossy().into_owned(),
+                format!("/home/safebox/Imported/{filename}"),
+            ]);
+        }
+    } else if let Some(import_file) = cfg.import_files.first() {
         let filename = validate_import_filename(import_file)?;
         args.extend([
             "--dir".into(),
@@ -1252,7 +1263,7 @@ mod tests {
             seccomp: true,
             rootfs: tmp.join("rootfs"),
             share_dir,
-            import_file: None,
+            import_files: Vec::new(),
             experimental_writable: false,
             experimental_sudo: false,
             pids_max: crate::config::DEFAULT_PIDS_MAX,
@@ -1328,7 +1339,7 @@ mod tests {
             seccomp: true,
             rootfs: tmp.join("unused-rootfs"),
             share_dir: share_dir.clone(),
-            import_file: None,
+            import_files: Vec::new(),
             experimental_writable: false,
             experimental_sudo: false,
             pids_max: crate::config::DEFAULT_PIDS_MAX,
@@ -1692,7 +1703,7 @@ mod tests {
             seccomp: true,
             rootfs,
             share_dir,
-            import_file: None,
+            import_files: Vec::new(),
             experimental_writable: false,
             experimental_sudo: false,
             pids_max: crate::config::DEFAULT_PIDS_MAX,
@@ -1783,7 +1794,7 @@ mod tests {
             seccomp: true,
             rootfs: rootfs.clone(),
             share_dir,
-            import_file: None,
+            import_files: Vec::new(),
             experimental_writable: false,
             experimental_sudo: false,
             pids_max: crate::config::DEFAULT_PIDS_MAX,
@@ -1895,7 +1906,7 @@ mod tests {
             seccomp: true,
             rootfs: tmp.join("rootfs"),
             share_dir,
-            import_file: None,
+            import_files: Vec::new(),
             experimental_writable: false,
             experimental_sudo: false,
             pids_max: crate::config::DEFAULT_PIDS_MAX,
@@ -1945,7 +1956,7 @@ mod tests {
             seccomp: true,
             rootfs: tmp.join("rootfs"),
             share_dir: share_dir.clone(),
-            import_file: None,
+            import_files: Vec::new(),
             experimental_writable: false,
             experimental_sudo: false,
             pids_max: crate::config::DEFAULT_PIDS_MAX,
@@ -2142,7 +2153,7 @@ mod tests {
             seccomp: true,
             rootfs: rootfs.clone(),
             share_dir: share_dir.clone(),
-            import_file: None,
+            import_files: Vec::new(),
             experimental_writable: false,
             experimental_sudo: false,
             pids_max: crate::config::DEFAULT_PIDS_MAX,
@@ -2331,7 +2342,7 @@ mod tests {
             seccomp: true,
             rootfs,
             share_dir,
-            import_file: None,
+            import_files: Vec::new(),
             experimental_writable: false,
             experimental_sudo: false,
             pids_max: crate::config::DEFAULT_PIDS_MAX,
@@ -2419,6 +2430,7 @@ mod tests {
             "safebox-a1b2c3d4",
             BwrapFeatures::default(),
             &fuse_binds,
+            &[],
             &mut log,
         )
         .unwrap();
@@ -2477,7 +2489,7 @@ mod tests {
                 seccomp: true,
                 rootfs: rootfs.clone(),
                 share_dir: share_dir.clone(),
-                import_file: None,
+                import_files: Vec::new(),
                 experimental_writable,
                 experimental_sudo: false,
                 pids_max: crate::config::DEFAULT_PIDS_MAX,
@@ -2501,6 +2513,7 @@ mod tests {
                 "safebox-deadbeef",
                 BwrapFeatures::default(),
                 binds,
+                &[],
                 &mut log,
             )
             .unwrap();
@@ -2546,7 +2559,7 @@ mod tests {
             seccomp: true,
             rootfs: rootfs.clone(),
             share_dir,
-            import_file: None,
+            import_files: Vec::new(),
             experimental_writable: true,
             experimental_sudo: false,
             pids_max: crate::config::DEFAULT_PIDS_MAX,
@@ -2569,6 +2582,7 @@ mod tests {
             DEFAULT_HOSTNAME,
             BwrapFeatures::default(),
             &binds,
+            &[],
             &mut log,
         )
         .unwrap();

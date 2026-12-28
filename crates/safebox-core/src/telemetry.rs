@@ -1105,7 +1105,7 @@ mod tests {
             seccomp: true,
             rootfs: tmp.join("rootfs"),
             share_dir: tmp.join("share"),
-            import_file: None,
+            import_files: Vec::new(),
             experimental_writable: false,
             experimental_sudo: false,
             pids_max: crate::config::DEFAULT_PIDS_MAX,

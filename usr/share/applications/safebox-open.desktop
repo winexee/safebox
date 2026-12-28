@@ -1,0 +1,15 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Open with SafeBox
+Name[tr]=SafeBox ile Aç
+Comment=Import files read-only into SafeBox sandbox
+Comment[tr]=Dosyaları SafeBox sanal alanına salt-okunur aktar
+Exec=safebox --import %F
+Icon=safebox
+Terminal=false
+NoDisplay=true
+StartupNotify=true
+StartupWMClass=com.winexe.safebox
+MimeType=application/octet-stream;application/pdf;text/plain;image/png;image/jpeg;application/zip;application/x-tar;application/gzip;
+Categories=Utility;Security;

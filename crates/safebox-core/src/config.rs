@@ -15,6 +15,7 @@ pub const MIN_RAM_MB: u32 = 256;
 pub const MAX_RAM_MB: u32 = 1024 * 1024;
 pub const SQUASHFS_FILENAME: &str = "rootfs.squashfs";
 pub const MAX_IMPORT_FILE_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
+pub const MAX_IMPORT_FILES: usize = 64;
 pub const IMPORT_FREE_SPACE_HEADROOM_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +98,7 @@ pub struct SandboxConfig {
     pub seccomp: bool,
     pub rootfs: PathBuf,
     pub share_dir: PathBuf,
-    pub import_file: Option<PathBuf>,
+    pub import_files: Vec<PathBuf>,
     pub experimental_writable: bool,
     pub experimental_sudo: bool,
     pub pids_max: u32,
@@ -302,6 +303,7 @@ pub struct RuntimePaths {
     pub desktop_heartbeat: PathBuf,
     pub imported_file: PathBuf,
     pub imported_file_tmp: PathBuf,
+    pub imported_files_dir: PathBuf,
     pub quarantine_staging_dir: PathBuf,
     pub fuse_overlay_mounts_file: PathBuf,
 }
@@ -342,6 +344,7 @@ impl RuntimePaths {
         let desktop_heartbeat = runtime_dir.join("safebox-desktop-heartbeat");
         let imported_file = runtime_dir.join("safebox-imported-file");
         let imported_file_tmp = runtime_dir.join(".safebox-imported-file.tmp");
+        let imported_files_dir = runtime_dir.join("imported-files");
         let quarantine_staging_dir = runtime_dir.join("quarantine-staging");
         let fuse_overlay_mounts_file = runtime_dir.join("safebox-fuse-overlays.txt");
 
@@ -365,6 +368,7 @@ impl RuntimePaths {
             desktop_heartbeat,
             imported_file,
             imported_file_tmp,
+            imported_files_dir,
             quarantine_staging_dir,
             fuse_overlay_mounts_file,
         }
@@ -392,6 +396,7 @@ impl RuntimePaths {
             desktop_heartbeat: runtime_dir.join("safebox-desktop-heartbeat"),
             imported_file: runtime_dir.join("safebox-imported-file"),
             imported_file_tmp: runtime_dir.join(".safebox-imported-file.tmp"),
+            imported_files_dir: runtime_dir.join("imported-files"),
             quarantine_staging_dir: runtime_dir.join("quarantine-staging"),
             fuse_overlay_mounts_file: runtime_dir.join("safebox-fuse-overlays.txt"),
             runtime_dir,
@@ -463,7 +468,7 @@ where
     let mut mode = SandboxMode::parse(mode_default)?;
     let mut desktop = DesktopEnvironment::parse(&desktop_default)?;
     let mut share_dir_override: Option<PathBuf> = None;
-    let mut import_file: Option<PathBuf> = None;
+    let mut import_files: Vec<PathBuf> = Vec::new();
     let mut experimental_writable = match env::var("SAFEBOX_WRITABLE_ROOTFS").ok().as_deref() {
         None | Some("") | Some("0") => false,
         Some("1") => true,
@@ -663,14 +668,24 @@ where
                 if i >= raw.len() || raw[i].is_empty() || raw[i].starts_with('-') {
                     return Err("[HATA] --import-file için bir dosya yolu gereklidir.".into());
                 }
-                import_file = Some(PathBuf::from(&raw[i]));
+                if import_files.len() >= MAX_IMPORT_FILES {
+                    return Err(format!(
+                        "[HATA] En fazla {MAX_IMPORT_FILES} dosya aynı anda içe aktarılabilir."
+                    ));
+                }
+                import_files.push(PathBuf::from(&raw[i]));
             }
             _ if arg.starts_with("--import-file=") => {
                 let val = &arg["--import-file=".len()..];
                 if val.is_empty() {
                     return Err("[HATA] --import-file yolu boş olamaz.".into());
                 }
-                import_file = Some(PathBuf::from(val));
+                if import_files.len() >= MAX_IMPORT_FILES {
+                    return Err(format!(
+                        "[HATA] En fazla {MAX_IMPORT_FILES} dosya aynı anda içe aktarılabilir."
+                    ));
+                }
+                import_files.push(PathBuf::from(val));
             }
             _ if arg.starts_with("--share-dir=") => {
                 let val = &arg["--share-dir=".len()..];
@@ -752,7 +767,7 @@ where
         seccomp,
         rootfs,
         share_dir,
-        import_file,
+        import_files,
         experimental_writable,
         experimental_sudo,
         pids_max,
@@ -1132,7 +1147,21 @@ mod tests {
         let CliAction::Run(cfg) = act else {
             panic!("expected Run");
         };
-        assert_eq!(cfg.import_file, Some(PathBuf::from("/tmp/example.txt")));
+        assert_eq!(cfg.import_files, vec![PathBuf::from("/tmp/example.txt")]);
+
+        let multi = parse_args([
+            "--import-file",
+            "/tmp/one.txt",
+            "--import-file=/tmp/two.pdf",
+        ])
+        .unwrap();
+        let CliAction::Run(multi_cfg) = multi else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            multi_cfg.import_files,
+            vec![PathBuf::from("/tmp/one.txt"), PathBuf::from("/tmp/two.pdf")]
+        );
 
         assert!(parse_args(["--import-file"]).is_err());
         assert!(parse_args(["--import-file="]).is_err());

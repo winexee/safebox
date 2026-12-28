@@ -256,6 +256,49 @@ window.safebox-main list.boxed-list > row:last-child {
     font-weight: 600;
 }
 
+/* File transfer queue & drop zone */
+.sb-drop-zone {
+    background-color: @sb_console_bg;
+    color: @sb_muted;
+    border: 1px dashed @sb_outline_border;
+    border-radius: 8px;
+    padding: 14px 16px;
+}
+
+.sb-drop-zone-active {
+    background-color: @sb_accent_soft;
+    color: @sb_accent;
+    border: 2px dashed @sb_accent;
+}
+
+.sb-transfer-pill {
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+.sb-transfer-pending {
+    background-color: @sb_accent_soft;
+    color: @sb_accent;
+}
+
+.sb-transfer-copying {
+    background-color: @sb_warn_bg;
+    color: @sb_warn_fg;
+}
+
+.sb-transfer-completed {
+    background-color: alpha(@sb_ready_dot, 0.14);
+    color: @sb_ready_dot;
+}
+
+.sb-transfer-rejected,
+.sb-transfer-error {
+    background-color: rgba(197, 34, 31, 0.12);
+    color: @sb_danger_bg;
+}
+
 /* Buttons */
 window.safebox-main button.suggested-action {
     background-color: @sb_accent;
@@ -502,4 +545,37 @@ window.safebox-main:not(.light) .console text {
     background-color: #161B22;
     color: #E6EDF3;
     border-color: #373E47;
+}
+
+window.safebox-main:not(.light) .sb-drop-zone {
+    background-color: #161B22;
+    color: #8B949E;
+    border-color: #444C56;
+}
+
+window.safebox-main:not(.light) .sb-drop-zone-active {
+    background-color: #1F2D3D;
+    color: #58A6FF;
+    border-color: #58A6FF;
+}
+
+window.safebox-main:not(.light) .sb-transfer-pending {
+    background-color: #1F2D3D;
+    color: #58A6FF;
+}
+
+window.safebox-main:not(.light) .sb-transfer-copying {
+    background-color: rgba(210, 153, 34, 0.18);
+    color: #E3B341;
+}
+
+window.safebox-main:not(.light) .sb-transfer-completed {
+    background-color: rgba(63, 185, 80, 0.16);
+    color: #3FB950;
+}
+
+window.safebox-main:not(.light) .sb-transfer-rejected,
+window.safebox-main:not(.light) .sb-transfer-error {
+    background-color: rgba(248, 113, 113, 0.18);
+    color: #F87171;
 }

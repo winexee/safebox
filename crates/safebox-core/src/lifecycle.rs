@@ -17,7 +17,7 @@ use crate::config::{
     validate_rootfs_dir, validate_rootfs_with_share, MultiUidSpec, RuntimePaths, SandboxConfig,
     SandboxMode, DEFAULT_HOSTNAME, FALLBACK_CMD_SENTINEL, VERSION,
 };
-use crate::import_file::{clear_import_files, stage_import_file};
+use crate::import_file::{clear_import_files, stage_import_files};
 use crate::mock;
 use crate::mounts::{build_bwrap_args_with_options, resolve_cpu_affinity, BwrapFeatures};
 use crate::quarantine;
@@ -790,6 +790,7 @@ fn cleanup_runtime_artifacts(paths: &RuntimePaths) {
     } else {
         let _ = write_persisted_fuse_mounts(&paths.fuse_overlay_mounts_file, &stuck_fuse_mounts);
     }
+    quarantine::cleanup_quarantine_staging_dir(&paths.imported_files_dir);
     quarantine::cleanup_quarantine_staging_dir(&paths.quarantine_staging_dir);
     unmount_squashfuse_dir(&paths.runtime_dir.join("rootfs-mnt"));
 }
@@ -2425,21 +2426,24 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
     } else {
         quarantine::cleanup_quarantine_staging_dir(&paths.quarantine_staging_dir);
     }
-    if let Some(import_file) = cfg.import_file.as_deref() {
-        match stage_import_file(import_file, &paths) {
-            Ok(_) => guard.log_line(&format!(
-                "[BİLGİ] Dosya salt okunur ve geçici olarak aktarıldı: {}",
-                import_file
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-            )),
+    let staged_imports = if !cfg.import_files.is_empty() {
+        match stage_import_files(&cfg.import_files, &paths) {
+            Ok(staged) => {
+                for (_, guest_name) in &staged {
+                    guard.log_line(&format!(
+                        "[BİLGİ] Dosya salt okunur ve geçici olarak aktarıldı: {guest_name}"
+                    ));
+                }
+                staged
+            }
             Err(error) => {
                 guard.log_line(&format!("[HATA] Dosya aktarımı başarısız: {error}"));
                 return 1;
             }
         }
-    }
+    } else {
+        Vec::new()
+    };
 
     if let Err(e) = sys::install_signal_handlers() {
         guard.log_line(&format!("[UYARI] Sinyal işleyici kurulamadı: {e}"));
@@ -2708,6 +2712,7 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
             &guest_hostname,
             multi_features,
             &fuse_overlay_binds,
+            &staged_imports,
             &mut guard.log,
         ) {
             Ok(args) => args,
@@ -2726,6 +2731,7 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
             &guest_hostname,
             single_uid_features,
             &fuse_overlay_binds,
+            &staged_imports,
             &mut no_log,
         ) {
             Ok(args) => args,
@@ -2745,6 +2751,7 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
             &guest_hostname,
             single_uid_features,
             &fuse_overlay_binds,
+            &staged_imports,
             &mut guard.log,
         ) {
             Ok(args) => args,
@@ -3432,6 +3439,7 @@ fn stop_active_sandbox_with_proc(paths: &RuntimePaths, proc_root: &Path) -> i32 
         };
         let had_stale_files = rootfs_mnt_present
             || fs::symlink_metadata(&paths.overlay_dir).is_ok()
+            || fs::symlink_metadata(&paths.imported_files_dir).is_ok()
             || [
                 &paths.state_json,
                 &paths.bwrap_json,

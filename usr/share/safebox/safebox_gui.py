@@ -46,11 +46,16 @@ from safebox_gui_state import (
     RESOLUTIONS,
     SECURITY_PROFILES,
     SANDBOX_MODES,
+    ImportTransferQueue,
+    SessionSecurityReportTracker,
     TextClipboardBridge,
     allowed_cpu_count,
     assess_watchdog_health,
     cpu_list_count,
     detect_active_security_profile,
+    export_session_report_json,
+    export_session_report_pdf,
+    format_file_size,
     format_memory_usage,
     get_app_version,
     has_bundled_rootfs_squashfs,
@@ -58,7 +63,9 @@ from safebox_gui_state import (
     is_host_desktop_installed,
     load_user_settings,
     next_cpu_sample_state,
+    parse_gui_import_args,
     parse_host_mode_status,
+    parse_quarantine_summary_counts,
     poll_interval_seconds,
     profile_index_for_state,
     resolve_bin,
@@ -1316,9 +1323,18 @@ class SafeBoxGUI:
         self._clipboard_bridge = None
         self._clipboard_missing_warned = False
         self.watchdog_enabled = self.user_settings["watchdog_enabled"]
+        self.session_report_enabled = self.user_settings.get(
+            "session_report_enabled", False
+        )
         self._last_cpu_sample = None
         self._last_cpu_display = None
         self._import_file_dialog = None
+        self._report_export_dialog = None
+        self._session_report_tracker = None
+        self._last_session_report = None
+        self._transfer_queue = ImportTransferQueue(
+            on_change=self._schedule_transfer_queue_refresh
+        )
         self._updating_settings = False
         self._status_data = {}
         self._status_refresh_pending = False
@@ -2117,13 +2133,61 @@ class SafeBoxGUI:
             import_row.set_use_markup(False)
         self._bind(import_row, "set_title", "import_file")
         self._bind(import_row, "set_subtitle", "import_file_description")
+        import_btn_box = self.Gtk.Box(
+            orientation=self.Gtk.Orientation.HORIZONTAL, spacing=6
+        )
+        import_btn_box.set_valign(self.Gtk.Align.CENTER)
         self.btn_import_file = self.Gtk.Button()
-        self._bind(self.btn_import_file, "set_label", "import_file")
+        self._bind(self.btn_import_file, "set_label", "import_add_files")
         self.btn_import_file.add_css_class("sb-outline")
-        self.btn_import_file.set_valign(self.Gtk.Align.CENTER)
         self.btn_import_file.connect("clicked", self._choose_import_file)
-        import_row.add_suffix(self.btn_import_file)
+        import_btn_box.append(self.btn_import_file)
+
+        self.btn_import_cancel = self.Gtk.Button()
+        self._bind(self.btn_import_cancel, "set_label", "import_cancel_transfer")
+        self.btn_import_cancel.add_css_class("sb-outline")
+        self.btn_import_cancel.set_visible(False)
+        self.btn_import_cancel.connect("clicked", self._on_cancel_transfers_clicked)
+        import_btn_box.append(self.btn_import_cancel)
+
+        self.btn_import_clear = self.Gtk.Button()
+        self._bind(self.btn_import_clear, "set_label", "import_clear_queue")
+        self.btn_import_clear.add_css_class("sb-outline")
+        self.btn_import_clear.set_visible(False)
+        self.btn_import_clear.connect("clicked", self._on_clear_transfer_queue_clicked)
+        import_btn_box.append(self.btn_import_clear)
+
+        self.btn_import_start = self.Gtk.Button()
+        self.btn_import_start.add_css_class("suggested-action")
+        self.btn_import_start.set_visible(False)
+        self.btn_import_start.connect("clicked", self._on_start_with_queued_files)
+        import_btn_box.append(self.btn_import_start)
+
+        import_row.add_suffix(import_btn_box)
         transfer_group.add(import_row)
+
+        drop_card = self.Gtk.Box(
+            orientation=self.Gtk.Orientation.VERTICAL, spacing=8
+        )
+        drop_card.add_css_class("sb-drop-zone")
+        drop_label = self.Gtk.Label(xalign=0.5, wrap=True)
+        self._bind(drop_label, "set_text", "import_drop_hint")
+        drop_card.append(drop_label)
+        self.import_drop_zone = drop_card
+        self._install_import_drop_target(drop_card)
+        transfer_group.add(drop_card)
+
+        self.import_queue_summary_label = self.Gtk.Label(xalign=0)
+        self.import_queue_summary_label.add_css_class("sb-card-subtitle")
+        self.import_queue_summary_label.set_margin_top(6)
+        transfer_group.add(self.import_queue_summary_label)
+
+        self.import_queue_list = self.Gtk.ListBox()
+        self.import_queue_list.set_selection_mode(self.Gtk.SelectionMode.NONE)
+        self.import_queue_list.add_css_class("sb-card-list")
+        self.import_queue_list.set_visible(False)
+        transfer_group.add(self.import_queue_list)
+        self._refresh_transfer_queue_ui()
         self._add_scrolled_page(page, "permissions")
 
     def _on_profile_button_toggled(self, button, profile):
@@ -2225,6 +2289,41 @@ class SafeBoxGUI:
         self.btn_run.connect("clicked", self.on_run_command)
         command_card.append(self.btn_run)
         page.append(command_card)
+
+        report_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        report_card.add_css_class("sb-card")
+        report_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        report_text.set_hexpand(True)
+        report_title = Gtk.Label(xalign=0)
+        report_title.add_css_class("sb-card-title")
+        self._bind(report_title, "set_text", "session_report_card_title")
+        report_text.append(report_title)
+        self.session_report_summary_label = Gtk.Label(xalign=0, wrap=True)
+        self.session_report_summary_label.add_css_class("sb-card-subtitle")
+        report_text.append(self.session_report_summary_label)
+        report_card.append(report_text)
+
+        report_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        report_actions.set_valign(Gtk.Align.CENTER)
+        self.btn_export_report_json = Gtk.Button()
+        self._bind(self.btn_export_report_json, "set_label", "session_report_export_json")
+        self.btn_export_report_json.add_css_class("sb-outline")
+        self.btn_export_report_json.connect(
+            "clicked", lambda *_a: self._choose_report_export_path("json")
+        )
+        report_actions.append(self.btn_export_report_json)
+        self.btn_export_report_pdf = Gtk.Button()
+        self._bind(self.btn_export_report_pdf, "set_label", "session_report_export_pdf")
+        self.btn_export_report_pdf.add_css_class("sb-outline")
+        self.btn_export_report_pdf.connect(
+            "clicked", lambda *_a: self._choose_report_export_path("pdf")
+        )
+        report_actions.append(self.btn_export_report_pdf)
+        report_card.append(report_actions)
+        self.session_report_card = report_card
+        page.append(report_card)
+        self._refresh_session_report_ui()
+
         self.pages.add_titled(page, "console", translate(self.language, "console"))
 
     def _build_settings(self):
@@ -2311,6 +2410,17 @@ class SafeBoxGUI:
             self.watchdog_enabled,
         )
         self.watchdog_switch.connect("notify::active", self._on_watchdog_changed)
+
+        self.session_report_switch = self._compat_switch_row(
+            preferences,
+            "session_report_switch",
+            "session_report_setting",
+            "session_report_setting_description",
+            self.session_report_enabled,
+        )
+        self.session_report_switch.connect(
+            "notify::active", self._on_session_report_toggled
+        )
 
         self._update_permission_availability()
         self._refresh_settings_choices()
@@ -2679,6 +2789,15 @@ class SafeBoxGUI:
         self._advance_watchdog_state(self._status_data)
         self._sync_clipboard_bridge(self._status_data)
         self._update_status_labels()
+
+    def _on_session_report_toggled(self, row, _property):
+        if self._updating_settings:
+            return
+        self.session_report_enabled = bool(row.get_active())
+        if not self.session_report_enabled:
+            self._session_report_tracker = None
+        self._save_user_settings()
+        self._refresh_session_report_ui()
 
     def _on_permission_toggled(self, *_args):
         if self._updating_settings:
@@ -3263,6 +3382,9 @@ class SafeBoxGUI:
                 self.desktop_environment_combo.get_selected()
             ],
             "watchdog_enabled": self.watchdog_enabled,
+            "session_report_enabled": bool(
+                getattr(self, "session_report_enabled", False)
+            ),
         }
         if not save_user_settings(settings):
             self.append_log(
@@ -3294,6 +3416,8 @@ class SafeBoxGUI:
         self._update_overview_summary()
         self._update_sidebar_footer()
         self._update_resource_monitor(self._status_data, resample_cpu=False)
+        self._refresh_transfer_queue_ui()
+        self._refresh_session_report_ui()
 
     def _sync_theme_class(self, *_args):
         manager = self.Adw.StyleManager.get_default()
@@ -3521,7 +3645,7 @@ class SafeBoxGUI:
         self.btn_import_file.set_label(
             translate(
                 self.language,
-                "import_file_importing" if busy_importing else "import_file",
+                "import_file_importing" if busy_importing else "import_add_files",
             )
         )
         self.btn_import_file.set_sensitive(
@@ -3529,6 +3653,7 @@ class SafeBoxGUI:
             and not running
             and ((host_mode and host_mode_ready) or (not host_mode and rootfs_ready))
         )
+        self._refresh_transfer_queue_ui()
 
     def _log_cgroup_diagnostic(self, cgroup_error):
         if (
@@ -3611,6 +3736,9 @@ class SafeBoxGUI:
             self.cpu_usage_value.set_text(display)
         else:
             self.cpu_usage_value.set_text(translate(self.language, "resource_sampling"))
+        tracker = getattr(self, "_session_report_tracker", None)
+        if tracker is not None:
+            tracker.record_telemetry_sample(status, cpu_percent=percent)
 
     def _on_primary_action_clicked(self, widget):
         running = bool(getattr(self, "_status_data", {}).get("running"))
@@ -3773,6 +3901,241 @@ class SafeBoxGUI:
         self.refresh_status()
         return False
 
+    def _install_import_drop_target(self, widget):
+        Gtk = getattr(self, "Gtk", None)
+        Gdk = getattr(self, "Gdk", None)
+        if Gtk is None or Gdk is None or not hasattr(Gtk, "DropTarget"):
+            return
+        file_list_type = getattr(Gdk, "FileList", None)
+        if file_list_type is None:
+            return
+        drop_target = Gtk.DropTarget.new(file_list_type, Gdk.DragAction.COPY)
+
+        def on_enter(_target, _x, _y):
+            widget.add_css_class("sb-drop-zone-active")
+            return Gdk.DragAction.COPY
+
+        def on_leave(_target):
+            widget.remove_css_class("sb-drop-zone-active")
+
+        def on_drop(_target, value, _x, _y):
+            widget.remove_css_class("sb-drop-zone-active")
+            paths = []
+            if value is not None and hasattr(value, "get_files"):
+                for gfile in value.get_files() or ():
+                    path = gfile.get_path() if hasattr(gfile, "get_path") else None
+                    if path:
+                        paths.append(path)
+                    else:
+                        self.append_log(
+                            translate(self.language, "import_file_local_error"),
+                            is_error=True,
+                        )
+            if paths:
+                self._enqueue_import_paths(paths)
+                return True
+            return False
+
+        drop_target.connect("enter", on_enter)
+        drop_target.connect("leave", on_leave)
+        drop_target.connect("drop", on_drop)
+        widget.add_controller(drop_target)
+
+    def _schedule_transfer_queue_refresh(self):
+        if getattr(self, "_closing", False):
+            return
+        if hasattr(self, "GLib") and hasattr(self.GLib, "idle_add"):
+            self.GLib.idle_add(self._refresh_transfer_queue_ui)
+
+    def _enqueue_import_paths(self, paths):
+        if not paths:
+            return
+        running = bool(getattr(self, "_status_data", {}).get("running"))
+        added_ids = self._transfer_queue.enqueue_paths(paths, running=running)
+        if not added_ids:
+            return
+        added_set = set(added_ids)
+        for item in self._transfer_queue.snapshot():
+            if item["item_id"] in added_set and item["status"] == "rejected":
+                reason = translate(
+                    self.language,
+                    item["error_key"] or "import_file_invalid_error",
+                    **item["error_values"],
+                )
+                self.append_log(
+                    f"[UYARI] {item['display_name']}: {reason}"
+                    if self.language == "tr"
+                    else f"[WARN] {item['display_name']}: {reason}",
+                    is_error=True,
+                )
+        self._refresh_transfer_queue_ui()
+
+    def enqueue_cli_import_paths(self, paths):
+        """Safely enqueue file paths supplied via CLI (--import / Open with SafeBox)."""
+        cleaned = [p for p in (paths or ()) if isinstance(p, str) and p]
+        if not cleaned:
+            return
+        self.append_log(
+            translate(self.language, "import_cli_enqueued", count=len(cleaned))
+        )
+        if hasattr(self, "nav_list") and hasattr(self, "nav_rows") and len(self.nav_rows) > 2:
+            self.nav_list.select_row(self.nav_rows[2])
+        self._enqueue_import_paths(cleaned)
+
+    def _refresh_transfer_queue_ui(self):
+        if getattr(self, "_closing", False):
+            return False
+        list_box = getattr(self, "import_queue_list", None)
+        summary_lbl = getattr(self, "import_queue_summary_label", None)
+        if list_box is None or summary_lbl is None:
+            return False
+        items = self._transfer_queue.snapshot()
+        counts = self._transfer_queue.counts()
+        busy_queue = self._transfer_queue.is_busy()
+        ready_count = counts["completed"]
+        pending_count = counts["pending"] + counts["copying"]
+        rejected_count = counts["rejected"] + counts["error"]
+
+        if not items:
+            summary_lbl.set_text(translate(self.language, "import_queue_empty"))
+            list_box.set_visible(False)
+        else:
+            summary_lbl.set_text(
+                translate(
+                    self.language,
+                    "import_queue_summary",
+                    ready=ready_count,
+                    pending=pending_count,
+                    rejected=rejected_count,
+                )
+            )
+            list_box.set_visible(True)
+
+        if hasattr(self, "btn_import_cancel"):
+            self.btn_import_cancel.set_visible(busy_queue)
+            self.btn_import_cancel.set_sensitive(busy_queue)
+        if hasattr(self, "btn_import_clear"):
+            self.btn_import_clear.set_visible(bool(items))
+            self.btn_import_clear.set_sensitive(not self._is_busy())
+        if hasattr(self, "btn_import_start"):
+            running = bool(getattr(self, "_status_data", {}).get("running"))
+            self.btn_import_start.set_visible(ready_count > 0)
+            self.btn_import_start.set_label(
+                translate(self.language, "import_start_with_files", count=ready_count)
+            )
+            self.btn_import_start.set_sensitive(
+                ready_count > 0 and not busy_queue and not self._is_busy() and not running
+            )
+
+        child = list_box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            list_box.remove(child)
+            child = nxt
+
+        Gtk = self.Gtk
+        for item in items:
+            row = Gtk.ListBoxRow()
+            row.set_activatable(False)
+            row.set_selectable(False)
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            name_lbl = Gtk.Label(label=item["display_name"], xalign=0)
+            name_lbl.add_css_class("sb-card-title")
+            name_lbl.set_hexpand(True)
+            top.append(name_lbl)
+
+            status_key = f"import_status_{item['status']}"
+            pill = Gtk.Label(label=translate(self.language, status_key))
+            pill.add_css_class("sb-transfer-pill")
+            pill.add_css_class(f"sb-transfer-{item['status']}")
+            pill.set_valign(Gtk.Align.CENTER)
+            top.append(pill)
+
+            item_id = item["item_id"]
+            rm_btn = Gtk.Button(
+                label=translate(
+                    self.language,
+                    "import_cancel_transfer"
+                    if item["status"] in ("pending", "copying")
+                    else "import_remove_item",
+                )
+            )
+            rm_btn.add_css_class("sb-outline")
+            rm_btn.set_valign(Gtk.Align.CENTER)
+            if item["status"] in ("pending", "copying"):
+                rm_btn.connect(
+                    "clicked", lambda _b, iid=item_id: self._transfer_queue.cancel_item(iid)
+                )
+            else:
+                rm_btn.connect(
+                    "clicked", lambda _b, iid=item_id: self._transfer_queue.remove_item(iid)
+                )
+            top.append(rm_btn)
+            outer.append(top)
+
+            sha_full = item["sha256"]
+            if sha_full:
+                sha_short = f"{sha_full[:12]}…"
+            elif item["status"] in ("pending", "copying"):
+                sha_short = translate(self.language, "import_sha_pending")
+            else:
+                sha_short = translate(self.language, "import_sha_unavailable")
+            meta_lbl = Gtk.Label(
+                label=translate(
+                    self.language,
+                    "import_meta_line",
+                    mime=item["mime_type"],
+                    size=format_file_size(item["size_bytes"]),
+                    sha256=sha_short,
+                ),
+                xalign=0,
+                wrap=True,
+            )
+            meta_lbl.add_css_class("sb-card-subtitle")
+            if sha_full:
+                meta_lbl.set_tooltip_text(f"SHA-256: {sha_full}")
+            outer.append(meta_lbl)
+
+            if item["status"] in ("pending", "copying", "completed"):
+                bar = Gtk.ProgressBar()
+                bar.set_fraction(max(0.0, min(1.0, float(item["progress"]))))
+                outer.append(bar)
+
+            if item["error_key"]:
+                err_lbl = Gtk.Label(
+                    label=translate(
+                        self.language, item["error_key"], **item["error_values"]
+                    ),
+                    xalign=0,
+                    wrap=True,
+                )
+                err_lbl.add_css_class("sb-card-subtitle")
+                outer.append(err_lbl)
+
+            row.set_child(outer)
+            list_box.append(row)
+        return False
+
+    def _on_cancel_transfers_clicked(self, *_args):
+        self._transfer_queue.cancel_all()
+        self._refresh_transfer_queue_ui()
+
+    def _on_clear_transfer_queue_clicked(self, *_args):
+        self._transfer_queue.clear()
+        self._refresh_transfer_queue_ui()
+
+    def _on_start_with_queued_files(self, *_args):
+        if self._transfer_queue.is_busy():
+            self.append_log(
+                translate(self.language, "import_queue_busy_error"), is_error=True
+            )
+            return
+        staged = self._transfer_queue.ready_staged_paths()
+        if staged:
+            self.on_start_sandbox(None, staged)
+
     def _choose_import_file(self, *_args):
         if self._busy_starting or self._busy_installing or self._busy_stopping:
             return
@@ -3783,6 +4146,8 @@ class SafeBoxGUI:
             translate(self.language, "import_file_accept"),
             translate(self.language, "cancel"),
         )
+        if hasattr(chooser, "set_select_multiple"):
+            chooser.set_select_multiple(True)
         chooser.connect("response", self._on_import_file_response)
         self._import_file_dialog = chooser
         chooser.show()
@@ -3791,24 +4156,133 @@ class SafeBoxGUI:
         self._import_file_dialog = None
         if response != self.Gtk.ResponseType.ACCEPT:
             return
-        selected = dialog.get_file()
-        file_path = selected.get_path() if selected is not None else None
-        ok, err_key, err_values = validate_import_file_candidate(
-            file_path, running=bool(self._status_data.get("running"))
-        )
-        if not ok:
-            self.append_log(
-                translate(self.language, err_key, **err_values), is_error=True
-            )
+        paths = []
+        if hasattr(dialog, "get_files"):
+            files_model = dialog.get_files()
+            if files_model is not None and hasattr(files_model, "get_n_items"):
+                for idx in range(files_model.get_n_items()):
+                    gfile = files_model.get_item(idx)
+                    path = gfile.get_path() if gfile is not None and hasattr(gfile, "get_path") else None
+                    if path:
+                        paths.append(path)
+                    else:
+                        self.append_log(
+                            translate(self.language, "import_file_local_error"),
+                            is_error=True,
+                        )
+        if not paths and hasattr(dialog, "get_file"):
+            selected = dialog.get_file()
+            file_path = selected.get_path() if selected is not None else None
+            if file_path:
+                paths.append(file_path)
+            else:
+                self.append_log(
+                    translate(self.language, "import_file_local_error"), is_error=True
+                )
+        if paths:
+            self._enqueue_import_paths(paths)
+
+    def _refresh_session_report_ui(self):
+        lbl = getattr(self, "session_report_summary_label", None)
+        btn_json = getattr(self, "btn_export_report_json", None)
+        btn_pdf = getattr(self, "btn_export_report_pdf", None)
+        if lbl is None:
             return
-        self.append_log(
-            translate(
+        enabled = bool(getattr(self, "session_report_enabled", False))
+        report = getattr(self, "_last_session_report", None)
+        if not enabled and report is None:
+            lbl.set_text(translate(self.language, "session_report_disabled_hint"))
+        elif report is None:
+            lbl.set_text(translate(self.language, "session_report_empty_hint"))
+        else:
+            session = report.get("session") or {}
+            xfer = report.get("file_transfer_summary") or {}
+            wd = report.get("watchdog_alerts") or {}
+            prof = report.get("security_profile") or "none"
+            prof_key = f"active_profile_{prof}"
+            prof_label = translate(
                 self.language,
-                "import_file_starting",
-                name=os.path.basename(file_path),
+                prof_key if prof in ("strict", "balanced", "dev", "custom", "none") else "active_profile_custom",
             )
+            shut = session.get("shutdown_status") or "normal"
+            shut_label = translate(
+                self.language,
+                f"report_shutdown_{shut}"
+                if shut
+                in ("active", "normal", "stopped_by_user", "unexpected_exit", "rootfs_missing", "already_running")
+                else "report_shutdown_normal",
+            )
+            lbl.set_text(
+                translate(
+                    self.language,
+                    "session_report_ready_summary",
+                    profile=prof_label,
+                    duration=session.get("duration_formatted") or "00:00",
+                    imported=xfer.get("imported_count", 0),
+                    quarantine=xfer.get("quarantine_exported_count", 0),
+                    alerts=wd.get("total_count", 0),
+                    shutdown=shut_label,
+                )
+            )
+        can_export = report is not None
+        if btn_json is not None:
+            btn_json.set_sensitive(can_export)
+        if btn_pdf is not None:
+            btn_pdf.set_sensitive(can_export)
+
+    def _choose_report_export_path(self, fmt):
+        report = getattr(self, "_last_session_report", None)
+        if report is None:
+            return
+        title_key = (
+            "session_report_save_json_title"
+            if fmt == "json"
+            else "session_report_save_pdf_title"
         )
-        self.on_start_sandbox(None, file_path)
+        chooser = self.Gtk.FileChooserNative.new(
+            translate(self.language, title_key),
+            self.window,
+            self.Gtk.FileChooserAction.SAVE,
+            translate(self.language, "session_report_save_btn"),
+            translate(self.language, "cancel"),
+        )
+        if hasattr(chooser, "set_current_name"):
+            chooser.set_current_name(f"safebox-session-report.{fmt}")
+        chooser.connect(
+            "response",
+            lambda dialog, resp, target_fmt=fmt: self._on_report_export_response(
+                dialog, resp, target_fmt
+            ),
+        )
+        self._report_export_dialog = chooser
+        chooser.show()
+
+    def _on_report_export_response(self, dialog, response, fmt):
+        self._report_export_dialog = None
+        if response != self.Gtk.ResponseType.ACCEPT:
+            return
+        gfile = dialog.get_file() if hasattr(dialog, "get_file") else None
+        dest_path = gfile.get_path() if gfile is not None and hasattr(gfile, "get_path") else None
+        report = getattr(self, "_last_session_report", None)
+        if not dest_path or report is None:
+            return
+        if fmt == "json":
+            ok, err = export_session_report_json(report, dest_path)
+        else:
+            ok, err = export_session_report_pdf(report, dest_path, language=self.language)
+        if ok:
+            self.append_log(
+                translate(self.language, "session_report_export_ok", fmt=fmt.upper())
+            )
+        else:
+            self.append_log(
+                translate(
+                    self.language,
+                    "session_report_export_err",
+                    reason=err or translate(self.language, "unknown_error"),
+                ),
+                is_error=True,
+            )
 
     def _advance_watchdog_state(self, status):
         prev_state = getattr(self, "_watchdog_state", "idle")
@@ -3830,6 +4304,9 @@ class SafeBoxGUI:
                 translate(self.language, "watchdog_state_unresponsive", detail=detail),
                 is_error=True,
             )
+            tracker = getattr(self, "_session_report_tracker", None)
+            if tracker is not None:
+                tracker.record_watchdog_alert(state)
         elif prev_unresponsive and state == "healthy":
             self.append_log(translate(self.language, "watchdog_state_recovered"))
 
@@ -3837,11 +4314,21 @@ class SafeBoxGUI:
         updated_events, new_events = detect_cgroup_event_deltas(status, prev_events)
         self._cgroup_event_counters = updated_events
         if enabled:
+            _msg_to_alert = {
+                "watchdog_event_pids_max": "pids_max",
+                "watchdog_event_mem_high": "memory_high",
+                "watchdog_event_mem_max": "memory_max",
+                "watchdog_event_mem_oom": "memory_oom",
+                "watchdog_event_mem_oom_kill": "memory_oom_kill",
+            }
+            tracker = getattr(self, "_session_report_tracker", None)
             for msg_key, delta, total in new_events:
                 self.append_log(
                     translate(self.language, msg_key, delta=delta, total=total),
                     is_error=True,
                 )
+                if tracker is not None and msg_key in _msg_to_alert:
+                    tracker.record_watchdog_alert(_msg_to_alert[msg_key], count=delta)
 
     def _is_busy(self):
         return bool(
@@ -4541,6 +5028,9 @@ class SafeBoxGUI:
         self._cancel_status_poll()
         self._cancel_update_checks()
         self._stop_clipboard_bridge()
+        queue = getattr(self, "_transfer_queue", None)
+        if queue is not None:
+            queue.close()
         return False
 
     def _schedule_status_poll(self, interval_secs=None):
@@ -5151,6 +5641,18 @@ class SafeBoxGUI:
             )
             self._show_profile_required_dialog()
             return
+        queue = getattr(self, "_transfer_queue", None)
+        if import_file is None:
+            if queue is not None and queue.is_busy():
+                self.append_log(
+                    translate(self.language, "import_queue_busy_error"), is_error=True
+                )
+                return
+            import_files = queue.ready_staged_paths() if queue is not None else []
+        elif isinstance(import_file, (list, tuple)):
+            import_files = [p for p in import_file if isinstance(p, str) and p]
+        else:
+            import_files = [import_file]
         ram_mb = int(self.ram_stepper.get_value())
         ram_gb_val = max(1, (ram_mb + 1023) // 1024)
         cpu_text = str(int(self.cpu_combo.get_value()))
@@ -5208,9 +5710,43 @@ class SafeBoxGUI:
             self._session_captures = {}
         self._stop_requested = False
         self._busy_starting = True
-        self._busy_importing = bool(import_file)
+        self._busy_importing = bool(import_files)
         self._clipboard_missing_warned = False
         self._last_idle_fingerprint = None
+        if getattr(self, "session_report_enabled", False):
+            q_counts = queue.counts() if queue is not None else {}
+            self._session_report_tracker = SessionSecurityReportTracker(
+                safebox_version=self.version,
+                security_profile=getattr(self, "active_profile_name", None)
+                or getattr(self, "selected_profile", None)
+                or "none",
+                sandbox_mode=sandbox_mode,
+                configured_ram_mb=ram_mb,
+                configured_cpu_cores=int(cpu),
+                mechanisms={
+                    "seccomp": seccomp == "1",
+                    "strict_seccomp": strict_seccomp,
+                    "landlock": landlock,
+                    "non_dumpable": non_dumpable,
+                    "disable_swap": disable_swap,
+                    "identity_mask": identity_mask,
+                    "quarantine_export": quarantine_export,
+                    "pids_max": pids_max,
+                },
+                open_permissions={
+                    "network": net == "1",
+                    "audio": audio == "1",
+                    "shared_folder": share == "1",
+                    "clipboard_mode": self._current_clipboard_mode(),
+                    "experimental_writable_rootfs": experimental_writable,
+                    "experimental_sudo": experimental_sudo,
+                },
+                imported_count=len(import_files),
+                import_rejected_count=int(q_counts.get("rejected", 0))
+                + int(q_counts.get("error", 0)),
+            )
+        else:
+            self._session_report_tracker = None
         self._update_status_labels()
         self._schedule_status_poll(ACTIVE_POLL_INTERVAL_SECONDS)
         if self._current_clipboard_mode() != "off":
@@ -5278,8 +5814,8 @@ class SafeBoxGUI:
                     seccomp,
                 ]
             )
-            if import_file:
-                cmd.extend(["--import-file", import_file])
+            for staged_path in import_files:
+                cmd.extend(["--import-file", staged_path])
 
             session_lines = collections.deque(maxlen=200)
             lines_lock = threading.Lock()
@@ -5431,7 +5967,23 @@ class SafeBoxGUI:
             log_path = os.path.expanduser("~/.local/share/safebox/safebox-engine.log")
             return read_recent_engine_log(log_path)
 
+        def _finalize_session_report(shutdown_status):
+            tracker = getattr(self, "_session_report_tracker", None)
+            self._session_report_tracker = None
+            if tracker is None or not getattr(self, "session_report_enabled", False):
+                return
+            lines, _err = _session_log_lines()
+            q_exp, q_rej = parse_quarantine_summary_counts(lines)
+            self._last_session_report = tracker.finalize(
+                shutdown_status=shutdown_status,
+                exit_code=returncode,
+                quarantine_exported_count=q_exp,
+                quarantine_rejected_count=q_rej,
+            )
+            self._refresh_session_report_ui()
+
         if stop_requested and returncode in (0, 143, -15, 130):
+            _finalize_session_report("stopped_by_user")
             self._busy_starting = False
             self._busy_importing = False
             self._busy_stopping = False
@@ -5442,6 +5994,7 @@ class SafeBoxGUI:
             self.refresh_status()
             return False
         if returncode == 0:
+            _finalize_session_report("normal")
             self._busy_starting = False
             self._busy_importing = False
             self._busy_stopping = False
@@ -5452,6 +6005,7 @@ class SafeBoxGUI:
             return False
 
         if returncode == 106:
+            _finalize_session_report("already_running")
             self._busy_starting = False
             self._busy_importing = False
             self._busy_stopping = False
@@ -5462,6 +6016,7 @@ class SafeBoxGUI:
             return False
 
         if returncode == 105:
+            _finalize_session_report("rootfs_missing")
             self._busy_starting = False
             self._busy_importing = False
             self._busy_stopping = False
@@ -5515,6 +6070,7 @@ class SafeBoxGUI:
             self._show_sandbox_error_dialog(returncode, error_lines)
             return False
 
+        _finalize_session_report("unexpected_exit")
         self.btn_start.set_sensitive(True)
         self._busy_starting = False
         self._busy_importing = False
@@ -5755,6 +6311,8 @@ class SafeBoxGUI:
 
 def main():
     global _GTK, GLib
+    import sys
+
     os.environ.setdefault("NO_AT_BRIDGE", "1")
     os.environ.setdefault("GSK_RENDERER", "cairo")
     import gi
@@ -5762,25 +6320,42 @@ def main():
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")
     gi.require_version("Gdk", "4.0")
-    from gi.repository import Adw, Gdk, GLib, Gtk
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
     _GTK = (Gtk, Adw, GLib, Gdk)
     GLib.set_prgname("com.winexe.safebox")
     GLib.set_application_name("SafeBox")
     Gtk.Window.set_default_icon_name("safebox")
-    app = Adw.Application(application_id="com.winexe.safebox")
+    app = Adw.Application(
+        application_id="com.winexe.safebox",
+        flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
+    )
 
-    def on_activate(application):
+    def _ensure_gui(application):
         active_window = application.get_active_window()
         if active_window is not None:
             active_window.present()
-            return
+            return getattr(application, "_safebox_gui", None)
         gui = SafeBoxGUI(application)
         application._safebox_gui = gui
         gui.window.present()
+        return gui
+
+    def on_activate(application):
+        _ensure_gui(application)
+
+    def on_command_line(application, command_line):
+        raw_args = command_line.get_arguments()[1:]
+        import_paths = parse_gui_import_args(raw_args)
+        gui = _ensure_gui(application)
+        if gui is not None and import_paths:
+            gui.enqueue_cli_import_paths(import_paths)
+        return 0
 
     app.connect("activate", on_activate)
-    return app.run(None)
+    app.connect("command-line", on_command_line)
+    return app.run(sys.argv)
 
 
 if __name__ == "__main__":

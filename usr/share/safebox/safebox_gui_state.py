@@ -1,7 +1,10 @@
 """Display-independent configuration and localization helpers for SafeBox."""
 
+import datetime
 import gzip
+import hashlib
 import json
+import mimetypes
 import multiprocessing
 import os
 import re
@@ -10,7 +13,9 @@ import stat
 import subprocess
 import tempfile
 import threading
-from dataclasses import dataclass
+import time
+import urllib.parse
+from dataclasses import dataclass, field
 
 
 RAM_LIMITS = (1, 2, 3, 4, 6, 8)
@@ -43,6 +48,9 @@ ACTIVE_POLL_INTERVAL_SECONDS = 2
 IDLE_POLL_INTERVAL_SECONDS = 10
 MIN_CPU_SAMPLE_WINDOW_SECONDS = 0.75
 MAX_IMPORT_FILE_BYTES = 256 * 1024 * 1024
+MAX_IMPORT_QUEUE_FILES = 64
+TRANSFER_CHUNK_BYTES = 64 * 1024
+TRANSFER_STATUSES = ("pending", "copying", "completed", "rejected", "error")
 FALLBACK_APP_VERSION = "2.7.3"
 
 
@@ -95,8 +103,8 @@ TRANSLATIONS = {
         "profile_required_body": "Please select a security profile first (Permissions & Sharing → Security Profile) before starting the sandbox.",
         "profile_required_log": "[WARNING] Please select a security profile first before starting the sandbox.",
         "import_file": "Import File into Sandbox",
-        "import_file_description": "Copies a single regular file (up to 256 MiB) read-only into ~/Imported and starts a session.",
-        "import_file_title": "Choose a file to import",
+        "import_file_description": "Select or drop multiple regular files (up to 256 MiB each) to copy read-only into ~/Imported.",
+        "import_file_title": "Choose files to import",
         "import_file_accept": "Import",
         "import_file_local_error": "Select a file stored on this device.",
         "import_file_invalid_error": "Only existing regular files can be imported into SafeBox.",
@@ -105,6 +113,54 @@ TRANSLATIONS = {
         "import_file_importing": "Importing file…",
         "import_file_starting": "Copying {name} into a private, read-only sandbox mount and starting a session.",
         "status_importing": "Preparing import…",
+        "import_add_files": "Add Files",
+        "import_clear_queue": "Clear Queue",
+        "import_cancel_transfer": "Cancel",
+        "import_start_with_files": "Start with Files ({count})",
+        "import_drop_hint": "Drop files here or click Add Files (max 256 MiB per file, read-only)",
+        "import_queue_empty": "No files queued for transfer.",
+        "import_queue_summary": "{ready} ready · {pending} pending · {rejected} rejected",
+        "import_status_pending": "Pending",
+        "import_status_copying": "Copying",
+        "import_status_completed": "Completed",
+        "import_status_rejected": "Rejected",
+        "import_status_error": "Error",
+        "import_err_directory": "Directories cannot be imported.",
+        "import_err_symlink": "Symbolic links (symlinks) are rejected for security.",
+        "import_err_hardlink": "Hardlinks are rejected for security.",
+        "import_err_special": "Special files (FIFO, socket, device) are rejected.",
+        "import_err_too_large": "{name} exceeds the 256 MiB import size limit.",
+        "import_err_queue_full": "Transfer queue limit reached (maximum {limit} files).",
+        "import_err_cancelled": "Transfer cancelled; temporary copy removed.",
+        "import_err_copy_failed": "Transfer failed ({reason}); temporary copy removed.",
+        "import_err_missing": "File does not exist or cannot be read.",
+        "import_err_duplicate": "This file is already in the transfer queue.",
+        "import_meta_line": "Type: {mime} · Size: {size} · SHA-256: {sha256}",
+        "import_sha_pending": "calculating…",
+        "import_sha_unavailable": "—",
+        "import_remove_item": "Remove",
+        "import_cli_enqueued": "[INFO] Queued {count} file(s) from command line for read-only import.",
+        "import_queue_busy_error": "Wait for active file transfers to finish or cancel them before starting.",
+        "session_report_setting": "Session security report (optional)",
+        "session_report_setting_description": "Records an anonymous local session summary (profile, mechanisms, resource usage, file counts, watchdog alerts). Never stores file contents or personal paths and never sends data externally.",
+        "session_report_card_title": "Session Security Report",
+        "session_report_disabled_hint": "Disabled by default. Enable in Settings to record local, privacy-safe session reports.",
+        "session_report_empty_hint": "Enabled. Start and finish a sandbox session to generate a report.",
+        "session_report_ready_summary": "Profile: {profile} · Duration: {duration} · Imported: {imported} · Quarantine: {quarantine} · Alerts: {alerts} · Shutdown: {shutdown}",
+        "session_report_export_json": "Export JSON",
+        "session_report_export_pdf": "Export PDF",
+        "session_report_save_json_title": "Save Session Security Report (JSON)",
+        "session_report_save_pdf_title": "Save Session Security Report (PDF)",
+        "session_report_save_btn": "Save",
+        "session_report_export_ok": "[OK] Session security report exported ({fmt}).",
+        "session_report_export_err": "[ERROR] Could not export session security report: {reason}",
+        "session_report_pdf_unavailable": "Cairo/PangoCairo PDF support is not available on this system.",
+        "report_shutdown_active": "Active",
+        "report_shutdown_normal": "Normal",
+        "report_shutdown_stopped_by_user": "Stopped by user",
+        "report_shutdown_unexpected_exit": "Unexpected exit",
+        "report_shutdown_rootfs_missing": "RootFS missing",
+        "report_shutdown_already_running": "Already running",
         "watchdog_state_unresponsive": "Watchdog alert: {detail}. Use Recover / Force Stop if needed.",
         "watchdog_state_recovered": "Watchdog: sandbox session is healthy again.",
         "stop_sandbox": "Stop Sandbox",
@@ -206,7 +262,7 @@ TRANSLATIONS = {
         "clipboard_tool_missing": "[WARNING] Clipboard sharing unavailable: install xclip or xsel on the host (e.g. sudo apt install xclip).",
         "clipboard_bridge_started": "[INFO] Text clipboard bridge active (Mode: {mode}, Tool: {tool}, Display: {display}).",
         "clipboard_bridge_stopped": "[INFO] Text clipboard bridge stopped.",
-        "file_transfer_group": "One-time file import",
+        "file_transfer_group": "File transfer queue",
         "seccomp": "Seccomp system-call filter",
         "seccomp_description": "Blocks high-risk kernel and namespace system calls.",
         "seccomp_disabled_warning": "Warning: syscall filtering is disabled; kernel attack surface is significantly larger.",
@@ -410,8 +466,8 @@ TRANSLATIONS = {
         "profile_required_body": "Lütfen önce bir güvenlik profili seçin (İzinler ve Paylaşım → Güvenlik Profili).",
         "profile_required_log": "[UYARI] Lütfen önce bir güvenlik profili seçin.",
         "import_file": "Dosyayı Sanal Alana Aktar",
-        "import_file_description": "Tek bir normal dosyayı (en fazla 256 MiB) ~/Imported altına salt okunur aktarır ve oturumu başlatır.",
-        "import_file_title": "Aktarılacak dosyayı seçin",
+        "import_file_description": "Birden fazla normal dosyayı (her biri en fazla 256 MiB) seçin veya bırakın; ~/Imported altına salt okunur kopyalanır.",
+        "import_file_title": "Aktarılacak dosyaları seçin",
         "import_file_accept": "Aktar",
         "import_file_local_error": "Bu cihazda kayıtlı bir dosya seçin.",
         "import_file_invalid_error": "SafeBox içine yalnızca mevcut normal dosyalar aktarılabilir.",
@@ -420,6 +476,54 @@ TRANSLATIONS = {
         "import_file_importing": "Dosya aktarılıyor…",
         "import_file_starting": "{name} özel, salt okunur sanal alan bağlamasına kopyalanıyor ve oturum başlatılıyor.",
         "status_importing": "İçe aktarma hazırlanıyor…",
+        "import_add_files": "Dosya Ekle",
+        "import_clear_queue": "Kuyruğu Temizle",
+        "import_cancel_transfer": "İptal Et",
+        "import_start_with_files": "Dosyalarla Başlat ({count})",
+        "import_drop_hint": "Dosyaları buraya sürükleyip bırakın veya Dosya Ekle'ye tıklayın (dosya başına en fazla 256 MiB, salt okunur)",
+        "import_queue_empty": "Aktarım kuyruğunda dosya yok.",
+        "import_queue_summary": "{ready} hazır · {pending} bekliyor · {rejected} reddedildi",
+        "import_status_pending": "Bekliyor",
+        "import_status_copying": "Kopyalanıyor",
+        "import_status_completed": "Tamamlandı",
+        "import_status_rejected": "Reddedildi",
+        "import_status_error": "Hata",
+        "import_err_directory": "Dizinler içe aktarılamaz.",
+        "import_err_symlink": "Sembolik bağlantılar (symlink) güvenlik nedeniyle reddedildi.",
+        "import_err_hardlink": "Sabit bağlantılar (hardlink) güvenlik nedeniyle reddedildi.",
+        "import_err_special": "Özel dosyalar (FIFO, soket, aygıt) reddedildi.",
+        "import_err_too_large": "{name} dosyası 256 MiB içe aktarma sınırını aşıyor.",
+        "import_err_queue_full": "Aktarım kuyruğu sınırına ulaşıldı (en fazla {limit} dosya).",
+        "import_err_cancelled": "Aktarım iptal edildi; geçici kopya temizlendi.",
+        "import_err_copy_failed": "Aktarım başarısız ({reason}); geçici kopya temizlendi.",
+        "import_err_missing": "Dosya bulunamadı veya okunamadı.",
+        "import_err_duplicate": "Bu dosya zaten aktarım kuyruğunda.",
+        "import_meta_line": "Tür: {mime} · Boyut: {size} · SHA-256: {sha256}",
+        "import_sha_pending": "hesaplanıyor…",
+        "import_sha_unavailable": "—",
+        "import_remove_item": "Kaldır",
+        "import_cli_enqueued": "[BİLGİ] Komut satırından {count} dosya salt okunur aktarım kuyruğuna eklendi.",
+        "import_queue_busy_error": "Başlatmadan önce etkin dosya aktarımlarının bitmesini bekleyin veya iptal edin.",
+        "session_report_setting": "Oturum güvenlik raporu (isteğe bağlı)",
+        "session_report_setting_description": "Anonim yerel oturum özeti kaydeder (profil, mekanizmalar, kaynak kullanımı, dosya sayıları, watchdog uyarıları). Dosya içeriği veya kişisel yollar kesinlikle kaydedilmez; dışarıya veri gönderilmez.",
+        "session_report_card_title": "Oturum Güvenlik Raporu",
+        "session_report_disabled_hint": "Varsayılan olarak kapalıdır. Yerel ve gizlilik korumalı oturum raporları için Ayarlar'dan etkinleştirin.",
+        "session_report_empty_hint": "Etkin. Rapor oluşturmak için bir sanal alan oturumu başlatıp sonlandırın.",
+        "session_report_ready_summary": "Profil: {profile} · Süre: {duration} · İçe aktarılan: {imported} · Karantina: {quarantine} · Uyarı: {alerts} · Kapanma: {shutdown}",
+        "session_report_export_json": "JSON Dışa Aktar",
+        "session_report_export_pdf": "PDF Dışa Aktar",
+        "session_report_save_json_title": "Oturum Güvenlik Raporunu Kaydet (JSON)",
+        "session_report_save_pdf_title": "Oturum Güvenlik Raporunu Kaydet (PDF)",
+        "session_report_save_btn": "Kaydet",
+        "session_report_export_ok": "[TAMAM] Oturum güvenlik raporu dışa aktarıldı ({fmt}).",
+        "session_report_export_err": "[HATA] Oturum güvenlik raporu dışa aktarılamadı: {reason}",
+        "session_report_pdf_unavailable": "Bu sistemde Cairo/PangoCairo PDF desteği bulunamadı.",
+        "report_shutdown_active": "Etkin",
+        "report_shutdown_normal": "Normal",
+        "report_shutdown_stopped_by_user": "Kullanıcı tarafından durduruldu",
+        "report_shutdown_unexpected_exit": "Beklenmedik çıkış",
+        "report_shutdown_rootfs_missing": "RootFS eksik",
+        "report_shutdown_already_running": "Zaten çalışıyor",
         "watchdog_state_unresponsive": "Watchdog uyarısı: {detail}. Gerekirse Kurtar / Zorla Durdur kullanın.",
         "watchdog_state_recovered": "Watchdog: sanal alan oturumu yeniden sağlıklı.",
         "stop_sandbox": "Sanal Alanı Durdur",
@@ -521,7 +625,7 @@ TRANSLATIONS = {
         "clipboard_tool_missing": "[UYARI] Pano paylaşımı başlatılamadı: ana sistemde xclip veya xsel bulunamadı (ör. sudo apt install xclip).",
         "clipboard_bridge_started": "[BİLGİ] Metin pano köprüsü etkin (Mod: {mode}, Araç: {tool}, Ekran: {display}).",
         "clipboard_bridge_stopped": "[BİLGİ] Metin pano köprüsü durduruldu.",
-        "file_transfer_group": "Tek seferlik dosya aktarımı",
+        "file_transfer_group": "Dosya aktarım kuyruğu",
         "seccomp": "Seccomp sistem çağrısı filtresi",
         "seccomp_description": "Yüksek riskli çekirdek ve ad alanı çağrılarını engeller.",
         "seccomp_disabled_warning": "Uyarı: sistem çağrısı filtresi devre dışı; çekirdek saldırı yüzeyi önemli ölçüde genişler.",
@@ -747,6 +851,7 @@ def default_user_settings(share_dir=None):
         "sandbox_mode": "rootfs",
         "desktop_environment": "xfce",
         "watchdog_enabled": True,
+        "session_report_enabled": False,
     }
 
 
@@ -967,6 +1072,9 @@ def _validated_settings(settings):
     sandbox_mode = settings.get("sandbox_mode")
     desktop_environment = settings.get("desktop_environment")
     watchdog_enabled = settings.get("watchdog_enabled", defaults["watchdog_enabled"])
+    session_report_enabled = settings.get(
+        "session_report_enabled", defaults["session_report_enabled"]
+    )
     if language not in ("tr", "en"):
         language = defaults["language"]
     if theme not in ("system", "dark", "light"):
@@ -994,6 +1102,8 @@ def _validated_settings(settings):
         desktop_environment = defaults["desktop_environment"]
     if not isinstance(watchdog_enabled, bool):
         watchdog_enabled = defaults["watchdog_enabled"]
+    if not isinstance(session_report_enabled, bool):
+        session_report_enabled = defaults["session_report_enabled"]
     return {
         "language": language,
         "theme": theme,
@@ -1005,6 +1115,7 @@ def _validated_settings(settings):
         "sandbox_mode": sandbox_mode,
         "desktop_environment": desktop_environment,
         "watchdog_enabled": watchdog_enabled,
+        "session_report_enabled": session_report_enabled,
     }
 
 
@@ -1238,6 +1349,8 @@ def validate_import_file_candidate(
             return False, "import_file_invalid_error", {}
         file_stat = os.lstat(file_path)
         if not stat.S_ISREG(file_stat.st_mode):
+            return False, "import_file_invalid_error", {}
+        if file_stat.st_nlink > 1:
             return False, "import_file_invalid_error", {}
         size = file_stat.st_size
     except (OSError, ValueError):
@@ -1789,3 +1902,1082 @@ class TextClipboardBridge:
         if thread is not None and thread.is_alive():
             thread.join(timeout=1.5)
         self._terminate_all_writers()
+
+
+def format_file_size(num_bytes):
+    """Format a byte count as human-readable B / KiB / MiB / GiB."""
+    if not isinstance(num_bytes, int) or num_bytes < 0:
+        return "0 B"
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KiB"
+    if num_bytes < 1024 * 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MiB"
+    return f"{num_bytes / (1024 * 1024 * 1024):.2f} GiB"
+
+
+def _decode_cli_file_arg(raw_arg):
+    """Normalize a local path or file:// URI argument, rejecting unsafe or remote values."""
+    if not isinstance(raw_arg, str):
+        return None
+    val = raw_arg.strip()
+    if not val or "\x00" in val or "\n" in val or "\r" in val:
+        return None
+    if "://" in val:
+        parsed = urllib.parse.urlparse(val)
+        if parsed.scheme != "file":
+            return None
+        if parsed.netloc not in ("", "localhost"):
+            return None
+        decoded = urllib.parse.unquote(parsed.path)
+        if not decoded or "\x00" in decoded:
+            return None
+        return decoded
+    return val
+
+
+def parse_gui_import_args(argv):
+    """Safely extract local file paths from GUI CLI args (supports --import and --import=PATH)."""
+    if not argv:
+        return []
+    args = list(argv)
+    paths = []
+    collecting = False
+    i = 0
+    while i < len(args):
+        token = args[i]
+        if not isinstance(token, str):
+            i += 1
+            continue
+        if token == "--":
+            collecting = True
+            i += 1
+            continue
+        if token in ("--import", "--import-file"):
+            collecting = True
+            i += 1
+            continue
+        if token.startswith("--import="):
+            candidate = _decode_cli_file_arg(token[len("--import="):])
+            if candidate:
+                paths.append(candidate)
+            i += 1
+            continue
+        if token.startswith("--import-file="):
+            candidate = _decode_cli_file_arg(token[len("--import-file="):])
+            if candidate:
+                paths.append(candidate)
+            i += 1
+            continue
+        if token.startswith("-") and not collecting:
+            i += 1
+            continue
+        if collecting or token.startswith("file://") or os.path.isabs(token):
+            candidate = _decode_cli_file_arg(token)
+            if candidate:
+                paths.append(candidate)
+        i += 1
+    return paths
+
+
+def _detect_file_mime_type(path):
+    guessed, _encoding = mimetypes.guess_type(path or "")
+    return guessed or "application/octet-stream"
+
+
+def _safe_staging_basename(path):
+    base = os.path.basename(path or "")
+    if not base or base in (".", "..") or "/" in base or "\x00" in base:
+        return None
+    cleaned = "".join(ch for ch in base if ord(ch) >= 0x20 and ord(ch) != 0x7F)
+    if not cleaned or cleaned in (".", ".."):
+        return None
+    return cleaned[:240]
+
+
+def validate_transfer_candidate(
+    file_path, running=False, max_bytes=MAX_IMPORT_FILE_BYTES
+):
+    """Detailed validation for multi-file transfer queue with specific TR/EN error keys."""
+    meta = {
+        "name": os.path.basename(file_path) if isinstance(file_path, str) and file_path else "",
+        "size_bytes": 0,
+        "mime_type": _detect_file_mime_type(file_path if isinstance(file_path, str) else ""),
+        "dev": None,
+        "ino": None,
+    }
+    if running:
+        return False, "import_file_running_error", {}, meta
+    if not file_path or not isinstance(file_path, str) or "\x00" in file_path:
+        return False, "import_file_local_error", {}, meta
+    safe_name = _safe_staging_basename(file_path)
+    if not safe_name:
+        return False, "import_file_local_error", {}, meta
+    meta["name"] = safe_name
+    try:
+        st = os.lstat(file_path)
+    except OSError:
+        return False, "import_err_missing", {}, meta
+    if stat.S_ISLNK(st.st_mode):
+        return False, "import_err_symlink", {}, meta
+    if stat.S_ISDIR(st.st_mode):
+        return False, "import_err_directory", {}, meta
+    if not stat.S_ISREG(st.st_mode):
+        return False, "import_err_special", {}, meta
+    if st.st_nlink > 1:
+        return False, "import_err_hardlink", {}, meta
+    meta["size_bytes"] = int(st.st_size)
+    meta["dev"] = int(st.st_dev)
+    meta["ino"] = int(st.st_ino)
+    if st.st_size > max_bytes:
+        return False, "import_err_too_large", {"name": safe_name}, meta
+    return True, None, {}, meta
+
+
+def _safe_unlink_no_follow(path):
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _safe_remove_staging_subdir(dir_path):
+    """Remove a single staging item directory and its direct files without following symlinks."""
+    if not dir_path:
+        return
+    try:
+        st = os.lstat(dir_path)
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return
+    try:
+        os.chmod(dir_path, 0o700)
+    except OSError:
+        pass
+    try:
+        for entry in os.listdir(dir_path):
+            entry_path = os.path.join(dir_path, entry)
+            try:
+                est = os.lstat(entry_path)
+                if not stat.S_ISLNK(est.st_mode) and stat.S_ISREG(est.st_mode):
+                    try:
+                        os.chmod(entry_path, 0o600)
+                    except OSError:
+                        pass
+                os.unlink(entry_path)
+            except OSError:
+                pass
+        os.rmdir(dir_path)
+    except OSError:
+        pass
+
+
+@dataclass
+class ImportTransferItem:
+    item_id: str
+    source_path: str
+    display_name: str
+    mime_type: str
+    size_bytes: int
+    status: str = "pending"
+    progress: float = 0.0
+    sha256: str = ""
+    error_key: str = ""
+    error_values: dict = field(default_factory=dict)
+    staged_path: str = ""
+    staging_dir: str = ""
+    expected_dev: int = 0
+    expected_ino: int = 0
+    cancelled: bool = False
+
+
+class ImportTransferQueue:
+    """Thread-safe sequential background queue for read-only sandbox file staging."""
+
+    def __init__(
+        self,
+        *,
+        staging_root=None,
+        max_bytes=MAX_IMPORT_FILE_BYTES,
+        max_files=MAX_IMPORT_QUEUE_FILES,
+        chunk_bytes=TRANSFER_CHUNK_BYTES,
+        on_change=None,
+    ):
+        self.staging_root = staging_root or os.path.join(runtime_dir(), "gui-import-staging")
+        self.max_bytes = int(max_bytes)
+        self.max_files = int(max_files)
+        self.chunk_bytes = max(4096, int(chunk_bytes))
+        self._on_change = on_change
+        self._lock = threading.Lock()
+        self._items = []
+        self._next_seq = 1
+        self._worker_thread = None
+        self._closed = False
+
+    def _notify(self):
+        cb = self._on_change
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def snapshot(self):
+        """Return a shallow copy list of item state dicts for UI rendering."""
+        with self._lock:
+            return [
+                {
+                    "item_id": it.item_id,
+                    "source_path": it.source_path,
+                    "display_name": it.display_name,
+                    "mime_type": it.mime_type,
+                    "size_bytes": it.size_bytes,
+                    "status": it.status,
+                    "progress": it.progress,
+                    "sha256": it.sha256,
+                    "error_key": it.error_key,
+                    "error_values": dict(it.error_values),
+                    "staged_path": it.staged_path,
+                }
+                for it in self._items
+            ]
+
+    def counts(self):
+        counts = {status: 0 for status in TRANSFER_STATUSES}
+        with self._lock:
+            for it in self._items:
+                if it.status in counts:
+                    counts[it.status] += 1
+        return counts
+
+    def is_busy(self):
+        with self._lock:
+            return any(it.status in ("pending", "copying") for it in self._items)
+
+    def ready_staged_paths(self):
+        with self._lock:
+            return [
+                it.staged_path
+                for it in self._items
+                if it.status == "completed" and it.staged_path and os.path.isfile(it.staged_path)
+            ]
+
+    def enqueue_paths(self, paths, *, running=False):
+        """Validate and enqueue one or more paths; returns list of newly added item_ids."""
+        added_ids = []
+        should_start_worker = False
+        with self._lock:
+            if self._closed:
+                return []
+            existing_sources = {
+                os.path.abspath(it.source_path)
+                for it in self._items
+                if it.status in ("pending", "copying", "completed")
+            }
+            active_count = sum(
+                1 for it in self._items if it.status in ("pending", "copying", "completed")
+            )
+            for raw_path in paths:
+                if not isinstance(raw_path, str):
+                    continue
+                norm_path = os.path.abspath(raw_path) if raw_path else ""
+                item_id = f"item-{self._next_seq}"
+                self._next_seq += 1
+                if norm_path and norm_path in existing_sources:
+                    item = ImportTransferItem(
+                        item_id=item_id,
+                        source_path=raw_path,
+                        display_name=os.path.basename(raw_path) or raw_path,
+                        mime_type=_detect_file_mime_type(raw_path),
+                        size_bytes=0,
+                        status="rejected",
+                        progress=0.0,
+                        error_key="import_err_duplicate",
+                    )
+                    self._items.append(item)
+                    added_ids.append(item_id)
+                    continue
+                if active_count >= self.max_files:
+                    item = ImportTransferItem(
+                        item_id=item_id,
+                        source_path=raw_path,
+                        display_name=os.path.basename(raw_path) or raw_path,
+                        mime_type=_detect_file_mime_type(raw_path),
+                        size_bytes=0,
+                        status="rejected",
+                        progress=0.0,
+                        error_key="import_err_queue_full",
+                        error_values={"limit": self.max_files},
+                    )
+                    self._items.append(item)
+                    added_ids.append(item_id)
+                    continue
+                ok, err_key, err_values, meta = validate_transfer_candidate(
+                    raw_path, running=running, max_bytes=self.max_bytes
+                )
+                if not ok:
+                    item = ImportTransferItem(
+                        item_id=item_id,
+                        source_path=raw_path,
+                        display_name=meta["name"] or os.path.basename(raw_path) or raw_path,
+                        mime_type=meta["mime_type"],
+                        size_bytes=meta["size_bytes"],
+                        status="rejected",
+                        progress=0.0,
+                        error_key=err_key or "import_file_invalid_error",
+                        error_values=dict(err_values),
+                    )
+                    self._items.append(item)
+                    added_ids.append(item_id)
+                    continue
+                item = ImportTransferItem(
+                    item_id=item_id,
+                    source_path=raw_path,
+                    display_name=meta["name"],
+                    mime_type=meta["mime_type"],
+                    size_bytes=meta["size_bytes"],
+                    status="pending",
+                    progress=0.0,
+                    expected_dev=meta["dev"] or 0,
+                    expected_ino=meta["ino"] or 0,
+                )
+                self._items.append(item)
+                existing_sources.add(norm_path)
+                active_count += 1
+                added_ids.append(item_id)
+                should_start_worker = True
+
+            if should_start_worker and (
+                self._worker_thread is None or not self._worker_thread.is_alive()
+            ):
+                self._worker_thread = threading.Thread(
+                    target=self._worker_loop, daemon=True
+                )
+                self._worker_thread.start()
+        self._notify()
+        return added_ids
+
+    def _ensure_staging_root(self):
+        os.makedirs(self.staging_root, mode=0o700, exist_ok=True)
+        st = os.lstat(self.staging_root)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise OSError("Staging root is not a real directory")
+        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+            raise OSError("Staging root ownership mismatch")
+        os.chmod(self.staging_root, 0o700)
+
+    def _worker_loop(self):
+        while True:
+            with self._lock:
+                if self._closed:
+                    return
+                next_item = next(
+                    (it for it in self._items if it.status == "pending" and not it.cancelled),
+                    None,
+                )
+                if next_item is None:
+                    return
+                next_item.status = "copying"
+                next_item.progress = 0.0
+            self._notify()
+            self._process_item(next_item)
+            self._notify()
+
+    def _process_item(self, item):
+        item_dir = os.path.join(self.staging_root, item.item_id)
+        tmp_path = os.path.join(item_dir, f".{item.display_name}.tmp")
+        final_path = os.path.join(item_dir, item.display_name)
+        in_fd = None
+        out_fd = None
+        try:
+            self._ensure_staging_root()
+            _safe_remove_staging_subdir(item_dir)
+            os.mkdir(item_dir, 0o700)
+            os.chmod(item_dir, 0o700)
+
+            open_flags = os.O_RDONLY
+            for flag_name in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC"):
+                open_flags |= getattr(os, flag_name, 0)
+            in_fd = os.open(item.source_path, open_flags)
+            in_st = os.fstat(in_fd)
+            if not stat.S_ISREG(in_st.st_mode):
+                raise ValueError("not a regular file")
+            if in_st.st_nlink > 1:
+                raise ValueError("hardlink rejected")
+            if in_st.st_dev != item.expected_dev or in_st.st_ino != item.expected_ino:
+                raise ValueError("source changed before open")
+            if in_st.st_size != item.size_bytes or in_st.st_size > self.max_bytes:
+                raise ValueError("size changed or exceeds 256 MiB")
+
+            out_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            for flag_name in ("O_NOFOLLOW", "O_CLOEXEC"):
+                out_flags |= getattr(os, flag_name, 0)
+            out_fd = os.open(tmp_path, out_flags, 0o600)
+            os.fchmod(out_fd, 0o600)
+
+            hasher = hashlib.sha256()
+            copied = 0
+            total = item.size_bytes
+            last_notify = 0.0
+            while True:
+                with self._lock:
+                    if self._closed or item.cancelled:
+                        raise InterruptedError("cancelled")
+                chunk = os.read(in_fd, self.chunk_bytes)
+                if not chunk:
+                    break
+                copied += len(chunk)
+                if copied > self.max_bytes or copied > total:
+                    raise ValueError("file grew during copy")
+                hasher.update(chunk)
+                view = memoryview(chunk)
+                written = 0
+                while written < len(chunk):
+                    written += os.write(out_fd, view[written:])
+                now = time.monotonic()
+                if total > 0 and (now - last_notify >= 0.05 or copied == total):
+                    last_notify = now
+                    with self._lock:
+                        item.progress = min(0.99, copied / total)
+                    self._notify()
+
+            post_st = os.fstat(in_fd)
+            if (
+                not stat.S_ISREG(post_st.st_mode)
+                or post_st.st_dev != item.expected_dev
+                or post_st.st_ino != item.expected_ino
+                or post_st.st_size != total
+                or copied != total
+            ):
+                raise ValueError("source modified during copy")
+
+            os.fsync(out_fd)
+            os.fchmod(out_fd, 0o400)
+            os.close(out_fd)
+            out_fd = None
+            os.close(in_fd)
+            in_fd = None
+
+            with self._lock:
+                if self._closed or item.cancelled:
+                    raise InterruptedError("cancelled")
+
+            os.replace(tmp_path, final_path)
+            digest = hasher.hexdigest()
+            with self._lock:
+                item.sha256 = digest
+                item.staged_path = final_path
+                item.staging_dir = item_dir
+                item.progress = 1.0
+                item.status = "completed"
+        except InterruptedError:
+            if out_fd is not None:
+                try:
+                    os.close(out_fd)
+                except OSError:
+                    pass
+            if in_fd is not None:
+                try:
+                    os.close(in_fd)
+                except OSError:
+                    pass
+            _safe_unlink_no_follow(tmp_path)
+            _safe_remove_staging_subdir(item_dir)
+            with self._lock:
+                item.status = "error"
+                item.progress = 0.0
+                item.staged_path = ""
+                item.staging_dir = ""
+                item.error_key = "import_err_cancelled"
+                item.error_values = {}
+        except Exception as exc:
+            if out_fd is not None:
+                try:
+                    os.close(out_fd)
+                except OSError:
+                    pass
+            if in_fd is not None:
+                try:
+                    os.close(in_fd)
+                except OSError:
+                    pass
+            _safe_unlink_no_follow(tmp_path)
+            _safe_remove_staging_subdir(item_dir)
+            with self._lock:
+                item.status = "error"
+                item.progress = 0.0
+                item.staged_path = ""
+                item.staging_dir = ""
+                item.error_key = "import_err_copy_failed"
+                item.error_values = {"reason": str(exc)[:120]}
+
+    def cancel_item(self, item_id):
+        staging_dir = ""
+        with self._lock:
+            for it in self._items:
+                if it.item_id == item_id:
+                    it.cancelled = True
+                    if it.status == "pending":
+                        it.status = "error"
+                        it.error_key = "import_err_cancelled"
+                        it.error_values = {}
+                    staging_dir = it.staging_dir
+                    break
+        if staging_dir:
+            _safe_remove_staging_subdir(staging_dir)
+        self._notify()
+
+    def remove_item(self, item_id):
+        staging_dir = ""
+        with self._lock:
+            kept = []
+            for it in self._items:
+                if it.item_id == item_id:
+                    it.cancelled = True
+                    staging_dir = it.staging_dir
+                else:
+                    kept.append(it)
+            self._items = kept
+        if staging_dir:
+            _safe_remove_staging_subdir(staging_dir)
+        self._notify()
+
+    def cancel_all(self):
+        with self._lock:
+            for it in self._items:
+                if it.status in ("pending", "copying"):
+                    it.cancelled = True
+                    if it.status == "pending":
+                        it.status = "error"
+                        it.error_key = "import_err_cancelled"
+                        it.error_values = {}
+        self._notify()
+
+    def clear(self):
+        dirs = []
+        with self._lock:
+            for it in self._items:
+                it.cancelled = True
+                if it.staging_dir:
+                    dirs.append(it.staging_dir)
+            self._items = []
+        for d in dirs:
+            _safe_remove_staging_subdir(d)
+        self._notify()
+
+    def wait_idle(self, timeout=5.0):
+        thread = None
+        with self._lock:
+            thread = self._worker_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            for it in self._items:
+                it.cancelled = True
+            dirs = [it.staging_dir for it in self._items if it.staging_dir]
+            self._items = []
+            thread = self._worker_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        for d in dirs:
+            _safe_remove_staging_subdir(d)
+        _safe_remove_staging_subdir(self.staging_root)
+
+
+_QUARANTINE_EXPORTED_RE = re.compile(r"Karantina aktarımı tamamlandı:\s*(\d+)\s+dosya")
+_QUARANTINE_REJECTED_RE = re.compile(r"Karantina aktarımında\s+(\d+)\s+öğe reddedildi")
+
+
+def parse_quarantine_summary_counts(lines):
+    """Extract only integer quarantine exported/rejected counts from engine log lines."""
+    exported = 0
+    rejected = 0
+    for line in lines or ():
+        if not isinstance(line, str):
+            continue
+        m_exp = _QUARANTINE_EXPORTED_RE.search(line)
+        if m_exp:
+            exported = max(exported, int(m_exp.group(1)))
+        m_rej = _QUARANTINE_REJECTED_RE.search(line)
+        if m_rej:
+            rejected = max(rejected, int(m_rej.group(1)))
+    return exported, rejected
+
+
+_ALLOWED_WATCHDOG_ALERT_CODES = frozenset(
+    {
+        "engine_unresponsive",
+        "desktop_unresponsive",
+        "xephyr_dead",
+        "degraded",
+        "pids_max",
+        "memory_high",
+        "memory_max",
+        "memory_oom",
+        "memory_oom_kill",
+        "clipboard_truncated",
+        "clipboard_sanitized",
+    }
+)
+
+
+def format_duration_hms(seconds):
+    total = max(0, int(round(seconds or 0)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+class SessionSecurityReportTracker:
+    """Privacy-safe local session report collector (zero paths, zero file contents)."""
+
+    def __init__(
+        self,
+        *,
+        safebox_version,
+        security_profile,
+        sandbox_mode,
+        configured_ram_mb,
+        configured_cpu_cores,
+        mechanisms,
+        open_permissions,
+        imported_count=0,
+        import_rejected_count=0,
+    ):
+        self.safebox_version = str(safebox_version or FALLBACK_APP_VERSION)
+        self.security_profile = str(security_profile or "none")
+        self.sandbox_mode = str(sandbox_mode or "rootfs")
+        self.configured_ram_mb = int(configured_ram_mb or 0)
+        self.configured_cpu_cores = int(configured_cpu_cores or 1)
+        self.mechanisms = {
+            "sandbox_mode": self.sandbox_mode,
+            "seccomp": bool(mechanisms.get("seccomp", True)),
+            "strict_seccomp": bool(mechanisms.get("strict_seccomp", False)),
+            "landlock": bool(mechanisms.get("landlock", False)),
+            "non_dumpable": bool(mechanisms.get("non_dumpable", False)),
+            "disable_swap": bool(mechanisms.get("disable_swap", True)),
+            "identity_mask": bool(mechanisms.get("identity_mask", False)),
+            "quarantine_export": bool(mechanisms.get("quarantine_export", False)),
+            "pids_max": int(mechanisms.get("pids_max", DEFAULT_PIDS_MAX)),
+            "cgroup_v2_verified": None,
+            "no_new_privs": None,
+            "seccomp_mode": None,
+        }
+        self.open_permissions = {
+            "network": bool(open_permissions.get("network", False)),
+            "audio": bool(open_permissions.get("audio", False)),
+            "shared_folder": bool(open_permissions.get("shared_folder", False)),
+            "clipboard_mode": str(open_permissions.get("clipboard_mode", "off")),
+            "experimental_writable_rootfs": bool(
+                open_permissions.get("experimental_writable_rootfs", False)
+            ),
+            "experimental_sudo": bool(open_permissions.get("experimental_sudo", False)),
+        }
+        self.imported_count = max(0, int(imported_count))
+        self.import_rejected_count = max(0, int(import_rejected_count))
+        self.quarantine_exported_count = 0
+        self.quarantine_rejected_count = 0
+        self._start_monotonic = time.monotonic()
+        self.started_at_utc = datetime.datetime.now(datetime.timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        self.ended_at_utc = None
+        self.duration_seconds = 0.0
+        self.shutdown_status = "active"
+        self.exit_code = None
+        self._cpu_samples = []
+        self._mem_mib_samples = []
+        self._watchdog_counts = {}
+        self._watchdog_events = []
+
+    def record_telemetry_sample(self, status, cpu_percent=None):
+        if not isinstance(status, dict) or not status.get("running"):
+            return
+        if isinstance(status.get("cgroup_ok"), bool):
+            self.mechanisms["cgroup_v2_verified"] = status["cgroup_ok"]
+        if isinstance(status.get("no_new_privs"), str) and status["no_new_privs"] in ("0", "1"):
+            self.mechanisms["no_new_privs"] = status["no_new_privs"] == "1"
+        if isinstance(status.get("seccomp_mode"), str) and status["seccomp_mode"] in ("0", "1", "2"):
+            self.mechanisms["seccomp_mode"] = status["seccomp_mode"]
+        mem_bytes = status.get("memory_usage_bytes")
+        if type(mem_bytes) is int and mem_bytes >= 0:
+            self._mem_mib_samples.append(round(mem_bytes / (1024 * 1024), 1))
+        if isinstance(cpu_percent, (int, float)) and not isinstance(cpu_percent, bool):
+            self._cpu_samples.append(round(float(cpu_percent), 1))
+
+    def record_watchdog_alert(self, alert_code, count=1):
+        code = str(alert_code or "")
+        if code not in _ALLOWED_WATCHDOG_ALERT_CODES:
+            return
+        delta = max(1, int(count))
+        self._watchdog_counts[code] = self._watchdog_counts.get(code, 0) + delta
+        if len(self._watchdog_events) < 64:
+            self._watchdog_events.append(
+                {
+                    "code": code,
+                    "count": delta,
+                    "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    ),
+                }
+            )
+
+    def finalize(
+        self,
+        *,
+        shutdown_status="normal",
+        exit_code=0,
+        quarantine_exported_count=0,
+        quarantine_rejected_count=0,
+    ):
+        self.ended_at_utc = datetime.datetime.now(datetime.timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        self.duration_seconds = round(max(0.0, time.monotonic() - self._start_monotonic), 1)
+        self.shutdown_status = str(shutdown_status or "normal")
+        self.exit_code = int(exit_code) if isinstance(exit_code, int) else None
+        self.quarantine_exported_count = max(0, int(quarantine_exported_count))
+        self.quarantine_rejected_count = max(0, int(quarantine_rejected_count))
+        return self.build_report()
+
+    def _build_security_checks(self):
+        checks = []
+        seccomp_on = self.mechanisms["seccomp"]
+        seccomp_mode = self.mechanisms["seccomp_mode"]
+        checks.append(
+            {
+                "id": "seccomp_filter",
+                "status": "pass" if seccomp_on and seccomp_mode in (None, "2") else "warn",
+                "detail": "enabled" if seccomp_on else "disabled",
+            }
+        )
+        nnp = self.mechanisms["no_new_privs"]
+        checks.append(
+            {
+                "id": "no_new_privs",
+                "status": "pass" if nnp is True else ("skipped" if nnp is None else "fail"),
+                "detail": "verified" if nnp is True else ("not_sampled" if nnp is None else "disabled"),
+            }
+        )
+        cg = self.mechanisms["cgroup_v2_verified"]
+        checks.append(
+            {
+                "id": "cgroup_v2_limits",
+                "status": "pass" if cg is True else ("skipped" if cg is None else "warn"),
+                "detail": "verified" if cg is True else ("not_sampled" if cg is None else "unavailable"),
+            }
+        )
+        checks.append(
+            {
+                "id": "network_isolation",
+                "status": "pass" if not self.open_permissions["network"] else "warn",
+                "detail": "isolated" if not self.open_permissions["network"] else "shared",
+            }
+        )
+        checks.append(
+            {
+                "id": "shared_folder_isolation",
+                "status": "pass" if not self.open_permissions["shared_folder"] else "warn",
+                "detail": "isolated" if not self.open_permissions["shared_folder"] else "rw_shared",
+            }
+        )
+        checks.append(
+            {
+                "id": "swap_disabled",
+                "status": "pass" if self.mechanisms["disable_swap"] else "warn",
+                "detail": "disabled" if self.mechanisms["disable_swap"] else "allowed",
+            }
+        )
+        checks.append(
+            {
+                "id": "landlock_lsm",
+                "status": "pass" if self.mechanisms["landlock"] else "skipped",
+                "detail": "requested" if self.mechanisms["landlock"] else "off",
+            }
+        )
+        checks.append(
+            {
+                "id": "non_dumpable",
+                "status": "pass" if self.mechanisms["non_dumpable"] else "skipped",
+                "detail": "enabled" if self.mechanisms["non_dumpable"] else "standard",
+            }
+        )
+        alert_total = sum(self._watchdog_counts.values())
+        checks.append(
+            {
+                "id": "watchdog_health",
+                "status": "pass" if alert_total == 0 else "warn",
+                "detail": f"alerts={alert_total}",
+            }
+        )
+        checks.append(
+            {
+                "id": "file_transfer_boundary",
+                "status": "pass" if self.import_rejected_count == 0 and self.quarantine_rejected_count == 0 else "warn",
+                "detail": (
+                    f"imported={self.imported_count},"
+                    f"import_rejected={self.import_rejected_count},"
+                    f"quarantine_exported={self.quarantine_exported_count},"
+                    f"quarantine_rejected={self.quarantine_rejected_count}"
+                ),
+            }
+        )
+        return checks
+
+    def build_report(self):
+        duration = (
+            self.duration_seconds
+            if self.ended_at_utc is not None
+            else round(max(0.0, time.monotonic() - self._start_monotonic), 1)
+        )
+        cpu_avg = (
+            round(sum(self._cpu_samples) / len(self._cpu_samples), 1)
+            if self._cpu_samples
+            else None
+        )
+        cpu_peak = max(self._cpu_samples) if self._cpu_samples else None
+        mem_avg = (
+            round(sum(self._mem_mib_samples) / len(self._mem_mib_samples), 1)
+            if self._mem_mib_samples
+            else None
+        )
+        mem_peak = max(self._mem_mib_samples) if self._mem_mib_samples else None
+        return {
+            "schema_version": "1.0",
+            "safebox_version": self.safebox_version,
+            "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            ),
+            "privacy_notice": (
+                "No file contents, personal paths, or host identifiers are included in this report."
+            ),
+            "security_profile": self.security_profile,
+            "session": {
+                "started_at_utc": self.started_at_utc,
+                "ended_at_utc": self.ended_at_utc,
+                "duration_seconds": duration,
+                "duration_formatted": format_duration_hms(duration),
+                "shutdown_status": self.shutdown_status,
+                "exit_code": self.exit_code,
+            },
+            "active_mechanisms": dict(self.mechanisms),
+            "open_permissions": dict(self.open_permissions),
+            "resource_summary": {
+                "configured_ram_mb": self.configured_ram_mb,
+                "configured_cpu_cores": self.configured_cpu_cores,
+                "samples": max(len(self._cpu_samples), len(self._mem_mib_samples)),
+                "cpu_avg_percent": cpu_avg,
+                "cpu_peak_percent": cpu_peak,
+                "memory_avg_mib": mem_avg,
+                "memory_peak_mib": mem_peak,
+            },
+            "file_transfer_summary": {
+                "imported_count": self.imported_count,
+                "import_rejected_count": self.import_rejected_count,
+                "quarantine_exported_count": self.quarantine_exported_count,
+                "quarantine_rejected_count": self.quarantine_rejected_count,
+            },
+            "watchdog_alerts": {
+                "total_count": sum(self._watchdog_counts.values()),
+                "by_type": dict(self._watchdog_counts),
+                "events": list(self._watchdog_events),
+            },
+            "security_checks": self._build_security_checks(),
+        }
+
+
+def export_session_report_json(report, dest_path):
+    """Atomically write a privacy-safe JSON session report with 0600 permissions."""
+    if not isinstance(report, dict) or not dest_path:
+        return False, "invalid report or destination path"
+    directory = os.path.dirname(os.path.abspath(dest_path)) or "."
+    tmp_path = None
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=directory,
+            prefix=".safebox-report-",
+            suffix=".json.tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            os.chmod(tmp_path, 0o600)
+            json.dump(report, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+        os.replace(tmp_path, dest_path)
+        return True, None
+    except OSError as exc:
+        _safe_unlink_no_follow(tmp_path)
+        return False, str(exc)
+
+
+def export_session_report_pdf(report, dest_path, language="tr"):
+    """Render a lightweight multi-page A4 PDF using system Cairo + PangoCairo."""
+    if not isinstance(report, dict) or not dest_path:
+        return False, "invalid report or destination path"
+    try:
+        import cairo
+        import gi
+
+        gi.require_version("Pango", "1.0")
+        gi.require_version("PangoCairo", "1.0")
+        from gi.repository import Pango, PangoCairo
+    except Exception:
+        return False, translate(language, "session_report_pdf_unavailable")
+
+    is_tr = language == "tr"
+    title = "SafeBox Oturum Güvenlik Raporu" if is_tr else "SafeBox Session Security Report"
+    session = report.get("session") or {}
+    mech = report.get("active_mechanisms") or {}
+    perms = report.get("open_permissions") or {}
+    res = report.get("resource_summary") or {}
+    xfer = report.get("file_transfer_summary") or {}
+    wd = report.get("watchdog_alerts") or {}
+    checks = report.get("security_checks") or []
+
+    def _yn(val):
+        if val is True:
+            return "Açık" if is_tr else "Enabled"
+        if val is False:
+            return "Kapalı" if is_tr else "Disabled"
+        return "—"
+
+    sections = [
+        (
+            "Oturum Özeti" if is_tr else "Session Summary",
+            [
+                f"{'SafeBox Sürümü' if is_tr else 'SafeBox Version'}: {report.get('safebox_version', '—')}",
+                f"{'Güvenlik Profili' if is_tr else 'Security Profile'}: {report.get('security_profile', '—')}",
+                f"{'Başlangıç (UTC)' if is_tr else 'Started (UTC)'}: {session.get('started_at_utc') or '—'}",
+                f"{'Bitiş (UTC)' if is_tr else 'Ended (UTC)'}: {session.get('ended_at_utc') or '—'}",
+                f"{'Oturum Süresi' if is_tr else 'Duration'}: {session.get('duration_formatted') or '00:00'} ({session.get('duration_seconds', 0)} s)",
+                f"{'Kapanma Durumu' if is_tr else 'Shutdown Status'}: {session.get('shutdown_status', '—')} (exit={session.get('exit_code')})",
+            ],
+        ),
+        (
+            "Etkin Güvenlik Mekanizmaları" if is_tr else "Active Security Mechanisms",
+            [
+                f"{'Sanal Alan Modu' if is_tr else 'Sandbox Mode'}: {mech.get('sandbox_mode', '—')}",
+                f"Seccomp: {_yn(mech.get('seccomp'))} | Strict Seccomp: {_yn(mech.get('strict_seccomp'))} (mode={mech.get('seccomp_mode')})",
+                f"Landlock LSM: {_yn(mech.get('landlock'))} | Non-dumpable: {_yn(mech.get('non_dumpable'))}",
+                f"NoNewPrivs: {_yn(mech.get('no_new_privs'))} | Cgroup v2: {_yn(mech.get('cgroup_v2_verified'))}",
+                f"{'Swap Kapalı' if is_tr else 'Swap Disabled'}: {_yn(mech.get('disable_swap'))} | PID Limiti: {mech.get('pids_max', '—')}",
+                f"{'Kimlik Maskeleme' if is_tr else 'Identity Mask'}: {_yn(mech.get('identity_mask'))} | {'Karantina Çıkışı' if is_tr else 'Quarantine Export'}: {_yn(mech.get('quarantine_export'))}",
+            ],
+        ),
+        (
+            "Açık İzinler" if is_tr else "Open Permissions",
+            [
+                f"{'Ağ Erişimi' if is_tr else 'Network Access'}: {_yn(perms.get('network'))}",
+                f"{'Ses Erişimi' if is_tr else 'Audio Access'}: {_yn(perms.get('audio'))}",
+                f"{'Paylaşılan Klasör' if is_tr else 'Shared Folder'}: {_yn(perms.get('shared_folder'))}",
+                f"{'Pano Modu' if is_tr else 'Clipboard Mode'}: {perms.get('clipboard_mode', 'off')}",
+                f"OverlayFS: {_yn(perms.get('experimental_writable_rootfs'))} | Deneysel sudo: {_yn(perms.get('experimental_sudo'))}",
+            ],
+        ),
+        (
+            "CPU ve RAM Kullanım Özeti" if is_tr else "CPU & RAM Usage Summary",
+            [
+                f"{'Yapılandırılan RAM' if is_tr else 'Configured RAM'}: {res.get('configured_ram_mb', 0)} MB | CPU: {res.get('configured_cpu_cores', 0)}",
+                f"{'CPU Ortalama / Tepe' if is_tr else 'CPU Avg / Peak'}: {res.get('cpu_avg_percent') if res.get('cpu_avg_percent') is not None else '—'}% / {res.get('cpu_peak_percent') if res.get('cpu_peak_percent') is not None else '—'}%",
+                f"{'RAM Ortalama / Tepe' if is_tr else 'RAM Avg / Peak'}: {res.get('memory_avg_mib') if res.get('memory_avg_mib') is not None else '—'} MiB / {res.get('memory_peak_mib') if res.get('memory_peak_mib') is not None else '—'} MiB ({res.get('samples', 0)} {'örnek' if is_tr else 'samples'})",
+            ],
+        ),
+        (
+            "Dosya Aktarımı ve Karantina Sayıları" if is_tr else "File Transfer & Quarantine Counts",
+            [
+                f"{'İçe Aktarılan Dosya' if is_tr else 'Imported Files'}: {xfer.get('imported_count', 0)} | {'Reddedilen' if is_tr else 'Rejected'}: {xfer.get('import_rejected_count', 0)}",
+                f"{'Karantinaya Alınan' if is_tr else 'Quarantine Exported'}: {xfer.get('quarantine_exported_count', 0)} | {'Reddedilen' if is_tr else 'Rejected'}: {xfer.get('quarantine_rejected_count', 0)}",
+            ],
+        ),
+        (
+            "Watchdog Uyarıları" if is_tr else "Watchdog Alerts",
+            [
+                f"{'Toplam Uyarı' if is_tr else 'Total Alerts'}: {wd.get('total_count', 0)}",
+                *(
+                    [f"- {code}: {cnt}" for code, cnt in sorted((wd.get("by_type") or {}).items())]
+                    if (wd.get("by_type") or {})
+                    else ["—" if is_tr else "None"]
+                ),
+            ],
+        ),
+        (
+            "Güvenlik Kontrolü Sonuçları" if is_tr else "Security Check Results",
+            [
+                f"[{str(c.get('status', '')).upper()}] {c.get('id', '')}: {c.get('detail', '')}"
+                for c in checks
+            ],
+        ),
+    ]
+
+    directory = os.path.dirname(os.path.abspath(dest_path)) or "."
+    tmp_path = None
+    try:
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(
+            dir=directory, prefix=".safebox-report-", suffix=".pdf.tmp"
+        )
+        os.close(fd)
+        os.chmod(tmp_path, 0o600)
+
+        page_w, page_h = 595.0, 842.0
+        margin = 44.0
+        content_w = page_w - 2 * margin
+        surface = cairo.PDFSurface(tmp_path, page_w, page_h)
+        ctx = cairo.Context(surface)
+        y = margin
+
+        def _draw_text(text, font_desc_str, rgb, spacing=6.0):
+            nonlocal y
+            layout = PangoCairo.create_layout(ctx)
+            layout.set_width(int(content_w * Pango.SCALE))
+            layout.set_wrap(Pango.WrapMode.WORD_CHAR)
+            layout.set_font_description(Pango.FontDescription.from_string(font_desc_str))
+            layout.set_text(str(text), -1)
+            _ink, logical = layout.get_pixel_extents()
+            line_h = max(12, logical.height)
+            if y + line_h > page_h - margin:
+                surface.show_page()
+                y = margin
+            ctx.set_source_rgb(*rgb)
+            ctx.move_to(margin, y)
+            PangoCairo.show_layout(ctx, layout)
+            y += line_h + spacing
+
+        _draw_text(title, "Sans Bold 16", (0.07, 0.10, 0.16), spacing=4.0)
+        _draw_text(
+            f"{report.get('generated_at_utc', '')} · {report.get('privacy_notice', '')}",
+            "Sans 9",
+            (0.35, 0.40, 0.48),
+            spacing=12.0,
+        )
+        ctx.set_source_rgb(0.84, 0.87, 0.91)
+        ctx.set_line_width(1.0)
+        ctx.move_to(margin, y)
+        ctx.line_to(page_w - margin, y)
+        ctx.stroke()
+        y += 12.0
+
+        for heading, lines in sections:
+            _draw_text(heading, "Sans Bold 11", (0.0, 0.40, 0.75), spacing=4.0)
+            for line in lines:
+                _draw_text(line, "Sans 9.5", (0.11, 0.14, 0.19), spacing=3.0)
+            y += 8.0
+
+        surface.finish()
+        os.replace(tmp_path, dest_path)
+        return True, None
+    except Exception as exc:
+        _safe_unlink_no_follow(tmp_path)
+        return False, str(exc)

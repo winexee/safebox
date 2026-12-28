@@ -1,11 +1,15 @@
-//! Single-file import validation and private read-only staging.
+//! Multi-file import validation and private read-only staging.
 
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::config::{RuntimePaths, IMPORT_FREE_SPACE_HEADROOM_BYTES, MAX_IMPORT_FILE_BYTES};
+use crate::config::{
+    RuntimePaths, IMPORT_FREE_SPACE_HEADROOM_BYTES, MAX_IMPORT_FILES, MAX_IMPORT_FILE_BYTES,
+};
+use crate::quarantine;
 use crate::sys;
 
 pub(crate) fn validate_import_filename(path: &Path) -> Result<String, String> {
@@ -27,7 +31,75 @@ pub(crate) fn clear_import_files(paths: &RuntimePaths) -> std::io::Result<()> {
     for path in [&paths.imported_file, &paths.imported_file_tmp] {
         sys::remove_file_if_exists(path)?;
     }
+    quarantine::cleanup_quarantine_staging_dir(&paths.imported_files_dir);
     Ok(())
+}
+
+fn deduplicate_guest_filename(raw_name: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(raw_name.to_string()) {
+        return raw_name.to_string();
+    }
+    let (stem, ext) = match raw_name.rfind('.') {
+        Some(idx) if idx > 0 && idx + 1 < raw_name.len() => (&raw_name[..idx], &raw_name[idx..]),
+        _ => (raw_name, ""),
+    };
+    let mut counter = 2usize;
+    loop {
+        let candidate = format!("{stem} ({counter}){ext}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+pub(crate) fn stage_import_files(
+    sources: &[PathBuf],
+    paths: &RuntimePaths,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    if sources.len() > MAX_IMPORT_FILES {
+        return Err(format!(
+            "Too many import files ({} > {MAX_IMPORT_FILES})",
+            sources.len()
+        ));
+    }
+    clear_import_files(paths)
+        .map_err(|error| format!("Could not prepare import staging: {error}"))?;
+    sys::ensure_secure_dir(&paths.runtime_dir)
+        .map_err(|error| format!("Could not prepare secure import runtime dir: {error}"))?;
+    sys::ensure_secure_dir(&paths.imported_files_dir)
+        .map_err(|error| format!("Could not prepare secure import files dir: {error}"))?;
+
+    let mut used_names = HashSet::new();
+    let mut staged_entries = Vec::with_capacity(sources.len());
+    let result = (|| {
+        for (idx, source) in sources.iter().enumerate() {
+            let base_name = validate_import_filename(source)?;
+            let guest_name = deduplicate_guest_filename(&base_name, &mut used_names);
+            let temporary = paths.imported_files_dir.join(format!(".item-{idx}.tmp"));
+            let staged = paths.imported_files_dir.join(format!("item-{idx}"));
+            stage_single_file_to_targets(
+                source,
+                &paths.imported_files_dir,
+                &temporary,
+                &staged,
+                MAX_IMPORT_FILE_BYTES,
+                IMPORT_FREE_SPACE_HEADROOM_BYTES,
+                None,
+                #[cfg(test)]
+                None,
+            )?;
+            staged_entries.push((staged, guest_name));
+        }
+        Ok(staged_entries)
+    })();
+    if result.is_err() {
+        let _ = clear_import_files(paths);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -38,6 +110,7 @@ enum ImportHookPoint {
     AfterCopy,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn stage_import_file(source: &Path, paths: &RuntimePaths) -> Result<PathBuf, String> {
     stage_import_file_with_limits(
         source,
@@ -48,6 +121,7 @@ pub(crate) fn stage_import_file(source: &Path, paths: &RuntimePaths) -> Result<P
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn stage_import_file_with_limits(
     source: &Path,
     paths: &RuntimePaths,
@@ -66,9 +140,34 @@ fn stage_import_file_with_limits(
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn stage_import_file_inner(
     source: &Path,
     paths: &RuntimePaths,
+    max_bytes: u64,
+    headroom_bytes: u64,
+    available_space_override: Option<u64>,
+    #[cfg(test)] hook: Option<&mut dyn FnMut(ImportHookPoint)>,
+) -> Result<PathBuf, String> {
+    stage_single_file_to_targets(
+        source,
+        &paths.runtime_dir,
+        &paths.imported_file_tmp,
+        &paths.imported_file,
+        max_bytes,
+        headroom_bytes,
+        available_space_override,
+        #[cfg(test)]
+        hook,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_single_file_to_targets(
+    source: &Path,
+    staging_dir: &Path,
+    temporary: &Path,
+    staged: &Path,
     max_bytes: u64,
     headroom_bytes: u64,
     available_space_override: Option<u64>,
@@ -93,6 +192,12 @@ fn stage_import_file_inner(
             source.display()
         ));
     }
+    if pre_meta.nlink() > 1 {
+        return Err(format!(
+            "Import source cannot be a hardlink: {}",
+            source.display()
+        ));
+    }
     let pre_dev = pre_meta.dev();
     let pre_ino = pre_meta.ino();
     let declared_size = pre_meta.len();
@@ -103,12 +208,12 @@ fn stage_import_file_inner(
         ));
     }
 
-    sys::ensure_secure_dir(&paths.runtime_dir)
-        .map_err(|error| format!("Could not prepare secure import runtime dir: {error}"))?;
+    sys::ensure_secure_dir(staging_dir)
+        .map_err(|error| format!("Could not prepare secure import staging dir: {error}"))?;
 
     let free_bytes = match available_space_override {
         Some(bytes) => bytes,
-        None => sys::available_disk_space_bytes(&paths.runtime_dir)
+        None => sys::available_disk_space_bytes(staging_dir)
             .map_err(|error| format!("Could not check staging free disk space: {error}"))?,
     };
     let required_bytes = declared_size.saturating_add(headroom_bytes);
@@ -141,6 +246,12 @@ fn stage_import_file_inner(
                 source.display()
             ));
         }
+        if open_meta.nlink() > 1 {
+            return Err(format!(
+                "Import source cannot be a hardlink: {}",
+                source.display()
+            ));
+        }
         if open_meta.dev() != pre_dev || open_meta.ino() != pre_ino {
             return Err(format!(
                 "Import source identity changed before open (TOCTOU): {}",
@@ -161,10 +272,8 @@ fn stage_import_file_inner(
             ));
         }
 
-        clear_import_files(paths)
-            .map_err(|error| format!("Could not prepare import staging: {error}"))?;
-        let temporary = &paths.imported_file_tmp;
-        let staged = &paths.imported_file;
+        let _ = sys::remove_file_if_exists(temporary);
+        let _ = sys::remove_file_if_exists(staged);
         let mut output = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -255,10 +364,11 @@ fn stage_import_file_inner(
         {
             return Err("Finalized import staging failed security verification".into());
         }
-        Ok(staged.clone())
+        Ok(staged.to_path_buf())
     })();
     if result.is_err() {
-        let _ = clear_import_files(paths);
+        let _ = sys::remove_file_if_exists(temporary);
+        let _ = sys::remove_file_if_exists(staged);
     }
     result
 }
@@ -305,7 +415,7 @@ mod tests {
             seccomp: true,
             rootfs: tmp.join("rootfs"),
             share_dir,
-            import_file: Some(source.clone()),
+            import_files: vec![source.clone()],
             experimental_writable: false,
             experimental_sudo: false,
             pids_max: crate::config::DEFAULT_PIDS_MAX,
@@ -652,6 +762,48 @@ mod tests {
         fs::create_dir_all(&bad_paths.log_dir).unwrap();
         symlink(&real_rt, &bad_paths.runtime_dir).unwrap();
         assert!(stage_import_file(&stable, &bad_paths).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn import_files_rejects_hardlinks_and_stages_multiple_with_dedup_and_cleanup() {
+        let tmp = std::env::temp_dir().join(format!("safebox_import_multi_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("a")).unwrap();
+        fs::create_dir_all(tmp.join("b")).unwrap();
+        let paths = RuntimePaths::for_test_base(&tmp);
+
+        let f1 = tmp.join("a/report.txt");
+        let f2 = tmp.join("b/report.txt");
+        fs::write(&f1, b"alpha").unwrap();
+        fs::write(&f2, b"beta").unwrap();
+
+        let staged = stage_import_files(&[f1.clone(), f2.clone()], &paths).unwrap();
+        assert_eq!(staged.len(), 2);
+        assert_eq!(staged[0].1, "report.txt");
+        assert_eq!(staged[1].1, "report (2).txt");
+        assert_eq!(fs::read(&staged[0].0).unwrap(), b"alpha");
+        assert_eq!(fs::read(&staged[1].0).unwrap(), b"beta");
+        for (staged_path, _) in &staged {
+            assert_eq!(
+                fs::symlink_metadata(staged_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o400
+            );
+        }
+
+        // Hardlink must be rejected and clean up any previously staged entries.
+        let hl_orig = tmp.join("hl_orig.txt");
+        let hl_link = tmp.join("hl_link.txt");
+        fs::write(&hl_orig, b"shared").unwrap();
+        fs::hard_link(&hl_orig, &hl_link).unwrap();
+        let err = stage_import_files(&[f1.clone(), hl_link.clone()], &paths).unwrap_err();
+        assert!(err.contains("hardlink"), "unexpected err: {err}");
+        assert!(!paths.imported_files_dir.exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

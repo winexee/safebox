@@ -82,6 +82,8 @@ package() {
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 usr/share/applications/safebox.desktop \
     "$pkgdir/usr/share/applications/safebox.desktop"
+  install -Dm644 usr/share/applications/safebox-open.desktop \
+    "$pkgdir/usr/share/applications/safebox-open.desktop"
   install -Dm644 usr/share/applications/safebox-workspace.desktop \
     "$pkgdir/usr/share/applications/safebox-workspace.desktop"
   install -Dm644 usr/share/icons/hicolor/scalable/apps/safebox.svg \

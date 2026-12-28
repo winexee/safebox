@@ -31,7 +31,7 @@ fn print_help() {
          \x20 --desktop <ad>      auto, openbox, icewm veya xfce (varsayılan: xfce)\n\
          \x20 --ram-mb <MB>       Bellek sınırı (MB cinsinden, 256-1048576)\n\
          \x20 --fullscreen        Xephyr penceresini tam ekran başlat\n\
-         \x20 --import-file <yol> Tek bir dosyanın salt okunur, geçici kopyasını aktar (en fazla 256 MiB)\n\
+         \x20 --import-file <yol> Bir veya daha fazla dosyanın salt okunur, geçici kopyasını aktar (tekrarlanabilir, dosya başına en fazla 256 MiB)\n\
          \x20 --experimental-writable Geçici yazılabilir sistem katmanı (OverlayFS, yalnızca rootfs modu, kapanınca sıfırlanır)\n\
          \x20 --experimental-sudo Deneysel yükseltilmiş yetki / uid=0 (yalnızca rootfs modu)\n\
          \x20 --pids-max <N>      Cgroup v2 süreç sınırı (64-65536, varsayılan: 1536)\n\

@@ -403,6 +403,51 @@ def main():
                 assert "107" in console_text, f"Expected exit 107 message in console: {console_text!r}"
                 assert gui.btn_start.get_sensitive()
 
+                # Verify multi-file transfer queue UI and drag-and-drop widget exist.
+                assert gui.import_drop_zone is not None
+                assert gui.import_queue_list is not None
+                assert not gui.import_queue_list.get_visible()
+                assert not gui.btn_import_start.get_visible()
+
+                sample_file = os.path.join(isolated_home, "sample.txt")
+                sample_dir = os.path.join(isolated_home, "sample_dir")
+                with open(sample_file, "wb") as sf_out:
+                    sf_out.write(b"smoke test payload")
+                os.mkdir(sample_dir)
+                gui.enqueue_cli_import_paths([sample_file, sample_dir])
+                gui._transfer_queue.wait_idle(timeout=5.0)
+                gui._refresh_transfer_queue_ui()
+                counts = gui._transfer_queue.counts()
+                assert counts["completed"] == 1, counts
+                assert counts["rejected"] == 1, counts
+                assert gui.import_queue_list.get_visible()
+                assert gui.btn_import_start.get_visible()
+                gui._on_clear_transfer_queue_clicked()
+                assert not gui.import_queue_list.get_visible()
+
+                # Verify optional session security report defaults OFF and toggles cleanly.
+                assert not gui.session_report_enabled
+                assert not gui.session_report_switch.get_active()
+                assert not gui.btn_export_report_json.get_sensitive()
+                assert not gui.btn_export_report_pdf.get_sensitive()
+                gui.session_report_switch.set_active(True)
+                assert gui.session_report_enabled
+                tracker = safebox_gui_state.SessionSecurityReportTracker(
+                    safebox_version=gui.version,
+                    security_profile="strict",
+                    sandbox_mode="rootfs",
+                    configured_ram_mb=2048,
+                    configured_cpu_cores=2,
+                    mechanisms={},
+                    open_permissions={},
+                )
+                gui._last_session_report = tracker.finalize(shutdown_status="normal", exit_code=0)
+                gui._refresh_session_report_ui()
+                assert gui.btn_export_report_json.get_sensitive()
+                assert gui.btn_export_report_pdf.get_sensitive()
+                gui.session_report_switch.set_active(False)
+                assert not gui.session_report_enabled
+
                 gui.appearance_combo.set_selected(1)
                 assert not gui.window.has_css_class("light")
                 gui.appearance_combo.set_selected(2)

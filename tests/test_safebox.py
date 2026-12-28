@@ -111,6 +111,7 @@ class TestSafeBoxUserSettings(unittest.TestCase):
                     "sandbox_mode": "rootfs",
                     "desktop_environment": "xfce",
                     "watchdog_enabled": True,
+                    "session_report_enabled": False,
                 }
                 self.assertTrue(safebox_gui_state.save_user_settings(expected))
                 self.assertEqual(safebox_gui_state.load_user_settings(), expected)
@@ -182,6 +183,7 @@ class TestSafeBoxUserSettings(unittest.TestCase):
                     "sandbox_mode": "host",
                     "desktop_environment": "xfce",
                     "watchdog_enabled": True,
+                    "session_report_enabled": False,
                 },
             )
             self.assertTrue(safebox_gui_state.save_user_settings(injected, config_home))
@@ -3419,6 +3421,275 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
         self.assertEqual(gui.sidebar_footer_status.classes, set())
         self.assertEqual(gui.btn_update_status_badge.classes, set())
         self.assertFalse(gui.btn_apply_update.visible)
+
+
+class TestAdvancedFileTransferAndReport(unittest.TestCase):
+    def test_transfer_queue_stages_multiple_files_readonly_with_sha256_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src_a = os.path.join(tmp, "alpha.txt")
+            src_b = os.path.join(tmp, "beta.json")
+            with open(src_a, "wb") as f:
+                f.write(b"hello safebox alpha")
+            with open(src_b, "wb") as f:
+                f.write(b'{"ok": true}')
+
+            staging_root = os.path.join(tmp, "staging")
+            queue = safebox_gui_state.ImportTransferQueue(
+                staging_root=staging_root, chunk_bytes=4096
+            )
+            try:
+                added = queue.enqueue_paths([src_a, src_b])
+                self.assertEqual(len(added), 2)
+                queue.wait_idle(timeout=5.0)
+                snap = queue.snapshot()
+                self.assertEqual(len(snap), 2)
+                self.assertTrue(all(it["status"] == "completed" for it in snap))
+                self.assertTrue(all(it["progress"] == 1.0 for it in snap))
+
+                import hashlib
+
+                self.assertEqual(
+                    snap[0]["sha256"], hashlib.sha256(b"hello safebox alpha").hexdigest()
+                )
+                self.assertEqual(
+                    snap[1]["sha256"], hashlib.sha256(b'{"ok": true}').hexdigest()
+                )
+                staged_paths = queue.ready_staged_paths()
+                self.assertEqual(len(staged_paths), 2)
+                for sp in staged_paths:
+                    self.assertEqual(os.lstat(sp).st_mode & 0o777, 0o400)
+                self.assertEqual(os.lstat(staging_root).st_mode & 0o777, 0o700)
+
+                queue.clear()
+                for sp in staged_paths:
+                    self.assertFalse(os.path.exists(sp))
+            finally:
+                queue.close()
+                self.assertFalse(os.path.exists(staging_root))
+
+    def test_transfer_queue_rejects_dir_symlink_hardlink_fifo_oversize_and_duplicates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sub_dir = os.path.join(tmp, "folder")
+            os.mkdir(sub_dir)
+            real_file = os.path.join(tmp, "real.txt")
+            with open(real_file, "wb") as f:
+                f.write(b"regular content")
+            sym_file = os.path.join(tmp, "link.txt")
+            os.symlink(real_file, sym_file)
+            hl_orig = os.path.join(tmp, "hl_a.txt")
+            hl_link = os.path.join(tmp, "hl_b.txt")
+            with open(hl_orig, "wb") as f:
+                f.write(b"hardlinked")
+            os.link(hl_orig, hl_link)
+            fifo_path = os.path.join(tmp, "pipe.fifo")
+            os.mkfifo(fifo_path)
+            big_file = os.path.join(tmp, "big.bin")
+            with open(big_file, "wb") as f:
+                f.write(b"0123456789ABCDEF")
+            missing_file = os.path.join(tmp, "does_not_exist.txt")
+
+            queue = safebox_gui_state.ImportTransferQueue(
+                staging_root=os.path.join(tmp, "staging"), max_bytes=15
+            )
+            try:
+                queue.enqueue_paths(
+                    [
+                        real_file,
+                        real_file,
+                        sub_dir,
+                        sym_file,
+                        hl_link,
+                        fifo_path,
+                        big_file,
+                        missing_file,
+                    ]
+                )
+                queue.wait_idle(timeout=5.0)
+                snap = queue.snapshot()
+                by_src = {}
+                for it in snap:
+                    by_src.setdefault(it["source_path"], []).append(it)
+
+                self.assertEqual(by_src[real_file][0]["status"], "completed")
+                self.assertEqual(by_src[real_file][1]["status"], "rejected")
+                self.assertEqual(by_src[real_file][1]["error_key"], "import_err_duplicate")
+                self.assertEqual(by_src[sub_dir][0]["status"], "rejected")
+                self.assertEqual(by_src[sub_dir][0]["error_key"], "import_err_directory")
+                self.assertEqual(by_src[sym_file][0]["status"], "rejected")
+                self.assertEqual(by_src[sym_file][0]["error_key"], "import_err_symlink")
+                self.assertEqual(by_src[hl_link][0]["status"], "rejected")
+                self.assertEqual(by_src[hl_link][0]["error_key"], "import_err_hardlink")
+                self.assertEqual(by_src[fifo_path][0]["status"], "rejected")
+                self.assertEqual(by_src[fifo_path][0]["error_key"], "import_err_special")
+                self.assertEqual(by_src[big_file][0]["status"], "rejected")
+                self.assertEqual(by_src[big_file][0]["error_key"], "import_err_too_large")
+                self.assertEqual(by_src[missing_file][0]["status"], "rejected")
+                self.assertEqual(by_src[missing_file][0]["error_key"], "import_err_missing")
+
+                # Backward-compatible validate_import_file_candidate must also reject hardlinks.
+                ok, err_key, _ = safebox_gui_state.validate_import_file_candidate(hl_link)
+                self.assertFalse(ok)
+                self.assertEqual(err_key, "import_file_invalid_error")
+            finally:
+                queue.close()
+
+    def test_transfer_queue_cancel_cleans_partial_temp_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staging_root = os.path.join(tmp, "staging")
+            src = os.path.join(tmp, "large.bin")
+            with open(src, "wb") as f:
+                f.write(b"x" * (512 * 1024))
+            queue = safebox_gui_state.ImportTransferQueue(
+                staging_root=staging_root, chunk_bytes=4096
+            )
+            try:
+                ids = queue.enqueue_paths([src])
+                queue.cancel_item(ids[0])
+                queue.wait_idle(timeout=5.0)
+                if os.path.isdir(staging_root):
+                    for root, _dirs, files in os.walk(staging_root):
+                        for fn in files:
+                            self.assertFalse(fn.endswith(".tmp"), f"Leftover tmp: {root}/{fn}")
+            finally:
+                queue.close()
+
+    def test_cli_import_arg_parser_and_open_with_desktop_packaging(self):
+        parsed = safebox_gui_state.parse_gui_import_args(
+            [
+                "--import",
+                "/tmp/a.txt",
+                "file:///tmp/my%20doc.pdf",
+                "https://example.com/evil.exe",
+                "/tmp/bad\x00name",
+            ]
+        )
+        self.assertEqual(parsed, ["/tmp/a.txt", "/tmp/my doc.pdf"])
+        self.assertEqual(
+            safebox_gui_state.parse_gui_import_args(["--import=/tmp/one.txt"]),
+            ["/tmp/one.txt"],
+        )
+
+        desktop_path = os.path.join(
+            REPO_ROOT, "usr", "share", "applications", "safebox-open.desktop"
+        )
+        with open(desktop_path, encoding="utf-8") as fh:
+            desktop_text = fh.read()
+        self.assertIn("Exec=safebox --import %F", desktop_text)
+        self.assertIn("Name[tr]=SafeBox ile Aç", desktop_text)
+        self.assertIn("NoDisplay=true", desktop_text)
+
+        with open(os.path.join(REPO_ROOT, "debian", "install"), encoding="utf-8") as fh:
+            self.assertIn("usr/share/applications/safebox-open.desktop", fh.read())
+        with open(
+            os.path.join(REPO_ROOT, "packaging", "arch", "PKGBUILD"), encoding="utf-8"
+        ) as fh:
+            self.assertIn("safebox-open.desktop", fh.read())
+
+    def test_session_security_report_privacy_json_and_pdf_export(self):
+        # Optional and OFF by default
+        self.assertFalse(safebox_gui_state.default_user_settings()["session_report_enabled"])
+
+        q_exp, q_rej = safebox_gui_state.parse_quarantine_summary_counts(
+            [
+                "[BİLGİ] Karantina aktarımı tamamlandı: 3 dosya (4096 B, 0600/non-exec) -> /home/secretuser/SafeBox-Karantina/2026",
+                "[WATCHDOG] Karantina aktarımında 2 öğe reddedildi (symlink=1, hardlink=1).",
+            ]
+        )
+        self.assertEqual((q_exp, q_rej), (3, 2))
+
+        tracker = safebox_gui_state.SessionSecurityReportTracker(
+            safebox_version="2.7.3",
+            security_profile="strict",
+            sandbox_mode="rootfs",
+            configured_ram_mb=2048,
+            configured_cpu_cores=2,
+            mechanisms={
+                "seccomp": True,
+                "strict_seccomp": True,
+                "landlock": True,
+                "non_dumpable": True,
+                "disable_swap": True,
+                "identity_mask": True,
+                "quarantine_export": True,
+                "pids_max": 512,
+            },
+            open_permissions={
+                "network": False,
+                "audio": False,
+                "shared_folder": False,
+                "clipboard_mode": "off",
+                "experimental_writable_rootfs": False,
+                "experimental_sudo": False,
+            },
+            imported_count=2,
+            import_rejected_count=1,
+        )
+        tracker.record_telemetry_sample(
+            {
+                "running": True,
+                "cgroup_ok": True,
+                "no_new_privs": "1",
+                "seccomp_mode": "2",
+                "memory_usage_bytes": 256 * 1024 * 1024,
+            },
+            cpu_percent=12.5,
+        )
+        tracker.record_telemetry_sample(
+            {
+                "running": True,
+                "cgroup_ok": True,
+                "no_new_privs": "1",
+                "seccomp_mode": "2",
+                "memory_usage_bytes": 512 * 1024 * 1024,
+            },
+            cpu_percent=37.5,
+        )
+        tracker.record_watchdog_alert("pids_max", count=2)
+        tracker.record_watchdog_alert("untrusted_path_/home/secretuser/file.txt")  # ignored!
+
+        report = tracker.finalize(
+            shutdown_status="normal",
+            exit_code=0,
+            quarantine_exported_count=q_exp,
+            quarantine_rejected_count=q_rej,
+        )
+        self.assertEqual(report["security_profile"], "strict")
+        self.assertEqual(report["resource_summary"]["cpu_avg_percent"], 25.0)
+        self.assertEqual(report["resource_summary"]["cpu_peak_percent"], 37.5)
+        self.assertEqual(report["resource_summary"]["memory_avg_mib"], 384.0)
+        self.assertEqual(report["resource_summary"]["memory_peak_mib"], 512.0)
+        self.assertEqual(report["file_transfer_summary"]["imported_count"], 2)
+        self.assertEqual(report["file_transfer_summary"]["import_rejected_count"], 1)
+        self.assertEqual(report["file_transfer_summary"]["quarantine_exported_count"], 3)
+        self.assertEqual(report["file_transfer_summary"]["quarantine_rejected_count"], 2)
+        self.assertEqual(report["watchdog_alerts"]["total_count"], 2)
+        self.assertEqual(report["watchdog_alerts"]["by_type"], {"pids_max": 2})
+        self.assertEqual(report["session"]["shutdown_status"], "normal")
+        self.assertTrue(len(report["security_checks"]) >= 8)
+
+        serialized = json.dumps(report, ensure_ascii=False)
+        self.assertNotIn("/home/", serialized)
+        self.assertNotIn("secretuser", serialized)
+        self.assertNotIn("SafeBox-Karantina", serialized)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            json_path = os.path.join(tmp, "report.json")
+            ok_j, err_j = safebox_gui_state.export_session_report_json(report, json_path)
+            self.assertTrue(ok_j, err_j)
+            self.assertEqual(os.lstat(json_path).st_mode & 0o777, 0o600)
+            with open(json_path, encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            self.assertEqual(loaded["security_profile"], "strict")
+
+            pdf_path = os.path.join(tmp, "report.pdf")
+            ok_p, err_p = safebox_gui_state.export_session_report_pdf(
+                report, pdf_path, language="tr"
+            )
+            self.assertTrue(ok_p, err_p)
+            self.assertEqual(os.lstat(pdf_path).st_mode & 0o777, 0o600)
+            with open(pdf_path, "rb") as fh:
+                header = fh.read(5)
+            self.assertEqual(header, b"%PDF-")
 
 
 if __name__ == "__main__":
