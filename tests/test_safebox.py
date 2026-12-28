@@ -3692,5 +3692,215 @@ class TestAdvancedFileTransferAndReport(unittest.TestCase):
             self.assertEqual(header, b"%PDF-")
 
 
+class TestSupplyChainSignatureVerification(unittest.TestCase):
+    _TEST_PUBKEY = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
+
+    def test_default_pubkey_is_empty_and_readiness_is_honest(self):
+        self.assertEqual(safebox_gui.SAFEBOX_RELEASE_PUBKEY, "")
+        status, key, ms = safebox_gui.get_signature_verification_readiness()
+        self.assertEqual(status, "pubkey_unconfigured")
+        self.assertIsNone(key)
+        self.assertIsNone(ms)
+
+        status_missing, key2, ms2 = safebox_gui.get_signature_verification_readiness(
+            pubkey=self._TEST_PUBKEY, which=lambda _name: None
+        )
+        self.assertEqual(status_missing, "minisign_missing")
+        self.assertEqual(key2, self._TEST_PUBKEY)
+        self.assertIsNone(ms2)
+
+        status_ready, key3, ms3 = safebox_gui.get_signature_verification_readiness(
+            pubkey=self._TEST_PUBKEY, which=lambda _name: "/usr/bin/minisign"
+        )
+        self.assertEqual(status_ready, "ready")
+        self.assertEqual(key3, self._TEST_PUBKEY)
+        self.assertEqual(ms3, "/usr/bin/minisign")
+
+    def test_verify_minisign_signature_success_and_fail_closed_cases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sums_file = os.path.join(tmp, "SHA256SUMS.txt")
+            sig_file = os.path.join(tmp, "SHA256SUMS.txt.minisig")
+            sym_sig = os.path.join(tmp, "sym.minisig")
+            with open(sums_file, "wb") as f:
+                f.write(b"a" * 64 + b"  safebox_2.7.3-1_debian12_amd64.deb\n")
+            with open(sig_file, "wb") as f:
+                f.write(b"untrusted comment: test\nRWtestsignature\n")
+            os.symlink(sig_file, sym_sig)
+
+            # 1. Unconfigured key -> fail-closed
+            ok, code, _ = safebox_gui.verify_minisign_signature(
+                sums_file, sig_file, pubkey="", which=lambda _n: "/usr/bin/minisign"
+            )
+            self.assertFalse(ok)
+            self.assertEqual(code, "pubkey_unconfigured")
+
+            # 2. Missing minisign binary -> fail-closed
+            ok, code, _ = safebox_gui.verify_minisign_signature(
+                sums_file, sig_file, pubkey=self._TEST_PUBKEY, which=lambda _n: None
+            )
+            self.assertFalse(ok)
+            self.assertEqual(code, "minisign_missing")
+
+            # 3. Missing signature file or symlink -> fail-closed
+            ok, code, _ = safebox_gui.verify_minisign_signature(
+                sums_file,
+                os.path.join(tmp, "missing.minisig"),
+                pubkey=self._TEST_PUBKEY,
+                which=lambda _n: "/usr/bin/minisign",
+            )
+            self.assertFalse(ok)
+            self.assertEqual(code, "sig_missing")
+
+            ok, code, _ = safebox_gui.verify_minisign_signature(
+                sums_file,
+                sym_sig,
+                pubkey=self._TEST_PUBKEY,
+                which=lambda _n: "/usr/bin/minisign",
+            )
+            self.assertFalse(ok)
+            self.assertEqual(code, "sig_missing")
+
+            # 4. Invalid signature (minisign exit != 0) -> fail-closed
+            def fake_fail_runner(cmd, **_kwargs):
+                self.assertEqual(cmd[0], "/usr/bin/minisign")
+                return subprocess.CompletedProcess(cmd, 1, "", "Signature verification failed")
+
+            ok, code, detail = safebox_gui.verify_minisign_signature(
+                sums_file,
+                sig_file,
+                pubkey=self._TEST_PUBKEY,
+                which=lambda _n: "/usr/bin/minisign",
+                runner=fake_fail_runner,
+            )
+            self.assertFalse(ok)
+            self.assertEqual(code, "invalid_signature")
+            self.assertIn("Signature verification failed", detail)
+
+            # 5. Valid signature (minisign exit == 0) -> verified
+            seen_cmds = []
+
+            def fake_ok_runner(cmd, **_kwargs):
+                seen_cmds.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "Signature and comment signature verified", "")
+
+            ok, code, _ = safebox_gui.verify_minisign_signature(
+                sums_file,
+                sig_file,
+                pubkey=self._TEST_PUBKEY,
+                which=lambda _n: "/usr/bin/minisign",
+                runner=fake_ok_runner,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(code, "verified")
+            self.assertEqual(
+                seen_cmds[0],
+                ["/usr/bin/minisign", "-V", "-P", self._TEST_PUBKEY, "-m", sums_file, "-x", sig_file],
+            )
+
+    def test_deb_updater_fail_closed_on_missing_minisign_missing_sig_and_bad_sig(self):
+        import hashlib
+        from unittest import mock
+
+        gui = safebox_gui.SafeBoxGUI.__new__(safebox_gui.SafeBoxGUI)
+        deb_name = "safebox_2.7.4-1_debian12_amd64.deb"
+        deb_bytes = b"fake-deb-payload"
+        deb_sha = hashlib.sha256(deb_bytes).hexdigest()
+        sums_bytes = f"{deb_sha}  {deb_name}\n".encode("utf-8")
+        sig_bytes = b"untrusted comment: sig\nRWfake\n"
+        base_url = "https://github.com/winexee/safebox/releases/download/v2.7.4"
+        assets_with_sig = {
+            deb_name: f"{base_url}/{deb_name}",
+            "SHA256SUMS.txt": f"{base_url}/SHA256SUMS.txt",
+            "SHA256SUMS.txt.minisig": f"{base_url}/SHA256SUMS.txt.minisig",
+        }
+        assets_without_sig = {
+            deb_name: f"{base_url}/{deb_name}",
+            "SHA256SUMS.txt": f"{base_url}/SHA256SUMS.txt",
+        }
+
+        def fake_download(url, dest_path, _max_bytes):
+            if url.endswith(".minisig"):
+                data = sig_bytes
+            elif url.endswith("SHA256SUMS.txt"):
+                data = sums_bytes
+            else:
+                data = deb_bytes
+            with open(dest_path, "wb") as fh:
+                fh.write(data)
+
+        # Case A: Pubkey configured + minisign missing -> fails before pkexec
+        with (
+            mock.patch.object(safebox_gui, "SAFEBOX_RELEASE_PUBKEY", self._TEST_PUBKEY),
+            mock.patch.object(safebox_gui, "fetch_latest_release_manifest", return_value=("2.7.4", assets_with_sig, None)),
+            mock.patch.object(safebox_gui.shutil, "which", side_effect=lambda name: "/usr/bin/pkexec" if name == "pkexec" else None),
+            mock.patch.object(safebox_gui.subprocess, "run") as mock_run,
+        ):
+            ok, msg = gui._execute_verified_deb_update("debian12", "2.7.4", "tr")
+            self.assertFalse(ok)
+            self.assertIn("minisign", msg)
+            mock_run.assert_not_called()
+
+        # Case B: Pubkey configured + minisign present + SHA256SUMS.txt.minisig missing -> fail-closed
+        with (
+            mock.patch.object(safebox_gui, "SAFEBOX_RELEASE_PUBKEY", self._TEST_PUBKEY),
+            mock.patch.object(safebox_gui, "fetch_latest_release_manifest", return_value=("2.7.4", assets_without_sig, None)),
+            mock.patch.object(safebox_gui.shutil, "which", return_value="/usr/bin/tool"),
+            mock.patch.object(safebox_gui.subprocess, "run") as mock_run,
+        ):
+            ok, msg = gui._execute_verified_deb_update("debian12", "2.7.4", "en")
+            self.assertFalse(ok)
+            self.assertIn("SHA256SUMS.txt.minisig", msg)
+            mock_run.assert_not_called()
+
+        # Case C: Pubkey configured + invalid signature -> fail-closed, pkexec NEVER runs
+        with (
+            mock.patch.object(safebox_gui, "SAFEBOX_RELEASE_PUBKEY", self._TEST_PUBKEY),
+            mock.patch.object(safebox_gui, "fetch_latest_release_manifest", return_value=("2.7.4", assets_with_sig, None)),
+            mock.patch.object(safebox_gui, "_download_bounded_url", side_effect=fake_download),
+            mock.patch.object(safebox_gui, "verify_minisign_signature", return_value=(False, "invalid_signature", "bad sig")),
+            mock.patch.object(safebox_gui.shutil, "which", return_value="/usr/bin/tool"),
+            mock.patch.object(safebox_gui.subprocess, "run") as mock_run,
+        ):
+            ok, msg = gui._execute_verified_deb_update("debian12", "2.7.4", "en")
+            self.assertFalse(ok)
+            self.assertIn("Ed25519", msg)
+            mock_run.assert_not_called()
+
+        # Case D: Pubkey configured + valid signature + valid SHA-256 -> succeeds with signed message
+        with (
+            mock.patch.object(safebox_gui, "SAFEBOX_RELEASE_PUBKEY", self._TEST_PUBKEY),
+            mock.patch.object(safebox_gui, "fetch_latest_release_manifest", return_value=("2.7.4", assets_with_sig, None)),
+            mock.patch.object(safebox_gui, "_download_bounded_url", side_effect=fake_download),
+            mock.patch.object(safebox_gui, "verify_minisign_signature", return_value=(True, "verified", "")),
+            mock.patch.object(safebox_gui.shutil, "which", return_value="/usr/bin/tool"),
+            mock.patch.object(safebox_gui.subprocess, "run", return_value=subprocess.CompletedProcess(["pkexec"], 0, "", "")) as mock_run,
+        ):
+            ok, msg = gui._execute_verified_deb_update("debian12", "2.7.4", "en")
+            self.assertTrue(ok, msg)
+            self.assertIn("Ed25519 signature verified", msg)
+            mock_run.assert_called_once()
+
+    def test_workflows_and_supply_chain_doc_present(self):
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "release.yml"), encoding="utf-8") as fh:
+            rel_txt = fh.read()
+        self.assertIn("safebox-sbom.cdx.json", rel_txt)
+        self.assertIn("SHA256SUMS.txt.minisig", rel_txt)
+        self.assertIn("MINISIGN_SECRET_KEY", rel_txt)
+        self.assertIn("attest-build-provenance", rel_txt)
+
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"), encoding="utf-8") as fh:
+            ci_txt = fh.read()
+        self.assertIn("supply-chain-audit", ci_txt)
+        self.assertIn("cargo audit", ci_txt)
+
+        doc_path = os.path.join(REPO_ROOT, "docs", "SUPPLY_CHAIN.md")
+        self.assertTrue(os.path.isfile(doc_path))
+        with open(doc_path, encoding="utf-8") as fh:
+            doc_txt = fh.read()
+        self.assertIn("minisign -G", doc_txt)
+        self.assertIn("MINISIGN_SECRET_KEY", doc_txt)
+        self.assertIn("SAFEBOX_RELEASE_PUBKEY", doc_txt)
+
+
 if __name__ == "__main__":
     unittest.main()

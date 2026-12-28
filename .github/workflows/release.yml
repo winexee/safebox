@@ -415,17 +415,86 @@ jobs:
           ! grep -q "SKIP" dist/PKGBUILD
           echo "Verified dist/PKGBUILD sha256sums for ${TAG}: ${expected_tar_sha}"
           cargo metadata --no-deps --offline --locked --format-version 1 > dist/cargo-metadata.json
+          python3 - "${VER}" dist/cargo-metadata.json dist/safebox-sbom.cdx.json <<'PY'
+          import datetime, json, sys, uuid
+
+          ver, meta_path, sbom_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(meta_path, encoding="utf-8") as fh:
+              meta = json.load(fh)
+          components = []
+          for pkg in meta.get("packages", []):
+              name = pkg.get("name", "")
+              version = pkg.get("version", ver)
+              comp = {
+                  "type": "application",
+                  "name": name,
+                  "version": version,
+                  "purl": f"pkg:cargo/{name}@{version}",
+              }
+              lic = pkg.get("license")
+              if lic:
+                  comp["licenses"] = [{"license": {"id": lic}}]
+              components.append(comp)
+          sbom = {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.5",
+              "serialNumber": f"urn:uuid:{uuid.uuid4()}",
+              "version": 1,
+              "metadata": {
+                  "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "component": {
+                      "type": "application",
+                      "name": "safebox",
+                      "version": ver,
+                      "licenses": [{"license": {"id": "MIT"}}],
+                  },
+              },
+              "components": components,
+          }
+          with open(sbom_path, "w", encoding="utf-8") as out:
+              json.dump(sbom, out, indent=2)
+              out.write("\n")
+          PY
+          test -s dist/safebox-sbom.cdx.json
           ls -lh dist/
           (
             cd dist
             sha256sum safebox* PKGBUILD > SHA256SUMS.txt
+            grep -qF "safebox-sbom.cdx.json" SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
           )
 
-      - name: Attest Debian package build provenance
+      - name: Sign SHA256SUMS.txt with minisign (optional secret)
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_SECRET_KEY_PASSWORD: ${{ secrets.MINISIGN_SECRET_KEY_PASSWORD }}
+        run: |
+          if [ -z "${MINISIGN_SECRET_KEY:-}" ]; then
+            echo "MINISIGN_SECRET_KEY secret is not configured; skipping SHA256SUMS.txt.minisig generation."
+            exit 0
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+          key_file="$(mktemp /tmp/safebox-minisign.XXXXXX.key)"
+          trap 'rm -f "$key_file"' EXIT
+          chmod 600 "$key_file"
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key_file"
+          if [ -n "${MINISIGN_SECRET_KEY_PASSWORD:-}" ]; then
+            printf '%s\n' "$MINISIGN_SECRET_KEY_PASSWORD" | minisign -S -s "$key_file" -m dist/SHA256SUMS.txt -x dist/SHA256SUMS.txt.minisig
+          else
+            printf '\n' | minisign -S -s "$key_file" -m dist/SHA256SUMS.txt -x dist/SHA256SUMS.txt.minisig
+          fi
+          test -s dist/SHA256SUMS.txt.minisig
+          echo "Generated dist/SHA256SUMS.txt.minisig"
+
+      - name: Attest release build provenance
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
-          subject-path: dist/safebox_latest_amd64.deb
+          subject-path: |
+            dist/safebox_*.deb
+            dist/safebox-*.pkg.tar.zst
+            dist/SHA256SUMS.txt
+            dist/safebox-sbom.cdx.json
 
       - name: Publish atomic Latest release to GitHub
         env:

@@ -284,9 +284,15 @@ _UPDATE_CHECK_TIMEOUT_SECONDS = 5
 _UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 120
 _MAX_UPDATE_RESPONSE_BYTES = 512 * 1024
 _MAX_SHA256SUMS_BYTES = 256 * 1024
+_MAX_MINISIG_BYTES = 16 * 1024
 _MAX_DEB_DOWNLOAD_BYTES = 900 * 1024 * 1024
 _SEMVER_RE = re.compile(r"^[vV]?(\d+(?:\.\d+)*)")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+# Trusted developer Ed25519 release public key (minisign format: "RW...").
+# Intentionally empty until the project maintainer generates and publishes the
+# official release keypair (see docs/SUPPLY_CHAIN.md). Never embed a fake key.
+SAFEBOX_RELEASE_PUBKEY = ""
+_MINISIGN_PUBKEY_RE = re.compile(r"^RW[A-Za-z0-9+/]{50,64}={0,2}$")
 
 
 def parse_version_tuple(version_str):
@@ -533,6 +539,83 @@ def verify_file_sha256(file_path, expected_hex):
                 break
             hasher.update(chunk)
     return hmac.compare_digest(hasher.hexdigest().lower(), expected_hex.strip().lower())
+
+
+def get_trusted_release_pubkey(override=None):
+    """Return a validated minisign Ed25519 public key or None when unconfigured."""
+    raw = SAFEBOX_RELEASE_PUBKEY if override is None else override
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or not _MINISIGN_PUBKEY_RE.match(cleaned):
+        return None
+    return cleaned
+
+
+def get_signature_verification_readiness(pubkey=None, which=None):
+    """Return (status_code, valid_pubkey, minisign_path) for Ed25519 verification."""
+    key = get_trusted_release_pubkey(pubkey)
+    if not key:
+        return "pubkey_unconfigured", None, None
+    which_fn = shutil.which if which is None else which
+    minisign_bin = which_fn("minisign") if callable(which_fn) else None
+    if not minisign_bin:
+        return "minisign_missing", key, None
+    return "ready", key, minisign_bin
+
+
+def verify_minisign_signature(
+    file_path,
+    sig_path,
+    *,
+    pubkey=None,
+    which=None,
+    runner=None,
+):
+    """Verify a minisign Ed25519 signature fail-closed using shell=False.
+
+    Returns `(ok: bool, status_code: str, detail: str)`.
+    """
+    readiness, key, minisign_bin = get_signature_verification_readiness(
+        pubkey=pubkey, which=which
+    )
+    if readiness != "ready":
+        return False, readiness, readiness
+    if not file_path or not sig_path:
+        return False, "sig_missing", "missing file or signature path"
+    try:
+        sig_st = os.lstat(sig_path)
+        if stat.S_ISLNK(sig_st.st_mode) or not stat.S_ISREG(sig_st.st_mode):
+            return False, "sig_missing", "signature is not a regular file"
+        if sig_st.st_size <= 0 or sig_st.st_size > _MAX_MINISIG_BYTES:
+            return False, "invalid_signature", "signature size out of bounds"
+        file_st = os.lstat(file_path)
+        if stat.S_ISLNK(file_st.st_mode) or not stat.S_ISREG(file_st.st_mode):
+            return False, "invalid_signature", "target is not a regular file"
+    except OSError as exc:
+        return False, "sig_missing", safe_display_text(exc, max_chars=160)
+
+    run_fn = subprocess.run if runner is None else runner
+    try:
+        res = run_fn(
+            [minisign_bin, "-V", "-P", key, "-m", file_path, "-x", sig_path],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, "invalid_signature", safe_display_text(exc, max_chars=200)
+
+    if getattr(res, "returncode", 1) == 0:
+        return True, "verified", ""
+    detail = safe_display_text(
+        ((getattr(res, "stderr", "") or "") + " " + (getattr(res, "stdout", "") or "")).strip()
+        or f"exit code {getattr(res, 'returncode', 1)}",
+        max_chars=200,
+    )
+    return False, "invalid_signature", detail
 
 
 def fetch_latest_release_manifest(timeout=15):
@@ -2527,6 +2610,12 @@ class SafeBoxGUI:
 
         self.about_version_row.add_suffix(about_btn_box)
         self.about_updates_group.add(self.about_version_row)
+
+        self.about_integrity_row = self.Adw.ActionRow()
+        if hasattr(self.about_integrity_row, "set_use_markup"):
+            self.about_integrity_row.set_use_markup(False)
+        self._bind(self.about_integrity_row, "set_title", "update_integrity_row_title")
+        self.about_updates_group.add(self.about_integrity_row)
         self._sync_update_status_widgets()
 
         # Links card
@@ -4454,6 +4543,13 @@ class SafeBoxGUI:
             about_badge.set_text(short_status_text)
             self._apply_update_status_css(about_badge, effective_status)
 
+        integrity_row = getattr(self, "about_integrity_row", None)
+        if integrity_row is not None:
+            sig_readiness, _pk, _ms = get_signature_verification_readiness()
+            integrity_row.set_subtitle(
+                translate(self.language, f"update_integrity_status_{sig_readiness}")
+            )
+
         check_btn = getattr(self, "btn_check_updates", None)
         if check_btn is not None:
             check_btn.set_sensitive(not checking and not installing)
@@ -4643,11 +4739,16 @@ class SafeBoxGUI:
         title = translate(self.language, "update_confirm_title", latest=latest)
         if install_kind == "deb":
             expected_asset = f"safebox_{latest}-1_{deb_target}_amd64.deb"
+            sig_readiness, _pk, _ms = get_signature_verification_readiness()
+            sig_status = translate(
+                self.language, f"update_integrity_status_{sig_readiness}"
+            )
             body = translate(
                 self.language,
                 "update_confirm_deb",
                 target=deb_target,
                 asset=expected_asset,
+                sig_status=sig_status,
             )
         else:
             body = translate(
@@ -4739,6 +4840,11 @@ class SafeBoxGUI:
             )
         deb_name = f"safebox_{rel_ver}-1_{deb_target}_amd64.deb"
         sums_name = "SHA256SUMS.txt"
+        sig_name = "SHA256SUMS.txt.minisig"
+        sig_readiness, pubkey, _minisign_bin = get_signature_verification_readiness()
+        if sig_readiness == "minisign_missing":
+            return False, translate(lang, "update_err_minisign_missing")
+
         deb_url = assets.get(deb_name)
         if not deb_url:
             return False, translate(
@@ -4749,7 +4855,16 @@ class SafeBoxGUI:
             return False, translate(
                 lang, "update_err_asset_missing", latest=rel_ver, name=sums_name
             )
-        for candidate_url in (sums_url, deb_url):
+        sig_url = assets.get(sig_name) if sig_readiness == "ready" else None
+        if sig_readiness == "ready" and not sig_url:
+            return False, translate(
+                lang, "update_err_sig_missing", latest=rel_ver
+            )
+
+        urls_to_check = [sums_url, deb_url]
+        if sig_url:
+            urls_to_check.append(sig_url)
+        for candidate_url in urls_to_check:
             if not is_trusted_github_release_asset_url(candidate_url):
                 return False, translate(
                     lang,
@@ -4764,6 +4879,7 @@ class SafeBoxGUI:
         with tempfile.TemporaryDirectory(prefix="safebox-update-") as tmp_dir:
             os.chmod(tmp_dir, 0o700)
             sums_path = os.path.join(tmp_dir, sums_name)
+            sig_path = os.path.join(tmp_dir, sig_name)
             deb_path = os.path.join(tmp_dir, deb_name)
             try:
                 _download_bounded_url(sums_url, sums_path, _MAX_SHA256SUMS_BYTES)
@@ -4774,6 +4890,28 @@ class SafeBoxGUI:
                     name=sums_name,
                     detail=safe_display_text(exc, max_chars=240),
                 )
+
+            signature_verified = False
+            if sig_readiness == "ready":
+                try:
+                    _download_bounded_url(sig_url, sig_path, _MAX_MINISIG_BYTES)
+                except Exception as exc:
+                    return False, translate(
+                        lang,
+                        "update_err_download",
+                        name=sig_name,
+                        detail=safe_display_text(exc, max_chars=240),
+                    )
+                sig_ok, _sig_code, sig_detail = verify_minisign_signature(
+                    sums_path, sig_path, pubkey=pubkey
+                )
+                if not sig_ok:
+                    return False, translate(
+                        lang,
+                        "update_err_sig_invalid",
+                        detail=sig_detail or translate(lang, "unknown_error"),
+                    )
+                signature_verified = True
             try:
                 with open(sums_path, "r", encoding="utf-8", errors="replace") as sf:
                     sums_text = sf.read(_MAX_SHA256SUMS_BYTES)
@@ -4826,7 +4964,12 @@ class SafeBoxGUI:
                 )
 
             if res.returncode == 0:
-                return True, translate(lang, "update_result_ok_body")
+                ok_key = (
+                    "update_result_ok_body_signed"
+                    if signature_verified
+                    else "update_result_ok_body_sha_only"
+                )
+                return True, translate(lang, ok_key)
             combined_out = safe_display_text(
                 ((res.stderr or "") + "\n" + (res.stdout or "")).strip(),
                 max_chars=400,

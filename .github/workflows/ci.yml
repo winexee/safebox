@@ -708,3 +708,34 @@ jobs:
             echo "### Snap Manifest Validation — Status: \`${JOB_STATUS}\` (STATIC ONLY)"
             echo "- Full \`snapcraft pack\` and Snap Store \`classic\` runtime verification: **NOT RUN** (requires Snapcraft/LXD and Store \`classic\` approval)."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  supply-chain-audit:
+    name: Supply-Chain Dependency Audit (cargo audit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Verify locked Cargo metadata
+        run: cargo metadata --locked --format-version 1 >/dev/null
+
+      - name: Install and run cargo-audit
+        run: |
+          if ! command -v cargo-audit >/dev/null 2>&1; then
+            cargo install --locked cargo-audit
+          fi
+          cargo audit
+
+      - name: Write supply-chain audit summary
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "### Supply-Chain Dependency Audit — Status: \`${JOB_STATUS}\`"
+            echo "- Verified \`Cargo.lock\` metadata and ran \`cargo audit\` against RustSec advisories."
+          } >> "$GITHUB_STEP_SUMMARY"

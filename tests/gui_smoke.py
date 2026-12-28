@@ -197,6 +197,10 @@ def main():
                 assert gui.about_updates_group.get_title() == "Sürüm ve Güncelleme"
                 assert gui.about_version_row.get_title() == "Sürüm"
                 assert not gui.about_version_row.get_use_markup()
+                assert gui.about_integrity_row is not None
+                assert not gui.about_integrity_row.get_use_markup()
+                assert "SHA-256" in (gui.about_integrity_row.get_subtitle() or "")
+                assert "imza doğrulandı" not in (gui.about_integrity_row.get_subtitle() or "").lower()
                 assert gui.btn_check_updates.get_label() == "Güncellemeleri Kontrol Et"
                 assert gui.btn_apply_update.get_label() == "Güncelle"
                 assert not gui.btn_apply_update.get_visible()
