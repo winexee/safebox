@@ -112,6 +112,15 @@ pub struct SandboxConfig {
     pub non_dumpable: bool,
 }
 
+impl SandboxConfig {
+    /// Returns `true` when the guest RootFS must be mounted with an ephemeral
+    /// writable OverlayFS layer — either explicitly (`--experimental-writable`)
+    /// or implicitly when guest root / sudo mode (`--experimental-sudo`) is active.
+    pub fn effective_writable_rootfs(&self) -> bool {
+        self.mode == SandboxMode::Rootfs && (self.experimental_writable || self.experimental_sudo)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubIdRange {
     pub start: u32,

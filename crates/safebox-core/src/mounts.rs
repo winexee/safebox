@@ -468,18 +468,33 @@ pub(crate) fn build_bwrap_args_with_options(
         guest_hostname.to_string(),
     ]);
 
+    let effective_writable = cfg.effective_writable_rootfs();
+
     if features.multi_uid {
         for cap in [
             "CAP_DAC_OVERRIDE",
+            "CAP_DAC_READ_SEARCH",
             "CAP_FOWNER",
             "CAP_CHOWN",
             "CAP_SETUID",
             "CAP_SETGID",
             "CAP_FSETID",
+            "CAP_KILL",
         ] {
             args.extend(["--cap-add".into(), cap.into()]);
         }
-    } else if cfg.experimental_writable || cfg.experimental_sudo {
+    } else if cfg.experimental_sudo {
+        for cap in [
+            "CAP_DAC_OVERRIDE",
+            "CAP_DAC_READ_SEARCH",
+            "CAP_FOWNER",
+            "CAP_CHOWN",
+            "CAP_FSETID",
+            "CAP_KILL",
+        ] {
+            args.extend(["--cap-add".into(), cap.into()]);
+        }
+    } else if cfg.experimental_writable {
         for cap in ["CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_CHOWN"] {
             args.extend(["--cap-add".into(), cap.into()]);
         }
@@ -509,7 +524,7 @@ pub(crate) fn build_bwrap_args_with_options(
                 &cfg.rootfs.join("var/lib/dbus/machine-id"),
                 "/var/lib/dbus/machine-id",
             )?;
-            if cfg.experimental_writable {
+            if effective_writable {
                 if !fuse_overlay_binds.is_empty() {
                     // Fallback engine for older bwrap without --overlay-src:
                     // bind rootfs read-only and layer host-mounted fuse-overlayfs merged dirs on top.
@@ -542,7 +557,7 @@ pub(crate) fn build_bwrap_args_with_options(
             }
             // In multi-UID writable mode, keep the RootFS's own /etc/{passwd,group,shadow}
             // writable on the overlay so apt/dpkg/adduser can use system accounts (_apt, etc.).
-            let guest_etc_files: &[&str] = if features.multi_uid && cfg.experimental_writable {
+            let guest_etc_files: &[&str] = if features.multi_uid && effective_writable {
                 &["nsswitch.conf", "hostname", "hosts"]
             } else {
                 &[
@@ -682,7 +697,7 @@ pub(crate) fn build_bwrap_args_with_options(
         "--dir".into(),
         "/tmp/.X11-unix".into(),
     ]);
-    if cfg.experimental_writable {
+    if effective_writable {
         args.extend([
             "--dir".into(),
             "/var/tmp".into(),
@@ -729,6 +744,11 @@ pub(crate) fn build_bwrap_args_with_options(
             "/run/safebox/utc.tzif",
         );
     }
+    let guest_user = if cfg.experimental_sudo {
+        "root"
+    } else {
+        "safebox"
+    };
     args.extend([
         "--dir".into(),
         "/home/safebox/.local/bin".into(),
@@ -737,10 +757,10 @@ pub(crate) fn build_bwrap_args_with_options(
         "/home/safebox".into(),
         "--setenv".into(),
         "USER".into(),
-        "safebox".into(),
+        guest_user.into(),
         "--setenv".into(),
         "LOGNAME".into(),
-        "safebox".into(),
+        guest_user.into(),
         "--setenv".into(),
         "DISPLAY".into(),
         disp.to_string(),
@@ -762,7 +782,7 @@ pub(crate) fn build_bwrap_args_with_options(
         "--chdir".into(),
         "/home/safebox".into(),
     ]);
-    if cfg.experimental_writable {
+    if effective_writable {
         args.extend([
             "--setenv".into(),
             "SAFEBOX_WRITABLE_ROOTFS".into(),
@@ -2012,15 +2032,49 @@ mod tests {
 
         let mut sudo_cfg = default_cfg;
         sudo_cfg.experimental_sudo = true;
+        sudo_cfg.import_files = vec![PathBuf::from("/tmp/sample-import.txt")];
         let sudo_args = build_bwrap_args(&sudo_cfg, &paths, ":10", &mut log).unwrap();
         assert!(sudo_args.windows(2).any(|w| w == ["--uid", "0"]));
         assert!(sudo_args.windows(2).any(|w| w == ["--gid", "0"]));
+        assert!(sudo_args.windows(2).any(|w| w == ["--cap-drop", "ALL"]));
+        for cap in [
+            "CAP_DAC_OVERRIDE",
+            "CAP_DAC_READ_SEARCH",
+            "CAP_FOWNER",
+            "CAP_CHOWN",
+            "CAP_FSETID",
+            "CAP_KILL",
+        ] {
+            assert!(
+                sudo_args.windows(2).any(|w| w == ["--cap-add", cap]),
+                "missing guest-root cap {cap}"
+            );
+        }
         assert!(sudo_args
             .windows(2)
-            .any(|w| w == ["--cap-add", "CAP_DAC_OVERRIDE"]));
+            .any(|w| w == ["--overlay-src", sudo_cfg.rootfs.to_str().unwrap()]));
+        assert!(sudo_args.contains(&"--overlay".to_string()));
+        assert!(!sudo_args.windows(2).any(|w| w == ["--tmpfs", "/var"]));
+        assert!(sudo_args
+            .windows(3)
+            .any(|w| w == ["--setenv", "SAFEBOX_WRITABLE_ROOTFS", "1"]));
+        assert!(sudo_args
+            .windows(3)
+            .any(|w| w == ["--setenv", "SAFEBOX_EXPERIMENTAL_SUDO", "1"]));
+        assert!(sudo_args
+            .windows(3)
+            .any(|w| w == ["--setenv", "USER", "root"]));
+        assert!(sudo_args
+            .windows(3)
+            .any(|w| w == ["--setenv", "LOGNAME", "root"]));
         assert!(sudo_args
             .windows(3)
             .any(|w| w == ["--setenv", "SHELL", "/bin/bash"]));
+        // Host-imported files stay strictly read-only even in guest root mode.
+        assert!(sudo_args.windows(3).any(|w| {
+            w[0] == "--ro-bind" && w[2] == "/home/safebox/Imported/sample-import.txt"
+        }));
+        assert!(sudo_args.windows(2).any(|w| w == ["--seccomp", "7"]));
 
         sudo_cfg.mode = SandboxMode::Host;
         assert!(build_bwrap_args(&sudo_cfg, &paths, ":10", &mut log).is_err());

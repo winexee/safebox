@@ -1663,7 +1663,7 @@ class SafeBoxGUI:
         Gtk = self.Gtk
         page = self._page_box()
 
-        # Top row: left title + subtitle + status dot/text, right primary Start/Stop button
+        # Top row: left title + subtitle + status dot/text, right optional RootFS install action
         top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
         top_left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         top_left.set_hexpand(True)
@@ -1699,13 +1699,6 @@ class SafeBoxGUI:
         self.btn_install_rootfs.set_valign(Gtk.Align.CENTER)
         self.btn_install_rootfs.connect("clicked", self._start_rootfs_install)
         top_actions.append(self.btn_install_rootfs)
-
-        self.btn_start = Gtk.Button()
-        self._bind(self.btn_start, "set_label", "start")
-        self.btn_start.add_css_class("suggested-action")
-        self.btn_start.set_valign(Gtk.Align.CENTER)
-        self.btn_start.connect("clicked", self._on_primary_action_clicked)
-        top_actions.append(self.btn_start)
         top_row.append(top_actions)
         page.append(top_row)
 
@@ -1739,6 +1732,11 @@ class SafeBoxGUI:
         status_text_box.append(self.host_mode_notice)
         status_card.append(status_text_box)
 
+        self.overview_status_actions = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL, spacing=8
+        )
+        self.overview_status_actions.set_valign(Gtk.Align.CENTER)
+
         self.btn_overview_diagnostics = Gtk.Button()
         self._bind_ui(
             self.btn_overview_diagnostics, "set_label", "overview_diagnostics_btn"
@@ -1748,7 +1746,16 @@ class SafeBoxGUI:
         self.btn_overview_diagnostics.connect(
             "clicked", self._on_overview_diagnostics_clicked
         )
-        status_card.append(self.btn_overview_diagnostics)
+        self.overview_status_actions.append(self.btn_overview_diagnostics)
+
+        self.btn_start = Gtk.Button()
+        self._bind(self.btn_start, "set_label", "start")
+        self.btn_start.add_css_class("suggested-action")
+        self.btn_start.set_valign(Gtk.Align.CENTER)
+        self.btn_start.connect("clicked", self._on_primary_action_clicked)
+        self.overview_status_actions.append(self.btn_start)
+
+        status_card.append(self.overview_status_actions)
         page.append(status_card)
 
         # 4 strictly read-only summary rows in one grouped white card

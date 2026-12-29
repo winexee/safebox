@@ -135,6 +135,9 @@ def main():
                 assert Adw.StyleManager.get_default().get_color_scheme() == Adw.ColorScheme.DEFAULT
                 assert gui.language == "tr"
                 assert gui.btn_start.get_label() == safebox_gui_state.translate("tr", "start")
+                assert gui.btn_start.get_parent() is gui.overview_status_actions
+                assert gui.btn_overview_diagnostics.get_parent() is gui.overview_status_actions
+                assert gui.btn_overview_diagnostics.get_next_sibling() is gui.btn_start
                 assert gui.window_title.get_subtitle() == safebox_gui_state.translate("tr", "subtitle")
 
                 def find_label_with_text(widget, expected_text):

@@ -1357,32 +1357,6 @@ fn xephyr_supports_flag(xephyr_bin: &Path, flag: &str) -> bool {
     xephyr_supports_flag_with_timeout(xephyr_bin, flag, Duration::from_secs(2))
 }
 
-const XEPHYR_WM_CLASS_NAME: &str = "SafeBoxWorkspace";
-
-fn xephyr_window_title_for_locale(disp: &str, locale: Option<&str>) -> String {
-    let is_turkish = locale
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_none_or(|raw| {
-            let lower = raw.to_ascii_lowercase();
-            lower == "tr" || lower.starts_with("tr_") || lower.starts_with("tr-")
-        });
-    if is_turkish {
-        format!("SafeBox Güvenli Çalışma Alanı ({disp})")
-    } else {
-        format!("SafeBox Secure Workspace ({disp})")
-    }
-}
-
-fn resolve_xephyr_window_title(disp: &str) -> String {
-    let locale = env::var("SAFEBOX_LANG")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| env::var("LC_ALL").ok().filter(|v| !v.trim().is_empty()))
-        .or_else(|| env::var("LANG").ok().filter(|v| !v.trim().is_empty()));
-    xephyr_window_title_for_locale(disp, locale.as_deref())
-}
-
 fn build_xephyr_args_with_options(
     disp: &str,
     xauthority: &Path,
@@ -1412,7 +1386,7 @@ fn build_xephyr_args_with_options(
     }
     if name_supported {
         args.push("-name".to_string());
-        args.push(XEPHYR_WM_CLASS_NAME.to_string());
+        args.push(display::XEPHYR_WM_CLASS_NAME.to_string());
     }
     args.extend([
         "-title".to_string(),
@@ -1431,7 +1405,7 @@ fn build_xephyr_args(
     fullscreen: bool,
     resizeable_supported: bool,
 ) -> Vec<String> {
-    let title = xephyr_window_title_for_locale(disp, Some("tr_TR.UTF-8"));
+    let title = display::xephyr_ascii_fallback_title(disp);
     build_xephyr_args_with_options(
         disp,
         xauthority,
@@ -1461,7 +1435,8 @@ fn launch_and_wait_xephyr(
         xephyr_supports_flag(&xephyr_bin, "-resizeable")
     };
     let name_supported = xephyr_supports_flag(&xephyr_bin, "-name");
-    let window_title = resolve_xephyr_window_title(disp);
+    let ascii_fallback_title = display::xephyr_ascii_fallback_title(disp);
+    let utf8_window_title = display::resolve_xephyr_utf8_window_title(disp);
     if fullscreen {
         guard.log_line("[BİLGİ] Xephyr tam ekran (-fullscreen) modunda başlatılıyor.");
     } else if !resizeable_supported {
@@ -1477,7 +1452,7 @@ fn launch_and_wait_xephyr(
         fullscreen,
         resizeable_supported,
         name_supported,
-        &window_title,
+        &ascii_fallback_title,
     ));
 
     if let Some(log_file) = guard.log.as_ref().and_then(EngineLog::try_clone_file) {
@@ -1558,11 +1533,20 @@ fn launch_and_wait_xephyr(
         thread::sleep(Duration::from_millis(50));
     }
 
+    let xephyr_pid = child.id();
     guard.xephyr = Some(child);
     if !ready {
         guard.log_line(&format!(
             "[HATA] Xephyr {disp} için {} soketi zaman aşımında oluşturulmadı.",
             sock_path.display()
+        ));
+    } else if display::apply_xephyr_utf8_window_title(
+        xephyr_pid,
+        &ascii_fallback_title,
+        &utf8_window_title,
+    ) {
+        guard.log_line(&format!(
+            "[BİLGİ] Xephyr pencere başlığı UTF-8 (_NET_WM_NAME) olarak ayarlandı: {utf8_window_title}"
         ));
     }
     ready
@@ -1787,8 +1771,9 @@ fn prepare_overlay_dirs(overlay_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-const FUSE_OVERLAY_CANDIDATE_DIRS: &[&str] =
-    &["etc", "usr", "var", "opt", "bin", "sbin", "lib", "lib64"];
+const FUSE_OVERLAY_CANDIDATE_DIRS: &[&str] = &[
+    "etc", "usr", "var", "opt", "root", "bin", "sbin", "lib", "lib64",
+];
 
 /// Returns real (non-symlink) directories inside `rootfs` to expose via `fuse-overlayfs`.
 /// Symlinks such as `/bin -> usr/bin` or `/lib -> usr/lib` are intentionally skipped so they
@@ -2483,12 +2468,17 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
     }
 
     let mut fuse_overlay_binds: Vec<(PathBuf, String)> = Vec::new();
-    if cfg.experimental_writable {
+    if cfg.effective_writable_rootfs() {
         if cfg.mode != SandboxMode::Rootfs {
             guard.log_line(
                 "[HATA] Deneysel yazılabilir sistem katmanı yalnızca Tam İzole RootFS modunda kullanılabilir.",
             );
             return sys::EXIT_INVALID_ARGS;
+        }
+        if cfg.experimental_sudo && !cfg.experimental_writable {
+            guard.log_line(
+                "[BİLGİ] Sanal alan içi tam yetki (guest root / sudo) için geçici yazılabilir sistem katmanı (OverlayFS) otomatik etkinleştirildi.",
+            );
         }
         if bwrap_supports_overlay(&bwrap_bin) {
             if let Err(err) = prepare_overlay_dirs(&paths.overlay_dir) {
@@ -2573,7 +2563,7 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
                         "[BİLGİ] Multi-UID kullanıcı ad alanı etkinleştiriliyor (newuidmap/newgidmap, subuid={}:{}, subgid={}:{}).",
                         spec.subuid_start, spec.subuid_count, spec.subgid_start, spec.subgid_count
                     ));
-                    if cfg.experimental_writable && bwrap_features.tmp_overlay {
+                    if cfg.effective_writable_rootfs() && bwrap_features.tmp_overlay {
                         guard.log_line(
                             "[BİLGİ] Multi-UID yazılabilir katman bellek içi --tmp-overlay ile başlatılıyor.",
                         );
@@ -4588,14 +4578,14 @@ mod tests {
             .any(|w| w == ["-name", "SafeBoxWorkspace"]));
         assert!(resizeable
             .windows(2)
-            .any(|w| w == ["-title", "SafeBox Güvenli Çalışma Alanı (:15)"]));
+            .any(|w| w == ["-title", "SafeBox Secure Workspace (:15)"]));
         assert!(!resizeable.contains(&"-fullscreen".to_string()));
 
-        let en_title = xephyr_window_title_for_locale(":10", Some("en_US.UTF-8"));
+        let en_title = display::xephyr_utf8_window_title_for_locale(":10", Some("en_US.UTF-8"));
         assert_eq!(en_title, "SafeBox Secure Workspace (:10)");
-        let tr_title = xephyr_window_title_for_locale(":10", Some("tr_TR.UTF-8"));
+        let tr_title = display::xephyr_utf8_window_title_for_locale(":10", Some("tr_TR.UTF-8"));
         assert_eq!(tr_title, "SafeBox Güvenli Çalışma Alanı (:10)");
-        let default_title = xephyr_window_title_for_locale(":10", None);
+        let default_title = display::xephyr_utf8_window_title_for_locale(":10", None);
         assert_eq!(default_title, "SafeBox Güvenli Çalışma Alanı (:10)");
 
         let no_name_args =
