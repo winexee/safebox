@@ -1,3 +1,15 @@
+safebox (2.8.1-1) stable; urgency=medium
+
+  * Map squashfuse mounts with -o uid/gid and fuse-overlayfs mounts with
+    squash_to_uid/squash_to_gid in writable/sudo mode so /var/lib/apt/lists/partial
+    writes, apt update, and system file deletions succeed inside guest root
+    without host leakage while preserving 0400 read-only --import-file protection.
+  * Bind the SafeBox icon read-only into the sandbox and configure the XFCE
+    panel Applications menu button-icon (applicationsmenu and whiskermenu) to
+    display the SafeBox icon with safe fallback to applications-system.
+
+ -- Mehmet Akif Şahin <mehmetakifsahin500@gmail.com>  Thu, 31 Dec 2026 10:05:00 +0300
+
 safebox (2.8.0-1) stable; urgency=medium
 
   * Add multi-file import queue (up to 64 files, 256 MiB per file, SHA-256,

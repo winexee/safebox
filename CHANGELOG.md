@@ -1,3 +1,15 @@
+# SafeBox v2.8.1 (2026-12-31)
+
+## Türkçe
+
+- **Sudo Modunda Yazılabilir OverlayFS UID/GID Eşlemesi:** `--experimental-sudo` ve yazılabilir RootFS modunda `squashfuse` bağlamalarına `-o uid=<euid>,gid=<egid>`, farklı sahip taşıyan RootFS dizinlerinde kullanılan `fuse-overlayfs` katmanına ise `squash_to_uid/squash_to_gid` eklendi; böylece misafir `root` oturumunda `/var/lib/apt/lists/partial` yazma, `apt update` ve sistem dizinlerinde dosya silme işlemleri `0400` salt-okunur `--import-file` koruması ve ana makine yalıtımı korunarak sorunsuz çalışır.
+- **XFCE Uygulamalar Menüsünde SafeBox Simgesi:** Projedeki SafeBox simgesi sandbox içine salt-okunur bağlandı ve XFCE panel yapılandırmasında (`applicationsmenu` ve `whiskermenu`) `button-icon` değeri varsayılan dişli yerine SafeBox simgesine ayarlandı (ikon bulunamazsa güvenli biçimde `applications-system` varsayılanına düşer).
+
+## English
+
+- **Writable OverlayFS UID/GID Mapping in Sudo Mode:** Added `-o uid=<euid>,gid=<egid>` for `squashfuse` mounts and `squash_to_uid/squash_to_gid` for `fuse-overlayfs` fallback when a RootFS directory has unmapped owners, fixing `/var/lib/apt/lists/partial` writes, `apt update`, and system file deletions in guest `root` sessions while keeping `0400` read-only `--import-file` mounts and host isolation intact.
+- **SafeBox Icon in XFCE Applications Menu:** Bound the SafeBox icon read-only into the sandbox and configured the XFCE panel `button-icon` (`applicationsmenu` and `whiskermenu`) to use the SafeBox icon instead of the default gear icon (with safe fallback to `applications-system` if unavailable).
+
 # SafeBox v2.8.0 (2026-12-28)
 
 ## Türkçe
