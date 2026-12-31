@@ -1404,6 +1404,7 @@ class SafeBoxGUI:
         self._session_captures = {}
         self._active_finish_capture = None
         self.selected_profile = None
+        self._manual_custom_profile = False
         self._sandbox_proc = None
         self._clipboard_bridge = None
         self._clipboard_missing_warned = False
@@ -2294,32 +2295,9 @@ class SafeBoxGUI:
                     self._updating_settings = False
             return
         if profile == "custom":
+            self._manual_custom_profile = True
             self.selected_profile = "custom"
-            self.active_profile_name = "custom"
-            if hasattr(self, "profile_badge"):
-                profile_name = translate(self.language, "active_profile_custom")
-                self.profile_badge.set_text(
-                    translate(
-                        self.language, "active_profile_badge", profile=profile_name
-                    )
-                )
-            if hasattr(self, "profile_combo"):
-                prev_updating = self._updating_settings
-                self._updating_settings = True
-                try:
-                    if self.profile_combo.get_selected() != 0:
-                        self.profile_combo.set_selected(0)
-                finally:
-                    self._updating_settings = prev_updating
-                self.profile_combo.set_subtitle(
-                    translate(self.language, "security_profile_custom_hint")
-                )
-            if hasattr(self, "profile_segment_row"):
-                self.profile_segment_row.set_subtitle(
-                    translate(self.language, "security_profile_custom_hint")
-                )
-            self._sync_profile_buttons()
-            self._update_overview_summary()
+            self._update_active_profile_display()
             return
         target_idx = SECURITY_PROFILES.index(profile) + 1
         if self.profile_combo.get_selected() != target_idx:
@@ -2828,27 +2806,39 @@ class SafeBoxGUI:
                 ]
             )
             self.profile_combo.set_model(profile_model)
-            if getattr(self, "selected_profile", None) is None:
+            if getattr(self, "selected_profile", None) is None or getattr(
+                self, "_manual_custom_profile", False
+            ):
                 self.profile_combo.set_selected(0)
             else:
+                detected_prof = detect_active_security_profile(
+                    sandbox_mode=SANDBOX_MODES[self.sandbox_mode_combo.get_selected()],
+                    seccomp=self.chk_seccomp.get_active(),
+                    network=self.chk_net.get_active(),
+                    audio=self.chk_audio.get_active(),
+                    shared_folder=self.chk_share.get_active(),
+                    overlayfs=(
+                        hasattr(self, "chk_experimental_writable")
+                        and self.chk_experimental_writable.get_active()
+                    ),
+                    experimental_sudo=(
+                        hasattr(self, "chk_experimental_sudo")
+                        and self.chk_experimental_sudo.get_active()
+                    ),
+                    clipboard_mode=self._current_clipboard_mode(),
+                    strict_seccomp=self._current_strict_seccomp(),
+                    identity_mask=self._current_identity_mask(),
+                    quarantine_export=self._current_quarantine_export(),
+                    landlock=self._current_landlock(),
+                    non_dumpable=self._current_non_dumpable(),
+                    pids_max=self._current_pids_max(),
+                    disable_swap=self._current_disable_swap(),
+                    clipboard_max_bytes=self._current_clipboard_max_bytes(),
+                )
                 self.profile_combo.set_selected(
-                    profile_index_for_state(
-                        sandbox_mode=SANDBOX_MODES[self.sandbox_mode_combo.get_selected()],
-                        seccomp=self.chk_seccomp.get_active(),
-                        network=self.chk_net.get_active(),
-                        audio=self.chk_audio.get_active(),
-                        shared_folder=self.chk_share.get_active(),
-                        overlayfs=(
-                            hasattr(self, "chk_experimental_writable")
-                            and self.chk_experimental_writable.get_active()
-                        ),
-                        experimental_sudo=(
-                            hasattr(self, "chk_experimental_sudo")
-                            and self.chk_experimental_sudo.get_active()
-                        ),
-                        clipboard_mode=self._current_clipboard_mode(),
-                    )
-                    + 1
+                    SECURITY_PROFILES.index(detected_prof) + 1
+                    if detected_prof in SECURITY_PROFILES
+                    else 0
                 )
             if hasattr(self, "clipboard_combo"):
                 selected_clip = self.clipboard_combo.get_selected()
@@ -2925,6 +2915,7 @@ class SafeBoxGUI:
             return
         selected = row.get_selected()
         if selected == 0:
+            self._manual_custom_profile = False
             self.selected_profile = None
             self._update_active_profile_display()
             return
@@ -2934,6 +2925,7 @@ class SafeBoxGUI:
         self._apply_security_profile(profile)
 
     def _apply_security_profile(self, profile):
+        self._manual_custom_profile = False
         self.selected_profile = profile
         profile_values = security_profile_settings(profile)
         self._updating_settings = True
@@ -3125,7 +3117,7 @@ class SafeBoxGUI:
             and self.chk_experimental_sudo.get_active()
         )
         clipboard_mode = self._current_clipboard_mode()
-        profile = detect_active_security_profile(
+        detected = detect_active_security_profile(
             sandbox_mode=mode,
             seccomp=seccomp,
             network=network,
@@ -3143,6 +3135,7 @@ class SafeBoxGUI:
             disable_swap=self._current_disable_swap(),
             clipboard_max_bytes=self._current_clipboard_max_bytes(),
         )
+        profile = "custom" if getattr(self, "_manual_custom_profile", False) else detected
         self.selected_profile = profile
         profile_name = translate(self.language, f"active_profile_{profile}")
         self.profile_badge.set_text(

@@ -332,11 +332,32 @@ def main():
                 assert not gui.chk_net.get_active()
                 assert gui.profile_buttons["strict"].get_active()
                 assert not gui.profile_buttons["custom"].get_active()
-                # Clicking Custom directly preserves current switch states.
+                # Clicking Custom directly preserves current switch states, updates badge CSS,
+                # and survives TR <-> EN language transitions without snapping back to Strict.
+                gui.profile_combo.set_selected(0)
+                assert gui.profile_badge.has_css_class("warning-pill")
                 gui.profile_buttons["custom"].set_active(True)
                 assert gui.active_profile_name == "custom", gui.active_profile_name
                 assert not gui.chk_net.get_active()
                 assert gui.profile_buttons["custom"].get_active()
+                assert gui.profile_badge.has_css_class("status-pill")
+                assert not gui.profile_badge.has_css_class("warning-pill")
+                orig_lang_idx = gui.language_combo.get_selected()
+                alt_lang_idx = 1 if orig_lang_idx == 0 else 0
+                gui.language_combo.set_selected(alt_lang_idx)
+                assert gui.active_profile_name == "custom", gui.active_profile_name
+                assert gui.profile_buttons["custom"].get_active()
+                assert gui.profile_segment_row.get_subtitle() == safebox_gui_state.translate(
+                    gui.language, "security_profile_custom_hint"
+                )
+                gui.language_combo.set_selected(orig_lang_idx)
+                assert gui.active_profile_name == "custom", gui.active_profile_name
+                assert gui.profile_buttons["custom"].get_active()
+                assert gui.profile_segment_row.get_subtitle() == safebox_gui_state.translate(
+                    gui.language, "security_profile_custom_hint"
+                )
+                gui.chk_net.set_active(True)
+                assert gui.profile_badge.has_css_class("warning-pill")
                 # Restore Strict before continuing existing smoke checks.
                 gui.profile_buttons["strict"].set_active(True)
                 assert gui.active_profile_name == "strict", gui.active_profile_name
