@@ -1,3 +1,13 @@
+# SafeBox v2.8.3 (2026-12-31)
+
+## Türkçe
+
+- **Güvenlik Profili `Özel` (`Custom`) Butonu:** İzinler ve Paylaşım sayfasındaki `Sıkı | Dengeli | Esnek` buton grubuna 4. buton olarak `Özel` (`Custom`) eklendi; izin anahtarları değiştirildiğinde otomatik olarak `Özel` aktif olur ve ipucu metni gösterilir, doğrudan tıklandığında mevcut anahtar durumları korunur.
+
+## English
+
+- **Custom (`Özel`) Security Profile Pill:** Added a 4th `Custom` (`Özel`) toggle button to the `Strict | Balanced | Flexible` segmented control in Permissions & Sharing; permission overrides automatically activate `Custom` with its hint, and clicking `Custom` directly preserves existing switch states.
+
 # SafeBox v2.8.2 (2026-12-31)
 
 ## Türkçe

@@ -1,3 +1,11 @@
+safebox (2.8.3-1) stable; urgency=medium
+
+  * Add the 4th Custom ("Özel") pill button to the Active Security Profile
+    segmented control so permission overrides highlight Custom with its hint
+    and clicking Custom directly preserves current switch states.
+
+ -- Mehmet Akif Şahin <mehmetakifsahin500@gmail.com>  Thu, 31 Dec 2026 11:38:00 +0300
+
 safebox (2.8.2-1) stable; urgency=medium
 
   * Add Custom ("Özel") option to the Security Profile selector; modifying
