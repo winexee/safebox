@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
-[![Release](https://img.shields.io/badge/Release-v2.8.3-brightgreen.svg)](https://github.com/winexee/safebox/releases)
+[![Release](https://img.shields.io/badge/Release-v2.8.4-brightgreen.svg)](https://github.com/winexee/safebox/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.82+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
@@ -12,7 +12,7 @@
 
 SafeBox is a **Rust** and **Bubblewrap**-based Linux desktop sandbox that provides **layered application and filesystem isolation** (defense-in-depth). It helps protect your personal files and host system directories inside a disposable session, but it is not a hypervisor or virtual machine (VM) and shares the host's Linux kernel.
 
-**v2.8.3:** Maintenance release adding a 4th `Custom` (`Özel`) pill button to the `Strict | Balanced | Flexible` Security Profile segmented control (GTK 4.8.3 / Libadwaita 1.2.2 compatible). Published packages bundle the XFCE `rootfs.squashfs` image; `Host Read-Only` runs only when explicitly selected.
+**v2.8.4:** Maintenance release hardening `--experimental-sudo` (`dpkg`/`apt install` `PATH`, writable ephemeral `/etc` accounts, and `0700` `fuse-overlayfs` masks), `rootfs clean-cache` lock/FUSE checks, SafeBox icon validation, `Custom` (`Özel`) profile language-switch persistence, and packaging dependencies (GTK 4.8.3 / Libadwaita 1.2.2 compatible). Published packages bundle the XFCE `rootfs.squashfs` image; `Host Read-Only` runs only when explicitly selected.
 
 > **Isolation boundary:** SafeBox provides layered application and filesystem isolation, not hardware virtualization. Guest applications share the host Linux kernel. For real malware analysis or kernel-level separation, use a hardware-virtualized VM such as QEMU/KVM.
 
@@ -146,16 +146,16 @@ Every control on the `Permissions & Sharing` page is documented below in plain t
 
 ### Prebuilt Distribution Packages (Recommended)
 
-Download the `v2.8.3` package for your distribution from [GitHub Releases (Latest)](https://github.com/winexee/safebox/releases/latest) and verify with `SHA256SUMS.txt`:
+Download the `v2.8.4` package for your distribution from [GitHub Releases (Latest)](https://github.com/winexee/safebox/releases/latest) and verify with `SHA256SUMS.txt`:
 
 | Distribution | Package | Install Command |
 |---|---|---|
-| **Debian 12 (Bookworm) / LMDE 6** | `safebox_2.8.3-1_debian12_amd64.deb` | `sudo apt install ./safebox_2.8.3-1_debian12_amd64.deb` |
-| **Pardus 23** | `safebox_2.8.3-1_pardus23_amd64.deb` | `sudo apt install ./safebox_2.8.3-1_pardus23_amd64.deb` |
-| **Debian 13 (Trixie) / Pardus 25** | `safebox_2.8.3-1_debian13_amd64.deb` | `sudo apt install ./safebox_2.8.3-1_debian13_amd64.deb` |
-| **Ubuntu 24.04+ / Mint 22+ / Pop!_OS** | `safebox_2.8.3-1_ubuntu24.04_amd64.deb` | `sudo apt install ./safebox_2.8.3-1_ubuntu24.04_amd64.deb` |
+| **Debian 12 (Bookworm) / LMDE 6** | `safebox_2.8.4-1_debian12_amd64.deb` | `sudo apt install ./safebox_2.8.4-1_debian12_amd64.deb` |
+| **Pardus 23** | `safebox_2.8.4-1_pardus23_amd64.deb` | `sudo apt install ./safebox_2.8.4-1_pardus23_amd64.deb` |
+| **Debian 13 (Trixie) / Pardus 25** | `safebox_2.8.4-1_debian13_amd64.deb` | `sudo apt install ./safebox_2.8.4-1_debian13_amd64.deb` |
+| **Ubuntu 24.04+ / Mint 22+ / Pop!_OS** | `safebox_2.8.4-1_ubuntu24.04_amd64.deb` | `sudo apt install ./safebox_2.8.4-1_ubuntu24.04_amd64.deb` |
 | **Generic Debian/Ubuntu (`glibc 2.36+`)** | `safebox_latest_amd64.deb` | `sudo apt install ./safebox_latest_amd64.deb` |
-| **Arch Linux / EndeavourOS / Manjaro / CachyOS** | `safebox-2.8.3-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./safebox-2.8.3-1-x86_64.pkg.tar.zst` |
+| **Arch Linux / EndeavourOS / Manjaro / CachyOS** | `safebox-2.8.4-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./safebox-2.8.4-1-x86_64.pkg.tar.zst` |
 
 ```bash
 curl -fLO https://github.com/winexee/safebox/releases/latest/download/safebox_latest_amd64.deb
@@ -233,7 +233,7 @@ SafeBox provides **layered application and filesystem isolation** to reduce risk
 
 ## Verification and Tests
 
-`v2.8.3` is verified with **134 Rust tests** (`90` `safebox-core` + `15` `cli_integration` + `29` `safebox-setup`), **82 Python unit tests**, a headless GTK4/Libadwaita GUI smoke test, and version consistency validation:
+`v2.8.4` is verified with **134 Rust tests** (`90` `safebox-core` + `15` `cli_integration` + `29` `safebox-setup`), **82 Python unit tests**, a headless GTK4/Libadwaita GUI smoke test, and version consistency validation:
 
 ```bash
 python3 tests/check_version_consistency.py

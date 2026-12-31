@@ -1,3 +1,17 @@
+# SafeBox v2.8.4 (2026-12-31)
+
+## Türkçe
+
+- **Sudo / Yazılabilir RootFS ve Önbellek Sertleştirmeleri:** `--experimental-sudo` ortamında `dpkg`/`apt install` (`ldconfig`, `start-stop-daemon`) uyumluluğu için `PATH` içine `/usr/local/sbin:/usr/sbin:/sbin` eklendi; tek-UID dahil yazılabilir modlarda `/etc/{passwd,group,shadow}` geçici overlay üzerinde yazılabilir bırakılıp `root` kabuğu `/bin/bash` yapıldı; `fuse-overlayfs` yedek yolunda okunamayan `0700` dizinler `--tmpfs` ile maskelendi; SafeBox ikon çözümleyicisine symlink ve imza/boyut doğrulaması, `rootfs clean-cache` akışına ise başlatma `flock` ve aktif FUSE bağlaması kontrolü eklendi.
+- **`Özel` (`Custom`) Profil Tutarlılığı:** Doğrudan `Özel` seçildiğinde `TR <-> EN` dil geçişlerinde profil seçimi ve ipucu metni korunur, üst profil rozeti risk durumuna göre (`status-pill` / `warning-pill`) güncellenir.
+- **Paketleme ve RootFS `skel` Hizalaması:** `debian/control` içinde `uidmap` `Recommends` seviyesine alındı, `snapcraft.yaml` içine `fuse3` ve `fuse-overlayfs` eklendi, `scripts/build-rootfs.sh` ve XFCE `skel` panel şablonları SafeBox ikonuyla eşitlendi.
+
+## English
+
+- **Sudo / Writable RootFS & Cache Hardening:** Added `/usr/local/sbin:/usr/sbin:/sbin` to `PATH` in `--experimental-sudo` for `dpkg`/`apt install` (`ldconfig`, `start-stop-daemon`), kept `/etc/{passwd,group,shadow}` writable on ephemeral overlays with `/bin/bash` for `root`, masked host-unreadable `0700` directories under `fuse-overlayfs`, hardened SafeBox icon resolution against symlinks and corrupt/empty files, and added `flock` + active FUSE mount checks to `rootfs clean-cache`.
+- **Custom Profile Persistence & Badge Styling:** Preserved manual `Custom` (`Özel`) security profile selection across `TR <-> EN` language switches and synced the header badge risk class (`status-pill` / `warning-pill`).
+- **Packaging & RootFS `skel` Alignment:** Promoted `uidmap` to `Recommends` in `debian/control`, staged `fuse3` and `fuse-overlayfs` in `snapcraft.yaml`, and embedded `safebox.svg` with aligned XFCE `skel` panel templates in `scripts/build-rootfs.sh`.
+
 # SafeBox v2.8.3 (2026-12-31)
 
 ## Türkçe

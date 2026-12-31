@@ -1,3 +1,17 @@
+safebox (2.8.4-1) stable; urgency=medium
+
+  * Include /usr/local/sbin:/usr/sbin:/sbin in guest root PATH for dpkg/apt
+    compatibility, leave /etc/{passwd,group,shadow} writable on ephemeral
+    overlays with root shell /bin/bash, mask host-unreadable 0700 directories
+    under fuse-overlayfs, harden SafeBox icon validation against symlinks and
+    corrupt files, and enforce flock + FUSE mount checks in rootfs clean-cache.
+  * Preserve manual Custom ("Özel") security profile selection across TR/EN
+    language transitions and sync profile badge risk styling.
+  * Move uidmap to Recommends in debian/control, stage fuse3 and fuse-overlayfs
+    in snapcraft.yaml, and embed safebox.svg with aligned XFCE skel panel configs.
+
+ -- Mehmet Akif Şahin <mehmetakifsahin500@gmail.com>  Thu, 31 Dec 2026 12:05:00 +0300
+
 safebox (2.8.3-1) stable; urgency=medium
 
   * Add the 4th Custom ("Özel") pill button to the Active Security Profile
