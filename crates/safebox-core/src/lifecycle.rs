@@ -1801,13 +1801,56 @@ fn escape_fuse_overlay_path(path: &Path) -> String {
     escaped
 }
 
-fn build_fuse_overlay_mount_option(lower: &Path, upper: &Path, work: &Path) -> String {
-    format!(
+fn build_fuse_overlay_mount_option_with_squash(
+    lower: &Path,
+    upper: &Path,
+    work: &Path,
+    squash_ids: Option<(u32, u32)>,
+) -> String {
+    let mut opt = format!(
         "lowerdir={},upperdir={},workdir={}",
         escape_fuse_overlay_path(lower),
         escape_fuse_overlay_path(upper),
         escape_fuse_overlay_path(work),
-    )
+    );
+    if let Some((uid, gid)) = squash_ids {
+        opt.push_str(&format!(",squash_to_uid={uid},squash_to_gid={gid}"));
+    }
+    opt
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn build_fuse_overlay_mount_option(lower: &Path, upper: &Path, work: &Path) -> String {
+    build_fuse_overlay_mount_option_with_squash(lower, upper, work, None)
+}
+
+fn rootfs_has_unmapped_owner(rootfs: &Path, expected_uid: u32, expected_gid: u32) -> bool {
+    let candidates = [
+        "",
+        "etc",
+        "usr",
+        "var",
+        "var/lib",
+        "var/lib/apt/lists",
+        "opt",
+    ];
+    for rel in candidates {
+        let target = if rel.is_empty() {
+            rootfs.to_path_buf()
+        } else {
+            rootfs.join(rel)
+        };
+        let Ok(meta) = fs::symlink_metadata(&target) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink()
+            && meta.is_dir()
+            && (meta.uid() != expected_uid || meta.gid() != expected_gid)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Decodes Linux `/proc/self/mountinfo` octal escapes (`\040`, `\011`, `\012`, `\134`, etc.).
@@ -1972,7 +2015,12 @@ fn prepare_fuse_overlay_mounts(
                 "fuse-overlayfs dizini hazırlanamadı ({name}): {err}"
             ));
         }
-        let opt = build_fuse_overlay_mount_option(&lower, &upper, &work);
+        let opt = build_fuse_overlay_mount_option_with_squash(
+            &lower,
+            &upper,
+            &work,
+            Some((sys::current_euid(), sys::current_gid())),
+        );
         let mut child = match Command::new(fuse_overlayfs_bin)
             .args(["-o", &opt])
             .arg(&merged)
@@ -2120,7 +2168,28 @@ fn validate_cache_dir_no_symlink(dir: &Path, label: &str) -> Result<(), String> 
     }
 }
 
-fn prepare_squashfs_rootfs(squashfs_path: &Path, guard: &mut RuntimeGuard) -> Result<PathBuf, i32> {
+fn build_squashfuse_args(
+    squashfs_path: &Path,
+    mount_dir: &Path,
+    writable_rootfs: bool,
+    euid: u32,
+    egid: u32,
+) -> Vec<std::ffi::OsString> {
+    let mut args = Vec::with_capacity(4);
+    if writable_rootfs {
+        args.push(std::ffi::OsString::from("-o"));
+        args.push(std::ffi::OsString::from(format!("uid={euid},gid={egid}")));
+    }
+    args.push(squashfs_path.as_os_str().to_os_string());
+    args.push(mount_dir.as_os_str().to_os_string());
+    args
+}
+
+fn prepare_squashfs_rootfs(
+    squashfs_path: &Path,
+    writable_rootfs: bool,
+    guard: &mut RuntimeGuard,
+) -> Result<PathBuf, i32> {
     let fuse_available = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -2132,15 +2201,25 @@ fn prepare_squashfs_rootfs(squashfs_path: &Path, guard: &mut RuntimeGuard) -> Re
             unmount_squashfuse_dir(&mount_dir);
             if sys::ensure_secure_dir(&mount_dir).is_ok() {
                 let mut cmd = Command::new(&squashfuse_bin);
-                cmd.arg(squashfs_path)
-                    .arg(&mount_dir)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
+                cmd.args(build_squashfuse_args(
+                    squashfs_path,
+                    &mount_dir,
+                    writable_rootfs,
+                    sys::current_euid(),
+                    sys::current_gid(),
+                ))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
                 let status = run_command_status_bounded(&mut cmd, Duration::from_secs(10));
                 if matches!(status, Some(s) if s.success()) && validate_rootfs_dir(&mount_dir) {
                     guard.squashfuse_mount = Some(mount_dir.clone());
                     guard.log_line(&format!(
-                        "[BİLGİ] Gömülü SquashFS RootFS bağlandı (squashfuse): {}",
+                        "[BİLGİ] Gömülü SquashFS RootFS bağlandı (squashfuse{}): {}",
+                        if writable_rootfs {
+                            ", uid/gid eşlemeli"
+                        } else {
+                            ""
+                        },
                         squashfs_path.display()
                     ));
                     return Ok(mount_dir);
@@ -2391,7 +2470,7 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
             ));
             return sys::EXIT_MISSING_ROOTFS;
         };
-        match prepare_squashfs_rootfs(&squashfs_path, &mut guard) {
+        match prepare_squashfs_rootfs(&squashfs_path, cfg.effective_writable_rootfs(), &mut guard) {
             Ok(mounted_or_extracted) => cfg.rootfs = mounted_or_extracted,
             Err(code) => return code,
         }
@@ -2480,7 +2559,9 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
                 "[BİLGİ] Sanal alan içi tam yetki (guest root / sudo) için geçici yazılabilir sistem katmanı (OverlayFS) otomatik etkinleştirildi.",
             );
         }
-        if bwrap_supports_overlay(&bwrap_bin) {
+        let unmapped_owner =
+            rootfs_has_unmapped_owner(&cfg.rootfs, sys::current_euid(), sys::current_gid());
+        if bwrap_supports_overlay(&bwrap_bin) && !unmapped_owner {
             if let Err(err) = prepare_overlay_dirs(&paths.overlay_dir) {
                 guard.log_line(&format!(
                     "[HATA] Geçici OverlayFS dizinleri hazırlanamadı: {err}"
@@ -2492,10 +2573,21 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
                 "[BİLGİ] Yazılabilir sistem katmanı etkinleştirildi (motor: bwrap --overlay).",
             );
         } else {
-            let Some(fuse_overlayfs_bin) = find_in_path("fuse-overlayfs") else {
+            if unmapped_owner {
                 guard.log_line(
-                    "[HATA] Eski bwrap (--overlay-src yok) algılandı ve yedek motor 'fuse-overlayfs' bulunamadı. Kurulum: sudo apt install fuse-overlayfs (Debian/Pardus/Ubuntu) veya sudo pacman -S fuse-overlayfs (Arch).",
+                    "[BİLGİ] RootFS dizini farklı bir sahip UID/GID taşıyor; kullanıcı ad alanında yazılabilir katman için fuse-overlayfs (squash_to_uid/gid) kullanılacak.",
                 );
+            }
+            let Some(fuse_overlayfs_bin) = find_in_path("fuse-overlayfs") else {
+                if unmapped_owner {
+                    guard.log_line(
+                        "[HATA] RootFS dizini farklı bir kullanıcıya ait olduğu için bwrap --overlay copy-up yapamaz ve 'fuse-overlayfs' bulunamadı. Kurulum: sudo apt install fuse-overlayfs (Debian/Pardus/Ubuntu) veya sudo pacman -S fuse-overlayfs (Arch).",
+                    );
+                } else {
+                    guard.log_line(
+                        "[HATA] Eski bwrap (--overlay-src yok) algılandı ve yedek motor 'fuse-overlayfs' bulunamadı. Kurulum: sudo apt install fuse-overlayfs (Debian/Pardus/Ubuntu) veya sudo pacman -S fuse-overlayfs (Arch).",
+                    );
+                }
                 return 1;
             };
             if fs::OpenOptions::new()
@@ -4423,7 +4515,7 @@ mod tests {
 
         let mut guard = RuntimeGuard::new(paths.clone());
         guard.log = Some(EngineLog::open_truncate(&paths.engine_log).unwrap());
-        let rc = prepare_squashfs_rootfs(&corrupt, &mut guard).unwrap_err();
+        let rc = prepare_squashfs_rootfs(&corrupt, false, &mut guard).unwrap_err();
         assert_eq!(rc, sys::EXIT_MISSING_ROOTFS);
         assert!(!paths.log_dir.join(".rootfs-extracted.tmp").exists());
 
@@ -4431,7 +4523,7 @@ mod tests {
         let victim = tmp.join("victim_dir");
         fs::create_dir_all(&victim).unwrap();
         symlink(&victim, paths.log_dir.join("rootfs-extracted")).unwrap();
-        let rc_sym = prepare_squashfs_rootfs(&corrupt, &mut guard).unwrap_err();
+        let rc_sym = prepare_squashfs_rootfs(&corrupt, false, &mut guard).unwrap_err();
         assert!(
             rc_sym == 1 || rc_sym == sys::EXIT_MISSING_ROOTFS,
             "unexpected rc_sym={rc_sym}"
@@ -4630,6 +4722,48 @@ mod tests {
         ));
         assert!(started.elapsed() < Duration::from_secs(2));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn squashfuse_and_fuse_overlay_uid_mapping_for_writable_sudo_mode() {
+        let img = Path::new("/usr/share/safebox/rootfs.squashfs");
+        let mnt = Path::new("/run/user/1000/safebox/rootfs-mnt");
+
+        let ro_args = build_squashfuse_args(img, mnt, false, 1000, 1000);
+        assert_eq!(ro_args, vec![img.as_os_str(), mnt.as_os_str()]);
+
+        let rw_args = build_squashfuse_args(img, mnt, true, 1000, 1000);
+        assert_eq!(
+            rw_args,
+            vec![
+                std::ffi::OsStr::new("-o"),
+                std::ffi::OsStr::new("uid=1000,gid=1000"),
+                img.as_os_str(),
+                mnt.as_os_str(),
+            ]
+        );
+
+        let squash_opt = build_fuse_overlay_mount_option_with_squash(
+            Path::new("/r/var"),
+            Path::new("/o/var/upper"),
+            Path::new("/o/var/work"),
+            Some((1000, 1000)),
+        );
+        assert_eq!(
+            squash_opt,
+            "lowerdir=/r/var,upperdir=/o/var/upper,workdir=/o/var/work,squash_to_uid=1000,squash_to_gid=1000"
+        );
+
+        let tmp = env::temp_dir().join(format!("safebox_owner_chk_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("var/lib/apt/lists")).unwrap();
+        fs::create_dir_all(tmp.join("usr")).unwrap();
+        fs::create_dir_all(tmp.join("etc")).unwrap();
+        let euid = sys::current_euid();
+        let gid = sys::current_gid();
+        assert!(!rootfs_has_unmapped_owner(&tmp, euid, gid));
+        assert!(rootfs_has_unmapped_owner(&tmp, euid.wrapping_add(1), gid));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

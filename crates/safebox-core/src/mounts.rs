@@ -1091,6 +1091,10 @@ pub(crate) fn build_bwrap_args_with_options(
         );
     }
 
+    if let Some((icon_src, icon_guest_dst)) = resolve_safebox_icon(&cfg.share_dir) {
+        push_bind(&mut args, "--ro-bind", &icon_src, icon_guest_dst);
+    }
+
     let landlock_helper = cfg.share_dir.join("guest_landlock.py");
     if landlock_helper.is_file() {
         push_bind(
@@ -1109,6 +1113,32 @@ pub(crate) fn build_bwrap_args_with_options(
     );
     args.push("/home/safebox/.local/bin/guest-init".into());
     Ok(args)
+}
+
+fn resolve_safebox_icon(share_dir: &Path) -> Option<(PathBuf, &'static str)> {
+    let mut candidates: Vec<(PathBuf, &'static str)> = vec![(
+        share_dir.join("safebox.svg"),
+        "/home/safebox/.local/share/safebox-icon.svg",
+    )];
+    if let Some(share_parent) = share_dir.parent() {
+        candidates.push((
+            share_parent.join("icons/hicolor/scalable/apps/safebox.svg"),
+            "/home/safebox/.local/share/safebox-icon.svg",
+        ));
+    }
+    candidates.push((
+        share_dir.join("safebox.png"),
+        "/home/safebox/.local/share/safebox-icon.png",
+    ));
+    if let Some(share_parent) = share_dir.parent() {
+        for size in ["128x128", "64x64", "48x48"] {
+            candidates.push((
+                share_parent.join(format!("icons/hicolor/{size}/apps/safebox.png")),
+                "/home/safebox/.local/share/safebox-icon.png",
+            ));
+        }
+    }
+    candidates.into_iter().find(|(path, _)| path.is_file())
 }
 
 fn resolve_guest_lang(safebox_lang: Option<&str>, host_lang: Option<&str>) -> Option<String> {
@@ -1393,6 +1423,7 @@ mod tests {
             .windows(3)
             .any(|args| args == ["--setenv", "SAFEBOX_SHARE", "0"]));
         assert!(!args.iter().any(|arg| arg.contains("SafeBox-Paylasim")));
+        let share_icons_dir = share_dir.parent().map(|p| p.join("icons"));
         for mount in args.windows(3) {
             if matches!(
                 mount[0].as_str(),
@@ -1400,7 +1431,11 @@ mod tests {
             ) {
                 let source = Path::new(&mount[1]);
                 assert!(
-                    !source.starts_with("/home") || source.starts_with(&share_dir),
+                    !source.starts_with("/home")
+                        || source.starts_with(&share_dir)
+                        || share_icons_dir
+                            .as_ref()
+                            .is_some_and(|icons| source.starts_with(icons)),
                     "host home bound: {mount:?}"
                 );
                 assert_ne!(source, Path::new("/root"), "host root bound: {mount:?}");
@@ -2669,6 +2704,78 @@ mod tests {
                 "/usr",
             ]
         }));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn safebox_icon_is_bound_readonly_when_present_and_skipped_when_missing() {
+        let tmp = std::env::temp_dir().join(format!("safebox_icon_bind_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(rootfs.join("etc")).unwrap();
+        let share_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../usr/share/safebox")
+            .canonicalize()
+            .unwrap();
+        let paths = RuntimePaths::for_test_base(&tmp);
+
+        // Real repo share_dir resolves sibling icons/hicolor/scalable/apps/safebox.svg
+        let resolved = resolve_safebox_icon(&share_dir).expect("repo icon should resolve");
+        assert!(resolved
+            .0
+            .ends_with("icons/hicolor/scalable/apps/safebox.svg"));
+        assert_eq!(resolved.1, "/home/safebox/.local/share/safebox-icon.svg");
+
+        let cfg = SandboxConfig {
+            mode: SandboxMode::Rootfs,
+            desktop: DesktopEnvironment::Xfce,
+            display_backend: crate::display::DisplayBackendKind::X11,
+            ram_gb: 2,
+            ram_mb: 2048,
+            cpu_cores: 2,
+            resolution: "1280x720".into(),
+            fullscreen: false,
+            share_folder: false,
+            audio: false,
+            net: false,
+            seccomp: true,
+            rootfs: rootfs.clone(),
+            share_dir,
+            import_files: Vec::new(),
+            experimental_writable: false,
+            experimental_sudo: false,
+            pids_max: crate::config::DEFAULT_PIDS_MAX,
+            disable_swap: true,
+            strict_seccomp: false,
+            identity_mask: false,
+            quarantine_export: false,
+            landlock: false,
+            non_dumpable: false,
+        };
+        let mut log = None;
+        let args = build_bwrap_args(&cfg, &paths, ":10", &mut log).unwrap();
+        assert!(args.windows(3).any(|w| {
+            w[0] == "--ro-bind"
+                && w[1].ends_with("icons/hicolor/scalable/apps/safebox.svg")
+                && w[2] == "/home/safebox/.local/share/safebox-icon.svg"
+        }));
+
+        // Isolated share_dir without any icon file must gracefully skip the bind
+        let empty_share = tmp.join("isolated/share/safebox");
+        fs::create_dir_all(&empty_share).unwrap();
+        assert!(resolve_safebox_icon(&empty_share).is_none());
+
+        // PNG fallback when SVG is absent
+        let png_path = tmp.join("isolated/share/icons/hicolor/48x48/apps/safebox.png");
+        fs::create_dir_all(png_path.parent().unwrap()).unwrap();
+        fs::write(&png_path, b"\x89PNG\r\n\x1a\n").unwrap();
+        let resolved_png = resolve_safebox_icon(&empty_share).expect("png fallback should resolve");
+        assert_eq!(resolved_png.0, png_path);
+        assert_eq!(
+            resolved_png.1,
+            "/home/safebox/.local/share/safebox-icon.png"
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -1267,6 +1267,19 @@ EOF
         sed -i "s|<property name=\"image-style\" type=\"int\" value=\"0\"/>|<property name=\"image-style\" type=\"int\" value=\"5\"/>\n          <property name=\"last-image\" type=\"string\" value=\"${xfce_wallpaper}\"/>|" "$xfce_cfg_dir/xfce4-desktop.xml" 2>/dev/null || true
     fi
 
+    xfce_menu_icon="applications-system"
+    for _sb_icon in \
+        "$HOME/.local/share/safebox-icon.svg" \
+        "$HOME/.local/share/safebox-icon.png" \
+        /usr/share/icons/hicolor/scalable/apps/safebox.svg \
+        /usr/share/icons/hicolor/128x128/apps/safebox.png \
+        /usr/share/icons/hicolor/48x48/apps/safebox.png; do
+        if [ -r "$_sb_icon" ]; then
+            xfce_menu_icon="$_sb_icon"
+            break
+        fi
+    done
+
     cat > "$xfce_cfg_dir/xfce4-panel.xml" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <channel name="xfce4-panel" version="1.0">
@@ -1302,6 +1315,7 @@ EOF
   <property name="plugins" type="empty">
     <property name="plugin-1" type="string" value="${xfce_menu_plugin}">
       <property name="button-title" type="string" value="Uygulamalar"/>
+      <property name="button-icon" type="string" value="${xfce_menu_icon}"/>
       <property name="show-button-title" type="bool" value="true"/>
     </property>
     <property name="plugin-2" type="string" value="launcher">
@@ -1357,11 +1371,11 @@ EOF
 EOF
     fi
 
-    cat > "$xfce_panel_dir/whiskermenu-1.rc" << 'EOF'
+    cat > "$xfce_panel_dir/whiskermenu-1.rc" << EOF
 button-title=Uygulamalar
 show-button-title=true
 show-button-icon=true
-button-icon=applications-system
+button-icon=${xfce_menu_icon}
 menu-width=420
 menu-height=420
 favorites=xfce4-terminal.desktop,thunar.desktop,firefox-esr.desktop,mousepad.desktop,xfce4-taskmanager.desktop
