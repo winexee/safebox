@@ -92,6 +92,11 @@ jobs:
             image: debian:trixie
             max_glibc: '2.41'
             run_gui_smoke: 'false'
+          # Targets Debian 13 (Trixie) / Pardus 25 glibc & dependency compatibility.
+          - id: pardus25
+            image: debian:trixie
+            max_glibc: '2.41'
+            run_gui_smoke: 'false'
           - id: ubuntu24.04
             image: ubuntu:24.04
             max_glibc: '2.39'
@@ -390,6 +395,7 @@ jobs:
             "dist/safebox_${VER}-1_debian12_amd64.deb"
             "dist/safebox_${VER}-1_pardus23_amd64.deb"
             "dist/safebox_${VER}-1_debian13_amd64.deb"
+            "dist/safebox_${VER}-1_pardus25_amd64.deb"
             "dist/safebox_${VER}-1_ubuntu24.04_amd64.deb"
             "dist/safebox_latest_amd64.deb"
             "dist/safebox-${VER}-1-x86_64.pkg.tar.zst"
@@ -460,6 +466,7 @@ jobs:
           (
             cd dist
             sha256sum safebox* PKGBUILD > SHA256SUMS.txt
+            grep -qF "safebox_${VER}-1_pardus25_amd64.deb" SHA256SUMS.txt
             grep -qF "safebox-sbom.cdx.json" SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
           )

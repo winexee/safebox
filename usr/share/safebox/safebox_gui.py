@@ -426,7 +426,7 @@ def _parse_os_release_dict(os_release_path="/etc/os-release"):
 def match_deb_distro_target(os_release_path="/etc/os-release", arch=None):
     """Map /etc/os-release and machine architecture to a published .deb matrix target.
 
-    Returns one of 'pardus23', 'debian12', 'debian13', 'ubuntu24.04', or None.
+    Returns one of 'pardus23', 'pardus25', 'debian12', 'debian13', 'ubuntu24.04', or None.
     """
     machine = (arch or platform.machine() or "").strip().lower()
     if machine not in ("x86_64", "amd64"):
@@ -442,7 +442,7 @@ def match_deb_distro_target(os_release_path="/etc/os-release", arch=None):
         if major == 23 or codename == "yirmiuc":
             return "pardus23"
         if (major is not None and major >= 25) or codename == "yirmibes":
-            return "debian13"
+            return "pardus25"
         return None
     if distro_id == "debian":
         if major == 12 or codename == "bookworm":

@@ -1,3 +1,16 @@
+safebox (2.8.5-1) stable; urgency=medium
+
+  * Add dedicated Pardus 25 (debian:trixie compatibility build) .deb release
+    target (safebox_<ver>-1_pardus25_amd64.deb) to release.yml, SHA256SUMS.txt,
+    provenance attestation, and the in-app updater distro matcher.
+  * Consolidate v2.8.4 guest-root PATH (/usr/local/sbin:/usr/sbin:/sbin),
+    writable ephemeral /etc/{passwd,group,shadow}, 0700 fuse-overlayfs masks,
+    SafeBox icon signature/symlink validation, rootfs clean-cache flock/FUSE
+    checks, Custom ("Özel") profile language-switch persistence, and packaging
+    hardening.
+
+ -- Mehmet Akif Şahin <mehmetakifsahin500@gmail.com>  Thu, 31 Dec 2026 13:22:00 +0300
+
 safebox (2.8.4-1) stable; urgency=medium
 
   * Include /usr/local/sbin:/usr/sbin:/sbin in guest root PATH for dpkg/apt

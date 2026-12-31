@@ -1,3 +1,15 @@
+# SafeBox v2.8.5 (2026-12-31)
+
+## Türkçe
+
+- **Pardus 25 (Debian 13 / Trixie) `.deb` Yayın Paketi:** `.github/workflows/release.yml` derleme matrisine `debian:trixie` kapsayıcısı üzerinde çalışan ayrı `pardus25` hedefi (`safebox_<sürüm>-1_pardus25_amd64.deb`) eklendi; paket `SHA256SUMS.txt`, tedarik zinciri provenance tasdiki, GitHub `Latest` sürüm yüklemesi ve uygulama içi güncelleyici dağıtım eşleştiricisine dahil edildi (derleme Debian 13 / Pardus 25 `glibc <= 2.41` ve bağımlılık uyumluluğunu hedefler; fiziksel Pardus 25 kurulumu üzerinde ayrıca çalışma zamanı testi yapılmamıştır).
+- **Sudo, Önbellek, İkon, GUI ve Paketleme Sertleştirmeleri (`1df7ae4`, `ae9cc1e`, `b127056`):** `--experimental-sudo` modunda `dpkg`/`apt install` için `PATH` içine `/usr/local/sbin:/usr/sbin:/sbin` eklenmesi, yazılabilir geçici `/etc/{passwd,group,shadow}` ve `root` `/bin/bash` kabuğu, `fuse-overlayfs` `0700` dizin maskeleri, `rootfs clean-cache` `flock`/FUSE kontrolleri, SafeBox ikon symlink/imza doğrulaması, `Özel` (`Custom`) profilin `TR <-> EN` dil geçişlerinde korunması ve `uidmap` / `fuse-overlayfs` / XFCE `skel` paketleme iyileştirmeleri bu sürümde birleştirildi.
+
+## English
+
+- **Pardus 25 (Debian 13 / Trixie) `.deb` Release Target:** Added a dedicated `pardus25` matrix target (`safebox_<version>-1_pardus25_amd64.deb`) built inside `debian:trixie` in `.github/workflows/release.yml`, wired into `SHA256SUMS.txt`, provenance attestation, GitHub `Latest` release publishing, and the in-app updater distro matcher (targets Debian 13 / Pardus 25 `glibc <= 2.41` and package dependency compatibility; not separately runtime-tested on a bare-metal Pardus 25 installation).
+- **Sudo, Cache, Icon, GUI & Packaging Hardening (`1df7ae4`, `ae9cc1e`, `b127056`):** Includes `/usr/local/sbin:/usr/sbin:/sbin` in guest-root `PATH` for `dpkg`/`apt install`, writable ephemeral `/etc/{passwd,group,shadow}` with `/bin/bash` for `root`, `0700` directory masks for `fuse-overlayfs`, `flock`/FUSE guards in `rootfs clean-cache`, SafeBox icon symlink/signature validation, `Custom` (`Özel`) profile persistence across `TR <-> EN` language switches, and `uidmap` / `fuse-overlayfs` / XFCE `skel` packaging alignments.
+
 # SafeBox v2.8.4 (2026-12-31)
 
 ## Türkçe

@@ -1729,6 +1729,8 @@ class TestSafeBoxStaticAndPackaging(unittest.TestCase):
         self.assertIn("--manifest-output", rel_text)
         self.assertIn("cargo-metadata.json", rel_text)
         self.assertIn("SHA256SUMS", rel_text)
+        self.assertIn("id: pardus25", rel_text)
+        self.assertIn("safebox_${VER}-1_pardus25_amd64.deb", rel_text)
         for line in rel_text.splitlines():
             m = re.match(r"^\s*uses:\s*([^\s#]+)", line)
             if m and not m.group(1).startswith("./"):
@@ -3259,13 +3261,13 @@ class TestSafeBoxCLIAndGUI(unittest.TestCase):
                 "other",
             )
 
-        # 2. .deb distro target matching (pardus23, debian12, debian13, ubuntu24.04)
+        # 2. .deb distro target matching (pardus23, pardus25, debian12, debian13, ubuntu24.04)
         with tempfile.TemporaryDirectory() as td:
             cases = [
                 ("ID=pardus\nVERSION_ID=\"23.2\"\n", "x86_64", "pardus23"),
                 ("ID=debian\nVERSION_ID=\"12\"\n", "x86_64", "debian12"),
                 ("ID=debian\nVERSION_ID=\"13\"\n", "x86_64", "debian13"),
-                ("ID=pardus\nVERSION_ID=\"25.0\"\n", "x86_64", "debian13"),
+                ("ID=pardus\nVERSION_ID=\"25.0\"\n", "x86_64", "pardus25"),
                 ("ID=ubuntu\nVERSION_ID=\"24.04\"\n", "x86_64", "ubuntu24.04"),
                 ("ID=ubuntu\nVERSION_ID=\"22.04\"\n", "x86_64", None),
                 ("ID=arch\n", "x86_64", None),
