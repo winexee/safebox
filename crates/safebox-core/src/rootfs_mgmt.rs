@@ -72,8 +72,19 @@ fn json_escape(raw: &str) -> String {
     out
 }
 
-/// Returns `true` if a SafeBox session appears active (live state PID or held session lock).
+/// Returns `true` if a SafeBox session appears active (held session lock or live state PID).
 pub fn is_session_active(paths: &RuntimePaths) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    if fs::symlink_metadata(&paths.lock_file)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.uid() == sys::current_euid())
+    {
+        if let Ok(lock_probe) = sys::open_secure_lock_file(&paths.lock_file) {
+            if matches!(sys::try_flock_exclusive(&lock_probe), Ok(false)) {
+                return true;
+            }
+        }
+    }
     if let Ok(Some(state_raw)) = sys::read_secure_to_string_if_exists(&paths.state_json) {
         for key in ["core_pid", "xephyr_pid"] {
             if let Some(pid) = extract_json_u32(&state_raw, key) {
@@ -329,6 +340,14 @@ pub fn inspect_rootfs_status(
 
 /// Safely removes unused RootFS cache directories when no session is active.
 pub fn clean_unused_rootfs_cache(paths: &RuntimePaths) -> Result<CacheCleanResult, String> {
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").ok();
+    clean_unused_rootfs_cache_with_mountinfo(paths, mountinfo.as_deref())
+}
+
+fn clean_unused_rootfs_cache_with_mountinfo(
+    paths: &RuntimePaths,
+    mountinfo_override: Option<&str>,
+) -> Result<CacheCleanResult, String> {
     if is_session_active(paths) {
         return Err(
             "Aktif SafeBox oturumu varken önbellek temizlenemez. Önce oturumu durdurun."
@@ -351,6 +370,34 @@ pub fn clean_unused_rootfs_cache(paths: &RuntimePaths) -> Result<CacheCleanResul
         }
         if !meta.is_dir() {
             continue;
+        }
+        if *name == "overlay-session" {
+            let persisted =
+                crate::lifecycle::read_persisted_fuse_mounts(&paths.fuse_overlay_mounts_file);
+            let stuck = crate::lifecycle::unmount_all_fuse_overlays(&persisted);
+            if stuck.is_empty() {
+                let _ = fs::remove_file(&paths.fuse_overlay_mounts_file);
+            } else {
+                let _ = crate::lifecycle::write_persisted_fuse_mounts(
+                    &paths.fuse_overlay_mounts_file,
+                    &stuck,
+                );
+                return Err(format!(
+                    "Aktif FUSE bağlaması ayrılamadığı için geçici OverlayFS dizini silinmedi: {}",
+                    stuck[0].display()
+                ));
+            }
+            let effective_mountinfo = mountinfo_override
+                .map(str::to_owned)
+                .or_else(|| fs::read_to_string("/proc/self/mountinfo").ok());
+            if let Some(raw) = effective_mountinfo.as_deref() {
+                if crate::lifecycle::has_active_mount_under_in_mountinfo(raw, &target) {
+                    return Err(format!(
+                        "Aktif FUSE bağlaması bulunduğu için geçici OverlayFS dizini silinmedi: {}",
+                        target.display()
+                    ));
+                }
+            }
         }
         let size_before = dir_size_no_follow(&target, 0);
         let warnings = quarantine::cleanup_quarantine_staging_dir(&target);
@@ -783,6 +830,34 @@ mod tests {
         assert!(res.removed_items >= 1);
         assert!(res.freed_bytes > 0);
         assert!(!mock_proc.exists());
+
+        // Startup race window: held flock on paths.lock_file WITHOUT state.json must block clean-cache
+        let held_lock = sys::open_secure_lock_file(&paths.lock_file).unwrap();
+        assert!(sys::try_flock_exclusive(&held_lock).unwrap());
+        assert!(!paths.state_json.exists());
+        assert!(is_session_active(&paths));
+        let ovl = paths.log_dir.join("overlay-session");
+        fs::create_dir_all(ovl.join("etc/merged")).unwrap();
+        let lock_err = clean_unused_rootfs_cache(&paths).unwrap_err();
+        assert!(lock_err.contains("Aktif SafeBox oturumu"), "err={lock_err}");
+        assert!(ovl.exists());
+        drop(held_lock);
+        assert!(!is_session_active(&paths));
+
+        // Active FUSE mount under overlay-session must also refuse deletion
+        let fake_mountinfo = format!(
+            "205 25 0:88 / {}/etc/merged rw - fuse.fuse-overlayfs fuse-overlayfs rw\n",
+            ovl.display()
+        );
+        let fuse_err =
+            clean_unused_rootfs_cache_with_mountinfo(&paths, Some(&fake_mountinfo)).unwrap_err();
+        assert!(fuse_err.contains("Aktif FUSE bağlaması"), "err={fuse_err}");
+        assert!(ovl.exists());
+
+        // Once unmounted, overlay-session cleans up cleanly
+        let clean_ok = clean_unused_rootfs_cache_with_mountinfo(&paths, Some("")).unwrap();
+        assert!(clean_ok.removed_items >= 1);
+        assert!(!ovl.exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

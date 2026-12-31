@@ -72,6 +72,7 @@ const ROOTFS_DESKTOP_PACKAGES: &[&str] = &[
 const STAGE2_CLEANUP_SCRIPT: &str = "\
 apt-get clean
 rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin /var/cache/apt/archives/*.deb /var/cache/apt/archives/partial/* /usr/share/man/* /usr/share/info/* /usr/share/groff/* /usr/share/lintian/* /tmp/*
+mkdir -p /var/cache/apt/archives/partial /var/lib/apt/lists/partial && chmod 0755 /var/cache/apt/archives/partial /var/lib/apt/lists/partial
 if [ -d /usr/share/doc ]; then find /usr/share/doc -mindepth 1 ! -type d ! -name copyright -delete && find /usr/share/doc -mindepth 1 -type d -empty -delete; fi
 if [ -d /usr/share/locale ]; then find /usr/share/locale -mindepth 1 -maxdepth 1 ! -name locale.alias ! -name C ! -name en ! -name 'en_*' ! -name tr ! -name 'tr_*' -exec rm -rf {} +; fi
 ";

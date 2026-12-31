@@ -19,6 +19,7 @@ export XDG_CONFIG_DIRS="/etc/xdg"
 if [ "${SAFEBOX_EXPERIMENTAL_SUDO:-0}" = "1" ] && [ "${EUID:-1000}" -eq 0 ]; then
     export USER=root
     export LOGNAME=root
+    export PATH="/home/safebox/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 else
     export USER=safebox
     export LOGNAME=safebox
@@ -60,12 +61,28 @@ mkdir -p "$XDG_RUNTIME_DIR" /tmp/.ICE-unix "$HOME/.local/bin" 2>/dev/null || tru
 chmod 0700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
 chmod 1777 /tmp/.ICE-unix 2>/dev/null || true
 
-if [ "${SAFEBOX_MULTI_UID:-0}" = "1" ] && [ "${EUID:-1000}" -eq 0 ]; then
+if [ "${SAFEBOX_WRITABLE_ROOTFS:-0}" = "1" ] || { [ "${SAFEBOX_MULTI_UID:-0}" = "1" ] && [ "${EUID:-1000}" -eq 0 ]; }; then
+    for _etc_f in passwd group shadow; do
+        if [ ! -e "/etc/${_etc_f}" ] && [ -r "/run/safebox/guest-etc/${_etc_f}" ] && [ -w /etc ]; then
+            cp "/run/safebox/guest-etc/${_etc_f}" "/etc/${_etc_f}" 2>/dev/null || true
+            if [ "$_etc_f" = "shadow" ]; then
+                chmod 0600 "/etc/${_etc_f}" 2>/dev/null || true
+            else
+                chmod 0644 "/etc/${_etc_f}" 2>/dev/null || true
+            fi
+        fi
+    done
+    unset _etc_f
     if [ -w /etc/group ] && ! grep -q '^safebox:' /etc/group 2>/dev/null; then
         printf 'safebox:x:1000:\n' >> /etc/group 2>/dev/null || true
     fi
-    if [ -w /etc/passwd ] && ! grep -q '^safebox:' /etc/passwd 2>/dev/null; then
-        printf 'safebox:x:1000:1000:SafeBox User:/home/safebox:/bin/bash\n' >> /etc/passwd 2>/dev/null || true
+    if [ -w /etc/passwd ]; then
+        if ! grep -q '^safebox:' /etc/passwd 2>/dev/null; then
+            printf 'safebox:x:1000:1000:SafeBox User:/home/safebox:/bin/bash\n' >> /etc/passwd 2>/dev/null || true
+        fi
+        if grep -q '^root:.*:/usr/sbin/nologin$' /etc/passwd 2>/dev/null || grep -q '^root:.*:/sbin/nologin$' /etc/passwd 2>/dev/null; then
+            sed -i 's|^\(root:[^:]*:[^:]*:[^:]*:[^:]*:[^:]*:\).*/nologin$|\1/bin/bash|' /etc/passwd 2>/dev/null || true
+        fi
     fi
 fi
 
@@ -73,6 +90,7 @@ if [ "${SAFEBOX_EXPERIMENTAL_SUDO:-0}" = "1" ] && [ "${EUID:-1000}" -eq 0 ]; the
     cat > "$HOME/.local/bin/sudo" << 'SUDOEOF'
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH="/home/safebox/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 run_shell=0
 target_user=""
 while [ "$#" -gt 0 ]; do
@@ -1274,7 +1292,7 @@ EOF
         /usr/share/icons/hicolor/scalable/apps/safebox.svg \
         /usr/share/icons/hicolor/128x128/apps/safebox.png \
         /usr/share/icons/hicolor/48x48/apps/safebox.png; do
-        if [ -r "$_sb_icon" ]; then
+        if [ -r "$_sb_icon" ] && [ -s "$_sb_icon" ]; then
             xfce_menu_icon="$_sb_icon"
             break
         fi

@@ -103,6 +103,7 @@ extern "C" {
     fn getuid() -> u32;
     fn geteuid() -> u32;
     fn getgid() -> u32;
+    fn getegid() -> u32;
     fn dup2(oldfd: i32, newfd: i32) -> i32;
     fn close(fd: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
@@ -251,6 +252,10 @@ pub fn current_euid() -> u32 {
 
 pub fn current_gid() -> u32 {
     unsafe { getgid() }
+}
+
+pub fn current_egid() -> u32 {
+    unsafe { getegid() }
 }
 
 pub(crate) fn username_for_uid_from_passwd(contents: &str, uid: u32) -> Option<String> {

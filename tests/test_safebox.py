@@ -244,6 +244,7 @@ class TestSafeBoxUserSettings(unittest.TestCase):
             "unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT PYTHONPATH",
             'for _safebox_var in "${!SNAP@}" "${!FLATPAK@}"; do',
             'export PATH="/home/safebox/.local/bin:/usr/local/bin:/usr/bin:/bin"',
+            'export PATH="/home/safebox/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"',
             'export XDG_DATA_DIRS="/usr/local/share:/usr/share"',
             'export XDG_CONFIG_DIRS="/etc/xdg"',
             "trust_default_desktop_files()",

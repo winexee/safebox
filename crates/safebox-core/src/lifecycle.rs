@@ -1182,6 +1182,19 @@ fn try_exec_multi_uid_bwrap(
     })
 }
 
+fn ensure_fallback_overlay_dirs_for_cmd(cmd: &[String]) -> Result<(), String> {
+    for window in cmd.windows(3) {
+        if window[0] == "--overlay" {
+            let upper = Path::new(&window[1]);
+            if let Some(overlay_dir) = upper.parent().filter(|p| !p.as_os_str().is_empty()) {
+                prepare_overlay_dirs(overlay_dir)?;
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn exec_bwrap_bridge(
     bwrap_json: &Path,
     seccomp_bpf: Option<&Path>,
@@ -1197,6 +1210,12 @@ pub(crate) fn exec_bwrap_bridge(
                     crate::safe_eprintln!(
                         "[UYARI] Multi-UID kurulumu başarısız ({reason}); güvenli tek-UID sarmalayıcısına düşülüyor."
                     );
+                    if let Err(err) = ensure_fallback_overlay_dirs_for_cmd(fb) {
+                        crate::safe_eprintln!(
+                            "[HATA] Yedek tek-UID OverlayFS dizinleri hazırlanamadı: {err}"
+                        );
+                        return 1;
+                    }
                     return exec_bwrap_direct(bwrap_json, seccomp_bpf, fb);
                 }
                 crate::safe_eprintln!("[HATA] Multi-UID kurulumu başarısız ({reason}).");
@@ -1771,20 +1790,102 @@ fn prepare_overlay_dirs(overlay_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn merge_etc_account_lines(base_raw: &str, guest_raw: &str, normalize_root_shell: bool) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = String::with_capacity(base_raw.len() + guest_raw.len() + 64);
+    for raw_line in base_raw.lines().chain(guest_raw.lines()) {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            out.push_str(trimmed);
+            out.push('\n');
+            continue;
+        }
+        let key = trimmed.split(':').next().unwrap_or("");
+        if key.is_empty() || !seen.insert(key.to_string()) {
+            continue;
+        }
+        if normalize_root_shell
+            && key == "root"
+            && (trimmed.ends_with(":/usr/sbin/nologin") || trimmed.ends_with(":/sbin/nologin"))
+        {
+            if let Some((prefix, _)) = trimmed.rsplit_once(':') {
+                out.push_str(prefix);
+                out.push_str(":/bin/bash\n");
+                continue;
+            }
+        }
+        out.push_str(trimmed);
+        out.push('\n');
+    }
+    out
+}
+
+fn seed_writable_overlay_etc(
+    rootfs: &Path,
+    share_dir: &Path,
+    etc_upper: &Path,
+) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    validate_cache_dir_no_symlink(etc_upper, "overlay-etc-upper")?;
+    fs::create_dir_all(etc_upper)
+        .map_err(|e| format!("Geçici /etc overlay dizini oluşturulamadı: {e}"))?;
+    fs::set_permissions(etc_upper, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("Geçici /etc overlay izinleri ayarlanamadı: {e}"))?;
+
+    for (name, mode) in [
+        ("passwd", 0o644u32),
+        ("group", 0o644u32),
+        ("shadow", 0o600u32),
+    ] {
+        let guest_src = share_dir.join("guest-etc").join(name);
+        let guest_raw = fs::read_to_string(&guest_src).unwrap_or_default();
+        let rootfs_src = rootfs.join("etc").join(name);
+        let base_raw = match fs::symlink_metadata(&rootfs_src) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                fs::read_to_string(&rootfs_src).unwrap_or_default()
+            }
+            _ => String::new(),
+        };
+        if base_raw.is_empty() && guest_raw.is_empty() {
+            continue;
+        }
+        let merged = merge_etc_account_lines(&base_raw, &guest_raw, name == "passwd");
+        let dst = etc_upper.join(name);
+        if fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "Güvensiz symlink /etc overlay hedefi reddedildi: {}",
+                dst.display()
+            ));
+        }
+        fs::write(&dst, merged.as_bytes())
+            .map_err(|e| format!("Geçici /etc/{name} yazılamadı: {e}"))?;
+        fs::set_permissions(&dst, fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("Geçici /etc/{name} izni ayarlanamadı: {e}"))?;
+    }
+    Ok(())
+}
+
 const FUSE_OVERLAY_CANDIDATE_DIRS: &[&str] = &[
     "etc", "usr", "var", "opt", "root", "bin", "sbin", "lib", "lib64",
 ];
 
-/// Returns real (non-symlink) directories inside `rootfs` to expose via `fuse-overlayfs`.
-/// Symlinks such as `/bin -> usr/bin` or `/lib -> usr/lib` are intentionally skipped so they
-/// resolve cleanly through the writable `/usr` overlay.
+/// Returns real (non-symlink), host-readable directories inside `rootfs` to expose via `fuse-overlayfs`.
+/// Symlinks such as `/bin -> usr/bin` are skipped so they resolve through `/usr`, and `0700`
+/// root-owned directories unreadable by host `euid` (such as `/root`) are skipped so they can
+/// be masked cleanly inside `bwrap` without failing `fuse-overlayfs` mount startup.
 fn collect_fuse_overlay_targets(rootfs: &Path) -> Vec<&'static str> {
     FUSE_OVERLAY_CANDIDATE_DIRS
         .iter()
         .copied()
         .filter(|name| {
-            fs::symlink_metadata(rootfs.join(name))
+            let dir = rootfs.join(name);
+            fs::symlink_metadata(&dir)
                 .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+                && fs::read_dir(&dir).is_ok()
         })
         .collect()
 }
@@ -1885,7 +1986,7 @@ fn is_path_mounted_in_mountinfo(mountinfo: &str, target: &Path) -> bool {
     })
 }
 
-fn has_active_mount_under_in_mountinfo(mountinfo: &str, dir: &Path) -> bool {
+pub(crate) fn has_active_mount_under_in_mountinfo(mountinfo: &str, dir: &Path) -> bool {
     mountinfo.lines().any(|line| {
         line.split_whitespace()
             .nth(4)
@@ -1939,7 +2040,7 @@ fn unmount_fuse_overlay_dir(mount_dir: &Path) -> bool {
 }
 
 /// Unmounts all `fuse-overlayfs` mountpoints in reverse order and returns any that remain mounted.
-fn unmount_all_fuse_overlays(mounts: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn unmount_all_fuse_overlays(mounts: &[PathBuf]) -> Vec<PathBuf> {
     let mut stuck = Vec::new();
     for mnt in mounts.iter().rev() {
         if !unmount_fuse_overlay_dir(mnt) {
@@ -1949,7 +2050,7 @@ fn unmount_all_fuse_overlays(mounts: &[PathBuf]) -> Vec<PathBuf> {
     stuck
 }
 
-fn read_persisted_fuse_mounts(path: &Path) -> Vec<PathBuf> {
+pub(crate) fn read_persisted_fuse_mounts(path: &Path) -> Vec<PathBuf> {
     sys::read_secure_to_string_if_exists(path)
         .ok()
         .flatten()
@@ -1963,7 +2064,7 @@ fn read_persisted_fuse_mounts(path: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-fn write_persisted_fuse_mounts(path: &Path, mounts: &[PathBuf]) -> Result<(), String> {
+pub(crate) fn write_persisted_fuse_mounts(path: &Path, mounts: &[PathBuf]) -> Result<(), String> {
     let mut buf = String::new();
     for mnt in mounts {
         buf.push_str(&mnt.to_string_lossy());
@@ -1972,8 +2073,25 @@ fn write_persisted_fuse_mounts(path: &Path, mounts: &[PathBuf]) -> Result<(), St
     sys::write_secure_file(path, buf.as_bytes())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn prepare_fuse_overlay_mounts(
     rootfs: &Path,
+    overlay_dir: &Path,
+    fuse_overlayfs_bin: &Path,
+    persisted_mounts_file: Option<&Path>,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    prepare_fuse_overlay_mounts_with_share(
+        rootfs,
+        None,
+        overlay_dir,
+        fuse_overlayfs_bin,
+        persisted_mounts_file,
+    )
+}
+
+fn prepare_fuse_overlay_mounts_with_share(
+    rootfs: &Path,
+    share_dir: Option<&Path>,
     overlay_dir: &Path,
     fuse_overlayfs_bin: &Path,
     persisted_mounts_file: Option<&Path>,
@@ -2015,11 +2133,19 @@ fn prepare_fuse_overlay_mounts(
                 "fuse-overlayfs dizini hazırlanamadı ({name}): {err}"
             ));
         }
+        if name == "etc" {
+            if let Some(sd) = share_dir {
+                if let Err(err) = seed_writable_overlay_etc(rootfs, sd, &upper) {
+                    rollback_mounts(&mounted);
+                    return Err(err);
+                }
+            }
+        }
         let opt = build_fuse_overlay_mount_option_with_squash(
             &lower,
             &upper,
             &work,
-            Some((sys::current_euid(), sys::current_gid())),
+            Some((sys::current_euid(), sys::current_egid())),
         );
         let mut child = match Command::new(fuse_overlayfs_bin)
             .args(["-o", &opt])
@@ -2206,7 +2332,7 @@ fn prepare_squashfs_rootfs(
                     &mount_dir,
                     writable_rootfs,
                     sys::current_euid(),
-                    sys::current_gid(),
+                    sys::current_egid(),
                 ))
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
@@ -2402,19 +2528,29 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
         }
     };
 
-    match sys::try_flock_exclusive(&lock_file) {
-        Ok(true) => {}
-        Ok(false) => {
-            log_early_error(
-                &paths.engine_log,
-                "[HATA] SafeBox zaten çalışıyor. Aynı anda birden fazla oturum açılamaz.",
-            );
-            return sys::EXIT_ALREADY_RUNNING;
+    let mut acquired_lock = false;
+    for attempt in 0..3 {
+        match sys::try_flock_exclusive(&lock_file) {
+            Ok(true) => {
+                acquired_lock = true;
+                break;
+            }
+            Ok(false) if attempt < 2 => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(false) => break,
+            Err(e) => {
+                log_early_error(&paths.engine_log, &format!("[HATA] Kilit alınamadı: {e}"));
+                return 1;
+            }
         }
-        Err(e) => {
-            log_early_error(&paths.engine_log, &format!("[HATA] Kilit alınamadı: {e}"));
-            return 1;
-        }
+    }
+    if !acquired_lock {
+        log_early_error(
+            &paths.engine_log,
+            "[HATA] SafeBox zaten çalışıyor. Aynı anda birden fazla oturum açılamaz.",
+        );
+        return sys::EXIT_ALREADY_RUNNING;
     }
 
     stop_user_scope();
@@ -2546,6 +2682,48 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
         return code;
     }
 
+    let bwrap_features = probe_bwrap_features(&bwrap_bin);
+    let unmapped_owner = if cfg.effective_writable_rootfs() {
+        rootfs_has_unmapped_owner(&cfg.rootfs, sys::current_euid(), sys::current_egid())
+    } else {
+        false
+    };
+    let use_native_bwrap_overlay = bwrap_supports_overlay(&bwrap_bin) && !unmapped_owner;
+    let mut multi_uid_spec: Option<MultiUidSpec> = None;
+    if cfg.experimental_sudo {
+        if cfg.mode != SandboxMode::Rootfs {
+            guard.log_line(
+                "[HATA] Deneysel yükseltilmiş yetki (sudo) yalnızca Tam İzole RootFS modunda kullanılabilir.",
+            );
+            return sys::EXIT_INVALID_ARGS;
+        }
+        match detect_multi_uid_support() {
+            Ok(spec) => {
+                if !use_native_bwrap_overlay {
+                    guard.log_line(
+                        "[UYARI] fuse-overlayfs yedek motoru ile Multi-UID deneysel sudo birlikte çalışırken alt kullanıcı (_apt vb.) izin/chown kısıtları yaşanabilir; oturum güvenli tek-UID sarmalayıcısına geçiriliyor. Tam Multi-UID yazılabilir katman için bwrap >= 0.9 (--overlay-src) önerilir.",
+                    );
+                } else {
+                    guard.log_line(&format!(
+                        "[BİLGİ] Multi-UID kullanıcı ad alanı etkinleştiriliyor (newuidmap/newgidmap, subuid={}:{}, subgid={}:{}).",
+                        spec.subuid_start, spec.subuid_count, spec.subgid_start, spec.subgid_count
+                    ));
+                    if cfg.effective_writable_rootfs() && bwrap_features.tmp_overlay {
+                        guard.log_line(
+                            "[BİLGİ] Multi-UID yazılabilir katman bellek içi --tmp-overlay ile başlatılıyor.",
+                        );
+                    }
+                    multi_uid_spec = Some(spec);
+                }
+            }
+            Err(reason) => {
+                guard.log_line(&format!(
+                    "[UYARI] Multi-UID kullanıcı ad alanı kullanılamıyor ({reason}); güvenli tek-UID sarmalayıcısına düşülüyor."
+                ));
+            }
+        }
+    }
+
     let mut fuse_overlay_binds: Vec<(PathBuf, String)> = Vec::new();
     if cfg.effective_writable_rootfs() {
         if cfg.mode != SandboxMode::Rootfs {
@@ -2559,19 +2737,39 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
                 "[BİLGİ] Sanal alan içi tam yetki (guest root / sudo) için geçici yazılabilir sistem katmanı (OverlayFS) otomatik etkinleştirildi.",
             );
         }
-        let unmapped_owner =
-            rootfs_has_unmapped_owner(&cfg.rootfs, sys::current_euid(), sys::current_gid());
-        if bwrap_supports_overlay(&bwrap_bin) && !unmapped_owner {
-            if let Err(err) = prepare_overlay_dirs(&paths.overlay_dir) {
-                guard.log_line(&format!(
-                    "[HATA] Geçici OverlayFS dizinleri hazırlanamadı: {err}"
-                ));
-                return 1;
+        if use_native_bwrap_overlay {
+            if multi_uid_spec.is_some() && bwrap_features.tmp_overlay {
+                if let Err(err) =
+                    validate_cache_dir_no_symlink(&paths.overlay_dir, "overlay-session")
+                        .and_then(|()| remove_overlay_dir_checked(&paths.overlay_dir))
+                {
+                    guard.log_line(&format!(
+                        "[HATA] Önceki geçici OverlayFS dizini doğrulanamadı/temizlenemedi: {err}"
+                    ));
+                    return 1;
+                }
+                guard.overlay_dir = Some(paths.overlay_dir.clone());
+                guard.log_line(
+                    "[BİLGİ] Yazılabilir sistem katmanı etkinleştirildi (motor: bwrap --tmp-overlay).",
+                );
+            } else {
+                if let Err(err) = prepare_overlay_dirs(&paths.overlay_dir).and_then(|()| {
+                    seed_writable_overlay_etc(
+                        &cfg.rootfs,
+                        &cfg.share_dir,
+                        &paths.overlay_dir.join("upper/etc"),
+                    )
+                }) {
+                    guard.log_line(&format!(
+                        "[HATA] Geçici OverlayFS dizinleri hazırlanamadı: {err}"
+                    ));
+                    return 1;
+                }
+                guard.overlay_dir = Some(paths.overlay_dir.clone());
+                guard.log_line(
+                    "[BİLGİ] Yazılabilir sistem katmanı etkinleştirildi (motor: bwrap --overlay).",
+                );
             }
-            guard.overlay_dir = Some(paths.overlay_dir.clone());
-            guard.log_line(
-                "[BİLGİ] Yazılabilir sistem katmanı etkinleştirildi (motor: bwrap --overlay).",
-            );
         } else {
             if unmapped_owner {
                 guard.log_line(
@@ -2610,8 +2808,9 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
                 ));
                 return 1;
             }
-            match prepare_fuse_overlay_mounts(
+            match prepare_fuse_overlay_mounts_with_share(
                 &cfg.rootfs,
+                Some(&cfg.share_dir),
                 &paths.overlay_dir,
                 &fuse_overlayfs_bin,
                 Some(&paths.fuse_overlay_mounts_file),
@@ -2634,41 +2833,6 @@ pub(crate) fn run_engine(mut cfg: SandboxConfig) -> i32 {
         guard.log_line(
             "[UYARI] Geçici yazılabilir sistem katmanı (OverlayFS) etkin; oturum kapanınca tüm sistem değişiklikleri silinecek.",
         );
-    }
-    let bwrap_features = probe_bwrap_features(&bwrap_bin);
-    let mut multi_uid_spec: Option<MultiUidSpec> = None;
-    if cfg.experimental_sudo {
-        if cfg.mode != SandboxMode::Rootfs {
-            guard.log_line(
-                "[HATA] Deneysel yükseltilmiş yetki (sudo) yalnızca Tam İzole RootFS modunda kullanılabilir.",
-            );
-            return sys::EXIT_INVALID_ARGS;
-        }
-        match detect_multi_uid_support() {
-            Ok(spec) => {
-                if !fuse_overlay_binds.is_empty() {
-                    guard.log_line(
-                        "[UYARI] fuse-overlayfs yedek motoru ile Multi-UID deneysel sudo birlikte çalışırken alt kullanıcı (_apt vb.) izin/chown kısıtları yaşanabilir; oturum güvenli tek-UID sarmalayıcısına geçiriliyor. Tam Multi-UID yazılabilir katman için bwrap >= 0.9 (--overlay-src) önerilir.",
-                    );
-                } else {
-                    guard.log_line(&format!(
-                        "[BİLGİ] Multi-UID kullanıcı ad alanı etkinleştiriliyor (newuidmap/newgidmap, subuid={}:{}, subgid={}:{}).",
-                        spec.subuid_start, spec.subuid_count, spec.subgid_start, spec.subgid_count
-                    ));
-                    if cfg.effective_writable_rootfs() && bwrap_features.tmp_overlay {
-                        guard.log_line(
-                            "[BİLGİ] Multi-UID yazılabilir katman bellek içi --tmp-overlay ile başlatılıyor.",
-                        );
-                    }
-                    multi_uid_spec = Some(spec);
-                }
-            }
-            Err(reason) => {
-                guard.log_line(&format!(
-                    "[UYARI] Multi-UID kullanıcı ad alanı kullanılamıyor ({reason}); güvenli tek-UID sarmalayıcısına düşülüyor."
-                ));
-            }
-        }
     }
 
     let Some(taskset_bin) = find_in_path("taskset") else {
@@ -4761,9 +4925,18 @@ mod tests {
         fs::create_dir_all(tmp.join("usr")).unwrap();
         fs::create_dir_all(tmp.join("etc")).unwrap();
         let euid = sys::current_euid();
-        let gid = sys::current_gid();
-        assert!(!rootfs_has_unmapped_owner(&tmp, euid, gid));
-        assert!(rootfs_has_unmapped_owner(&tmp, euid.wrapping_add(1), gid));
+        let egid = sys::current_egid();
+        assert!(!rootfs_has_unmapped_owner(&tmp, euid, egid));
+        assert!(rootfs_has_unmapped_owner(&tmp, euid.wrapping_add(1), egid));
+
+        let merged = merge_etc_account_lines(
+            "root:x:0:0:root:/root:/usr/sbin/nologin\n_apt:x:100:65534::/nonexistent:/usr/sbin/nologin\n",
+            "root:x:0:0:root:/root:/bin/bash\nsafebox:x:1000:1000:SafeBox User:/home/safebox:/bin/bash\n",
+            true,
+        );
+        assert!(merged.contains("root:x:0:0:root:/root:/bin/bash\n"));
+        assert!(merged.contains("_apt:x:100:65534::/nonexistent:/usr/sbin/nologin\n"));
+        assert!(merged.contains("safebox:x:1000:1000:SafeBox User:/home/safebox:/bin/bash\n"));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

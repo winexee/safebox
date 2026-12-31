@@ -532,6 +532,11 @@ pub(crate) fn build_bwrap_args_with_options(
                     for (merged_host, guest_target) in fuse_overlay_binds {
                         push_bind(&mut args, "--bind", merged_host, guest_target);
                     }
+                    for masked_dir in
+                        collect_unreadable_rootfs_mask_dirs(&cfg.rootfs, fuse_overlay_binds)
+                    {
+                        args.extend(["--tmpfs".into(), masked_dir]);
+                    }
                 } else if features.multi_uid && features.tmp_overlay {
                     // Option A: in-memory --tmp-overlay leaves zero subuid-owned files on host disk.
                     args.extend([
@@ -555,9 +560,20 @@ pub(crate) fn build_bwrap_args_with_options(
             } else {
                 push_bind(&mut args, "--ro-bind", &cfg.rootfs, "/");
             }
-            // In multi-UID writable mode, keep the RootFS's own /etc/{passwd,group,shadow}
-            // writable on the overlay so apt/dpkg/adduser can use system accounts (_apt, etc.).
-            let guest_etc_files: &[&str] = if features.multi_uid && effective_writable {
+            for f in [
+                "passwd",
+                "group",
+                "shadow",
+                "nsswitch.conf",
+                "hostname",
+                "hosts",
+            ] {
+                reject_if_rootfs_symlink(&cfg.rootfs.join("etc").join(f), f)?;
+            }
+            // In writable / sudo RootFS mode (both single-UID and multi-UID), keep
+            // /etc/{passwd,group,shadow} on the temporary writable overlay rather than
+            // --ro-bind so apt/dpkg/adduser can manage system accounts without EROFS.
+            let guest_etc_files: &[&str] = if effective_writable {
                 &["nsswitch.conf", "hostname", "hosts"]
             } else {
                 &[
@@ -571,7 +587,6 @@ pub(crate) fn build_bwrap_args_with_options(
             };
             let use_mock_host_files = cfg.identity_mask || guest_hostname != DEFAULT_HOSTNAME;
             for &f in guest_etc_files {
-                reject_if_rootfs_symlink(&cfg.rootfs.join("etc").join(f), f)?;
                 let src = if use_mock_host_files && matches!(f, "hostname" | "hosts") {
                     paths.etc_mock_dir.join(f)
                 } else {
@@ -735,8 +750,10 @@ pub(crate) fn build_bwrap_args_with_options(
         "XDG_RUNTIME_DIR".into(),
         "/run/user/1000".into(),
     ]);
-    if cfg.identity_mask {
+    if cfg.identity_mask || effective_writable {
         args.extend(["--dir".into(), "/run/safebox".into()]);
+    }
+    if cfg.identity_mask {
         push_bind(
             &mut args,
             "--ro-bind",
@@ -744,10 +761,23 @@ pub(crate) fn build_bwrap_args_with_options(
             "/run/safebox/utc.tzif",
         );
     }
+    if effective_writable {
+        push_bind(
+            &mut args,
+            "--ro-bind",
+            &cfg.share_dir.join("guest-etc"),
+            "/run/safebox/guest-etc",
+        );
+    }
     let guest_user = if cfg.experimental_sudo {
         "root"
     } else {
         "safebox"
+    };
+    let guest_path = if cfg.experimental_sudo {
+        "/home/safebox/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    } else {
+        "/home/safebox/.local/bin:/usr/local/bin:/usr/bin:/bin"
     };
     args.extend([
         "--dir".into(),
@@ -766,7 +796,7 @@ pub(crate) fn build_bwrap_args_with_options(
         disp.to_string(),
         "--setenv".into(),
         "PATH".into(),
-        "/home/safebox/.local/bin:/usr/local/bin:/usr/bin:/bin".into(),
+        guest_path.into(),
         "--setenv".into(),
         "SAFEBOX_SHARE".into(),
         if share_enabled { "1" } else { "0" }.into(),
@@ -1115,6 +1145,76 @@ pub(crate) fn build_bwrap_args_with_options(
     Ok(args)
 }
 
+fn collect_unreadable_rootfs_mask_dirs(
+    rootfs: &Path,
+    fuse_overlay_binds: &[(PathBuf, String)],
+) -> Vec<String> {
+    let mut masked = Vec::new();
+    for top in ["root", "etc", "usr", "var", "opt", "srv", "mnt", "media"] {
+        let guest_path = format!("/{top}");
+        if fuse_overlay_binds.iter().any(|(_, dst)| dst == &guest_path) {
+            continue;
+        }
+        let dir = rootfs.join(top);
+        if fs::symlink_metadata(&dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            && fs::read_dir(&dir).is_err()
+        {
+            masked.push(guest_path);
+        }
+    }
+    for sub in [
+        "etc/ssl/private",
+        "etc/polkit-1/localauthority",
+        "var/cache/ldconfig",
+        "var/cache/apt/archives/partial",
+        "var/lib/apt/lists/partial",
+        "var/lib/polkit-1",
+        "var/lib/private",
+    ] {
+        let dir = rootfs.join(sub);
+        if fs::symlink_metadata(&dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            && fs::read_dir(&dir).is_err()
+        {
+            masked.push(format!("/{sub}"));
+        }
+    }
+    masked
+}
+
+fn is_valid_safebox_icon_file(path: &Path, is_svg: bool) -> bool {
+    const MAX_ICON_BYTES: u64 = 4 * 1024 * 1024;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() == 0
+        || meta.len() > MAX_ICON_BYTES
+    {
+        return false;
+    }
+    if is_svg {
+        let Ok(bytes) = fs::read(path) else {
+            return false;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return false;
+        };
+        !text.contains('\0')
+            && text.contains("<svg")
+            && (text.contains("</svg>") || text.contains("/>"))
+    } else {
+        if meta.len() < 8 {
+            return false;
+        }
+        let Ok(mut file) = fs::File::open(path) else {
+            return false;
+        };
+        let mut sig = [0u8; 8];
+        std::io::Read::read_exact(&mut file, &mut sig).is_ok() && &sig == b"\x89PNG\r\n\x1a\n"
+    }
+}
+
 fn resolve_safebox_icon(share_dir: &Path) -> Option<(PathBuf, &'static str)> {
     let mut candidates: Vec<(PathBuf, &'static str)> = vec![(
         share_dir.join("safebox.svg"),
@@ -1138,7 +1238,9 @@ fn resolve_safebox_icon(share_dir: &Path) -> Option<(PathBuf, &'static str)> {
             ));
         }
     }
-    candidates.into_iter().find(|(path, _)| path.is_file())
+    candidates
+        .into_iter()
+        .find(|(path, dst)| is_valid_safebox_icon_file(path, dst.ends_with(".svg")))
 }
 
 fn resolve_guest_lang(safebox_lang: Option<&str>, host_lang: Option<&str>) -> Option<String> {
@@ -2105,6 +2207,33 @@ mod tests {
         assert!(sudo_args
             .windows(3)
             .any(|w| w == ["--setenv", "SHELL", "/bin/bash"]));
+        assert!(sudo_args.windows(3).any(|w| {
+            w[0] == "--setenv"
+                && w[1] == "PATH"
+                && w[2].contains("/usr/local/sbin")
+                && w[2].contains("/usr/sbin")
+                && w[2].contains("/sbin")
+        }));
+        assert!(default_args.windows(3).any(|w| {
+            w == [
+                "--setenv",
+                "PATH",
+                "/home/safebox/.local/bin:/usr/local/bin:/usr/bin:/bin",
+            ]
+        }));
+        for omitted in ["/etc/passwd", "/etc/group", "/etc/shadow"] {
+            assert!(
+                !sudo_args.windows(3).any(|w| w[2] == omitted),
+                "single-UID sudo mode must leave {omitted} writable on overlay"
+            );
+            assert!(
+                !writable_args.windows(3).any(|w| w[2] == omitted),
+                "writable mode must leave {omitted} writable on overlay"
+            );
+        }
+        assert!(sudo_args
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[2] == "/run/safebox/guest-etc"));
         // Host-imported files stay strictly read-only even in guest root mode.
         assert!(sudo_args.windows(3).any(|w| {
             w[0] == "--ro-bind" && w[2] == "/home/safebox/Imported/sample-import.txt"
@@ -2768,13 +2897,58 @@ mod tests {
         // PNG fallback when SVG is absent
         let png_path = tmp.join("isolated/share/icons/hicolor/48x48/apps/safebox.png");
         fs::create_dir_all(png_path.parent().unwrap()).unwrap();
-        fs::write(&png_path, b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(&png_path, b"\x89PNG\r\n\x1a\nIHDRDATA").unwrap();
         let resolved_png = resolve_safebox_icon(&empty_share).expect("png fallback should resolve");
         assert_eq!(resolved_png.0, png_path);
         assert_eq!(
             resolved_png.1,
             "/home/safebox/.local/share/safebox-icon.png"
         );
+
+        // 0-byte, corrupt SVG, corrupt PNG, and symlinked icons must all be rejected
+        let bad_share = tmp.join("bad_icons/share/safebox");
+        fs::create_dir_all(&bad_share).unwrap();
+        let bad_svg = bad_share.join("safebox.svg");
+        let bad_png = bad_share.join("safebox.png");
+        // 0-byte files rejected
+        fs::write(&bad_svg, b"").unwrap();
+        fs::write(&bad_png, b"").unwrap();
+        assert!(resolve_safebox_icon(&bad_share).is_none());
+        // Corrupt contents rejected
+        fs::write(&bad_svg, b"not an svg file").unwrap();
+        fs::write(&bad_png, b"notapng!12345678").unwrap();
+        assert!(resolve_safebox_icon(&bad_share).is_none());
+        // Symlinked icon rejected even when pointing to a valid SVG
+        fs::remove_file(&bad_svg).unwrap();
+        fs::remove_file(&bad_png).unwrap();
+        let valid_target = tmp.join("valid-outside.svg");
+        fs::write(
+            &valid_target,
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&valid_target, &bad_svg).unwrap();
+        std::os::unix::fs::symlink(&png_path, &bad_png).unwrap();
+        assert!(resolve_safebox_icon(&bad_share).is_none());
+
+        // Host-unreadable 0700/0000 directories are masked with --tmpfs when fuse_overlay_binds is active
+        if sys::current_euid() != 0 {
+            let locked_root = rootfs.join("root");
+            let locked_ssl = rootfs.join("etc/ssl/private");
+            fs::create_dir_all(&locked_root).unwrap();
+            fs::create_dir_all(&locked_ssl).unwrap();
+            fs::set_permissions(&locked_root, fs::Permissions::from_mode(0o000)).unwrap();
+            fs::set_permissions(&locked_ssl, fs::Permissions::from_mode(0o000)).unwrap();
+            let binds = vec![(paths.overlay_dir.join("etc/merged"), "/etc".to_string())];
+            let masks = collect_unreadable_rootfs_mask_dirs(&rootfs, &binds);
+            fs::set_permissions(&locked_root, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&locked_ssl, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(masks.contains(&"/root".to_string()), "masks={masks:?}");
+            assert!(
+                masks.contains(&"/etc/ssl/private".to_string()),
+                "masks={masks:?}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }
