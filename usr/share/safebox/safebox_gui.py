@@ -2058,7 +2058,7 @@ class SafeBoxGUI:
         seg_box.add_css_class("sb-profile-segment")
         seg_box.set_valign(Gtk.Align.CENTER)
         self.profile_buttons = {}
-        for idx, profile in enumerate(SECURITY_PROFILES):
+        for profile in (*SECURITY_PROFILES, "custom"):
             btn = Gtk.ToggleButton()
             self._bind(btn, "set_label", f"active_profile_{profile}")
             btn.connect("toggled", self._on_profile_button_toggled, profile)
@@ -2292,6 +2292,34 @@ class SafeBoxGUI:
                     button.set_active(True)
                 finally:
                     self._updating_settings = False
+            return
+        if profile == "custom":
+            self.selected_profile = "custom"
+            self.active_profile_name = "custom"
+            if hasattr(self, "profile_badge"):
+                profile_name = translate(self.language, "active_profile_custom")
+                self.profile_badge.set_text(
+                    translate(
+                        self.language, "active_profile_badge", profile=profile_name
+                    )
+                )
+            if hasattr(self, "profile_combo"):
+                prev_updating = self._updating_settings
+                self._updating_settings = True
+                try:
+                    if self.profile_combo.get_selected() != 0:
+                        self.profile_combo.set_selected(0)
+                finally:
+                    self._updating_settings = prev_updating
+                self.profile_combo.set_subtitle(
+                    translate(self.language, "security_profile_custom_hint")
+                )
+            if hasattr(self, "profile_segment_row"):
+                self.profile_segment_row.set_subtitle(
+                    translate(self.language, "security_profile_custom_hint")
+                )
+            self._sync_profile_buttons()
+            self._update_overview_summary()
             return
         target_idx = SECURITY_PROFILES.index(profile) + 1
         if self.profile_combo.get_selected() != target_idx:

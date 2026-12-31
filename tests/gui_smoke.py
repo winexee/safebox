@@ -313,6 +313,33 @@ def main():
                 assert gui.active_profile_name == "strict", gui.active_profile_name
                 assert gui.profile_combo.get_selected() == 1
                 assert gui.sandbox_mode_combo.get_selected() == 1
+
+                # Verify 4th "Custom / Özel" security profile pill button behavior.
+                assert list(gui.profile_buttons.keys()) == ["strict", "balanced", "dev", "custom"]
+                assert gui.profile_buttons["strict"].get_active()
+                assert not gui.profile_buttons["custom"].get_active()
+                # Modifying a permission switch after Strict automatically activates Custom + hint.
+                gui.chk_net.set_active(True)
+                assert gui.active_profile_name == "custom", gui.active_profile_name
+                assert gui.profile_buttons["custom"].get_active()
+                assert not gui.profile_buttons["strict"].get_active()
+                assert gui.profile_segment_row.get_subtitle() == safebox_gui_state.translate(
+                    gui.language, "security_profile_custom_hint"
+                )
+                # Clicking Strict resets switches back to Strict defaults.
+                gui.profile_buttons["strict"].set_active(True)
+                assert gui.active_profile_name == "strict", gui.active_profile_name
+                assert not gui.chk_net.get_active()
+                assert gui.profile_buttons["strict"].get_active()
+                assert not gui.profile_buttons["custom"].get_active()
+                # Clicking Custom directly preserves current switch states.
+                gui.profile_buttons["custom"].set_active(True)
+                assert gui.active_profile_name == "custom", gui.active_profile_name
+                assert not gui.chk_net.get_active()
+                assert gui.profile_buttons["custom"].get_active()
+                # Restore Strict before continuing existing smoke checks.
+                gui.profile_buttons["strict"].set_active(True)
+                assert gui.active_profile_name == "strict", gui.active_profile_name
                 assert not gui.chk_net.get_active()
                 assert not gui.chk_audio.get_active()
                 assert not gui.chk_share.get_active()
