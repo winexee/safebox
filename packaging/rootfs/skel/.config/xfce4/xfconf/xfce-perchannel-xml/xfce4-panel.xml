@@ -32,6 +32,7 @@
   <property name="plugins" type="empty">
     <property name="plugin-1" type="string" value="whiskermenu">
       <property name="button-title" type="string" value="Uygulamalar"/>
+      <property name="button-icon" type="string" value="/usr/share/icons/hicolor/scalable/apps/safebox.svg"/>
       <property name="show-button-title" type="bool" value="true"/>
     </property>
     <property name="plugin-2" type="string" value="launcher">

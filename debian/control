@@ -37,8 +37,8 @@ Depends: ${misc:Depends},
          fuse-overlayfs,
          squashfuse | squashfs-tools,
          systemd
-Recommends: squashfuse, squashfs-tools, pulseaudio-utils | pipewire-pulse
-Suggests: debootstrap, uidmap, xsel | xclip
+Recommends: squashfuse, squashfs-tools, uidmap, pulseaudio-utils | pipewire-pulse
+Suggests: debootstrap, xsel | xclip
 Description: Namespace tabanlı izole konteyner masaüstü ortamı
  SafeBox; Bubblewrap, Xephyr ve Openbox/IceWM/XFCE oturumlarını
  birleştirerek Salt Okunur Ana Sistem veya İzole RootFS modunda çalışan

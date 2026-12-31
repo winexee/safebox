@@ -313,6 +313,10 @@ python3 "${REPO_ROOT}/packaging/rootfs/generate-wallpaper.py" \
     "${ROOTFS_DIR}/usr/share/backgrounds/safebox/safebox-wallpaper.png"
 chmod 0644 "${ROOTFS_DIR}/usr/share/backgrounds/safebox/safebox-wallpaper.png"
 
+mkdir -p "${ROOTFS_DIR}/usr/share/icons/hicolor/scalable/apps"
+install -m 0644 "${REPO_ROOT}/usr/share/icons/hicolor/scalable/apps/safebox.svg" \
+    "${ROOTFS_DIR}/usr/share/icons/hicolor/scalable/apps/safebox.svg"
+
 mkdir -p "${ROOTFS_DIR}/etc/skel/.config"
 cp -a "${REPO_ROOT}/packaging/rootfs/skel/.config/." "${ROOTFS_DIR}/etc/skel/.config/"
 

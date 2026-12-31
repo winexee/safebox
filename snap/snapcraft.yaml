@@ -86,6 +86,8 @@ parts:
       - dbus-x11
       - dbus-daemon
       - debootstrap
+      - fuse3
+      - fuse-overlayfs
       - squashfuse
       - squashfs-tools
       - pulseaudio-utils

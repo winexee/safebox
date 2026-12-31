@@ -1,7 +1,7 @@
 favorites=xfce4-terminal.desktop,thunar.desktop,firefox-esr.desktop,mousepad.desktop,xfce4-taskmanager.desktop
 recent=
 button-title=Uygulamalar
-button-icon=applications-system
+button-icon=/usr/share/icons/hicolor/scalable/apps/safebox.svg
 button-single-row=false
 show-button-title=true
 show-button-icon=true
