@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20LTS-orange.svg)](https://ubuntu.com/)
-[![Release](https://img.shields.io/badge/Release-v2.8.1-brightgreen.svg)](https://github.com/winexee/safebox/releases)
+[![Release](https://img.shields.io/badge/Release-v2.8.2-brightgreen.svg)](https://github.com/winexee/safebox/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.82+-black.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![Bash](https://img.shields.io/badge/Bash-5.0+-red.svg)](https://www.gnu.org/software/bash/)
@@ -12,7 +12,7 @@
 
 SafeBox, Linux üzerinde ayrı ve geçici bir masaüstü oturumu sunan, **Rust** ve **Bubblewrap** tabanlı bir **katmanlı uygulama ve dosya sistemi yalıtımı** (defense-in-depth) aracıdır. Kişisel dosyalarınızı ve ana sistem dizinlerini korumaya yardımcı olur; ancak bir hipervizör veya donanım tabanlı sanal makine (VM) değildir ve ana makinenin Linux çekirdeğini paylaşır.
 
-**v2.8.1:** `--experimental-sudo` ve yazılabilir RootFS modunda `squashfuse` / `fuse-overlayfs` UID/GID eşlemesi ile `/var/lib/apt/lists/partial` yazma, `apt update` ve dosya silme işlemlerini düzelten, ayrıca XFCE `Uygulamalar` menü butonunda SafeBox simgesini salt-okunur bağlayıp etkinleştiren bakım sürümüdür (GTK 4.8.3 / Libadwaita 1.2.2 uyumlu). Yayımlanan paketler gömülü XFCE `rootfs.squashfs` imajını içerir; `Host Read-Only` yalnızca kullanıcı açıkça seçtiğinde çalışır.
+**v2.8.2:** Güvenlik Profili satırına `Özel` (`Custom`) seçeneğini ekleyen (izin anahtarları `Sıkı`, `Dengeli` veya `Esnek` sonrasında değiştirildiğinde otomatik olarak `Özel` seçili hâle gelir) bakım sürümüdür (GTK 4.8.3 / Libadwaita 1.2.2 uyumlu). Yayımlanan paketler gömülü XFCE `rootfs.squashfs` imajını içerir; `Host Read-Only` yalnızca kullanıcı açıkça seçtiğinde çalışır.
 
 > **Yalıtım sınırı:** SafeBox katmanlı uygulama ve dosya sistemi yalıtımı sağlar; donanım sanallaştırması değildir. Konuk uygulamalar ana makinenin Linux çekirdeğini paylaşır. Gerçek zararlı yazılım analizi veya çekirdek düzeyinde ayrım gerektiren işler için QEMU/KVM gibi bir sanal makine kullanın.
 
@@ -146,16 +146,16 @@ Aşağıdaki liste `İzinler ve Paylaşım` sayfasındaki tüm gerçek seçenekl
 
 ### Hazır Dağıtım Paketleri (Önerilen)
 
-Her dağıtım için uygun `v2.8.1` paketini [GitHub Releases (Latest)](https://github.com/winexee/safebox/releases/latest) sayfasından indirin ve `SHA256SUMS.txt` ile doğrulayın:
+Her dağıtım için uygun `v2.8.2` paketini [GitHub Releases (Latest)](https://github.com/winexee/safebox/releases/latest) sayfasından indirin ve `SHA256SUMS.txt` ile doğrulayın:
 
 | Dağıtım | İndirilecek Paket | Kurulum Komutu |
 |---|---|---|
-| **Debian 12 (Bookworm) / LMDE 6** | `safebox_2.8.1-1_debian12_amd64.deb` | `sudo apt install ./safebox_2.8.1-1_debian12_amd64.deb` |
-| **Pardus 23** | `safebox_2.8.1-1_pardus23_amd64.deb` | `sudo apt install ./safebox_2.8.1-1_pardus23_amd64.deb` |
-| **Debian 13 (Trixie) / Pardus 25** | `safebox_2.8.1-1_debian13_amd64.deb` | `sudo apt install ./safebox_2.8.1-1_debian13_amd64.deb` |
-| **Ubuntu 24.04+ / Mint 22+ / Pop!_OS** | `safebox_2.8.1-1_ubuntu24.04_amd64.deb` | `sudo apt install ./safebox_2.8.1-1_ubuntu24.04_amd64.deb` |
+| **Debian 12 (Bookworm) / LMDE 6** | `safebox_2.8.2-1_debian12_amd64.deb` | `sudo apt install ./safebox_2.8.2-1_debian12_amd64.deb` |
+| **Pardus 23** | `safebox_2.8.2-1_pardus23_amd64.deb` | `sudo apt install ./safebox_2.8.2-1_pardus23_amd64.deb` |
+| **Debian 13 (Trixie) / Pardus 25** | `safebox_2.8.2-1_debian13_amd64.deb` | `sudo apt install ./safebox_2.8.2-1_debian13_amd64.deb` |
+| **Ubuntu 24.04+ / Mint 22+ / Pop!_OS** | `safebox_2.8.2-1_ubuntu24.04_amd64.deb` | `sudo apt install ./safebox_2.8.2-1_ubuntu24.04_amd64.deb` |
 | **Genel Debian/Ubuntu uyumlu (`glibc 2.36+`)** | `safebox_latest_amd64.deb` | `sudo apt install ./safebox_latest_amd64.deb` |
-| **Arch Linux / EndeavourOS / Manjaro / CachyOS** | `safebox-2.8.1-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./safebox-2.8.1-1-x86_64.pkg.tar.zst` |
+| **Arch Linux / EndeavourOS / Manjaro / CachyOS** | `safebox-2.8.2-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./safebox-2.8.2-1-x86_64.pkg.tar.zst` |
 
 ```bash
 curl -fLO https://github.com/winexee/safebox/releases/latest/download/safebox_latest_amd64.deb
@@ -233,7 +233,7 @@ SafeBox, **katmanlı uygulama ve dosya sistemi yalıtımı** ile günlük gezint
 
 ## Doğrulama ve Testler
 
-`v2.8.1` sürümü toplam **134 Rust testi** (`90` `safebox-core` + `15` `cli_integration` + `29` `safebox-setup`), **82 Python birim testi**, GTK4/Libadwaita arayüz smoke testi ve sürüm tutarlılık denetimi ile doğrulanır:
+`v2.8.2` sürümü toplam **134 Rust testi** (`90` `safebox-core` + `15` `cli_integration` + `29` `safebox-setup`), **82 Python birim testi**, GTK4/Libadwaita arayüz smoke testi ve sürüm tutarlılık denetimi ile doğrulanır:
 
 ```bash
 python3 tests/check_version_consistency.py

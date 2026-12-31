@@ -1,3 +1,13 @@
+# SafeBox v2.8.2 (2026-12-31)
+
+## Türkçe
+
+- **Güvenlik Profili İçin `Özel` (`Custom`) Seçeneği:** Güvenlik Profili satırına `Özel` (`Custom`) seçeneği eklendi; `Sıkı`, `Dengeli` veya `Esnek` profillerinden biri seçildikten sonra izin anahtarları manuel olarak değiştirildiğinde profil otomatik olarak `Özel` durumuna geçer.
+
+## English
+
+- **Custom Security Profile Option:** Added a `Custom` (`Özel`) option to the Security Profile row; modifying permission switches after selecting `Strict`, `Balanced`, or `Permissive` automatically switches the active profile to `Custom`.
+
 # SafeBox v2.8.1 (2026-12-31)
 
 ## Türkçe
